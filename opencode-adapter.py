@@ -120,6 +120,8 @@ def serve(args):
         "--jinja",
         # Off as in training and evaluation: on, it is no more accurate at about six times the tokens.
         "--reasoning", "on" if args.thinking else "off",
+        # The context's memory at 8-bit, about half the VRAM, so more of the model fits on the card.
+        *(["-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0"] if args.kv8 else []),
     ]
     say("Starting: " + " ".join(command))
     say(f"Point Wingman at it: set STRATA_ENDPOINT=http://127.0.0.1:{args.port}/v1  (model id {ALIAS})")
@@ -147,6 +149,7 @@ def main():
     s.add_argument("--port", type=int, default=8090, help="beside Strata's 8080, so both can run")
     s.add_argument("--context", type=int, default=65536)
     s.add_argument("--thinking", action="store_true", help="thinking on (the adapter was trained with it off)")
+    s.add_argument("--kv8", action="store_true", help="keep the context at 8-bit to fit more of the model on the GPU")
     s.add_argument("--llama", help="a llama.cpp folder to use instead of the fetched one")
     s.set_defaults(run=serve)
     st = sub.add_parser("status", help="what has been fetched")
