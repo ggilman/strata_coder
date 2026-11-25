@@ -119,7 +119,7 @@ def serve(args):
         "--port", str(args.port),
         "--jinja",
         # Off as in training and evaluation: on, it is no more accurate at about six times the tokens.
-        "--chat-template-kwargs", json.dumps({"enable_thinking": bool(args.thinking)}),
+        "--reasoning", "on" if args.thinking else "off",
     ]
     say("Starting: " + " ".join(command))
     say(f"Point Wingman at it: set STRATA_ENDPOINT=http://127.0.0.1:{args.port}/v1  (model id {ALIAS})")
