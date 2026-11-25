@@ -358,6 +358,23 @@ Containers for container-enforced isolation (WSL Containers is the one that inst
 Any choice can be set without the menu via `-Isolation none|local|docker|podman|wsl`; it applies to the run it is
 given on, and to later runs when combined with `-Setup`.
 
+## Experimental: the OpenCode harness adapter
+
+`opencode-adapter.py` runs Qwen3.8-27B with Hugging Face's
+[OpenCode harness adapter](https://huggingface.co/harness-hub/Qwen3.8-27B-opencode-adapted-GGUF), a LoRA trained with
+reinforcement learning inside OpenCode (SWE-bench Pro hard 35% to 51%, about half the tool calls, in the authors'
+vLLM tests). Strata's engine runs the Flash-Next family and loads no LoRA, so this serves it with plain llama.cpp on
+its own port, beside Strata:
+
+```
+python opencode-adapter.py fetch              # llama.cpp, Qwen3.8-27B Q4_K_M (18 GB) and the adapter (0.3 GB)
+python opencode-adapter.py serve              # http://127.0.0.1:8090/v1, model qwen3.8-opencode, thinking off
+set STRATA_ENDPOINT=http://127.0.0.1:8090/v1  # then start Wingman
+```
+
+`--quant Q8_0` (27 GB) is closer to the weights it was trained on, and slower on a 12 GB card. It is a dense 27B
+model, so expect well under Flash-Next's speed: compare the two on the same tasks before preferring it.
+
 ## Notes
 
 - OpenCode runs as your user, not in a sandbox, unless you pick **Docker**, **Podman**, or **WSL Containers**
