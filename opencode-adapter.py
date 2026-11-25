@@ -100,7 +100,9 @@ def serve(args):
     state = load_state()
     llama = args.llama or state.get("llama")
     if not llama or not state.get("base"):
-        sys.exit("Nothing fetched yet: python opencode-adapter.py fetch")
+        downloading = os.path.isdir(HOME) and any(name.endswith(".part") for name in os.listdir(HOME))
+        sys.exit("Still downloading: run serve once fetch finishes." if downloading
+                 else "Nothing fetched yet: python opencode-adapter.py fetch")
     server = os.path.join(llama, "llama-server.exe" if os.name == "nt" else "llama-server")
     command = [
         server,
