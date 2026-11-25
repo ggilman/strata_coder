@@ -1,6 +1,6 @@
 """Try the OpenCode harness adapter: Qwen3.8-27B with Hugging Face's RL-trained OpenCode LoRA, served by llama.cpp.
 
-    python opencode-adapter.py fetch [--quant Q4_K_M|Q8_0] [--cpu]
+    python opencode-adapter.py fetch [--quant Q4_K_M|Q8_0|UD-IQ3_XXS|UD-Q2_K_XL] [--cpu]
     python opencode-adapter.py serve [--port 8090] [--context 65536] [--thinking]
     python opencode-adapter.py status
 
@@ -32,7 +32,11 @@ BASE_REPO = "https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF/resolve/main"
 ADAPTER_URL = ("https://huggingface.co/harness-hub/Qwen3.8-27B-opencode-adapted-GGUF/resolve/main/"
                "Qwen3.8-27B-opencode-lora-F16.gguf")
 ADAPTER = "Qwen3.8-27B-opencode-lora-F16.gguf"
-QUANTS = {"Q4_K_M": 18.1, "Q8_0": 26.6}
+# Size in GB and where it comes from. The UD- builds are Unsloth's and fit wholly on a 12 GB card (serve with
+# --context 32768): far faster than a model split with the CPU, rougher than the 4-bit the adapter was tested near.
+UNSLOTH_REPO = "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main"
+QUANTS = {"Q4_K_M": (18.1, BASE_REPO), "Q8_0": (26.6, BASE_REPO),
+          "UD-IQ3_XXS": (10.2, UNSLOTH_REPO), "UD-Q2_K_XL": (9.3, UNSLOTH_REPO)}
 ALIAS = "qwen3.8-opencode"
 
 
@@ -89,8 +93,9 @@ def fetch(args):
                 z.extractall(llama_dir)
             os.remove(path)
     base = f"Qwen3.8-27B-{args.quant}.gguf"
-    say(f"Base model {base} ({QUANTS[args.quant]} GB) and the adapter (0.3 GB):")
-    download(f"{BASE_REPO}/{base}", os.path.join(HOME, base))
+    size, repo = QUANTS[args.quant]
+    say(f"Base model {base} ({size} GB) and the adapter (0.3 GB):")
+    download(f"{repo}/{base}", os.path.join(HOME, base))
     download(ADAPTER_URL, os.path.join(HOME, ADAPTER))
     save_state({"llama": llama_dir, "base": os.path.join(HOME, base), "adapter": os.path.join(HOME, ADAPTER)})
     say("Ready. Start it with: python opencode-adapter.py serve")
