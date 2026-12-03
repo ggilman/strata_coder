@@ -754,6 +754,14 @@ def network_disabled():
     return bool((saved or {}).get("noNetwork")) if isinstance(saved, dict) else False
 
 
+def require_network(what):
+    """Stop before a step that needs the network when the no-network switch is on."""
+    if network_disabled():
+        fail("%s needs network access, and the no-network switch is on." % what,
+             "Bring it in with an offline bundle (-MakeOffline on a networked PC, then reconstruct.py), "
+             "or turn the switch off: scode -NoNetwork off")
+
+
 def download_file(url, out_file):
     if network_disabled():
         raise RuntimeError("the no-network switch is on, so %s is not downloaded" % url)
@@ -1841,6 +1849,17 @@ Options:
                              only, and reaches the server through
                              STRATA_API_KEY. A server that listens beyond
                              this PC always requires it.
+  -NoNetwork on|off          The high-side switch (saved): no GitHub,
+                             update feed, Hugging Face or container
+                             registry calls at all. Everything must already
+                             be on the PC or come from an offline bundle;
+                             STRATA_ALLOW_UNPINNED=1 is refused.
+                             STRATA_CODER_NO_NETWORK=1 turns it on too.
+  -ModelSource <url|folder>  Where Strata's setup takes model weights
+                             (saved): an https:// mirror of Hugging Face
+                             (HF_ENDPOINT; reachable even with -NoNetwork)
+                             or a folder of approved GGUF files
+                             (--gguf-dir). "none" goes back to Hugging Face.
   -PinHash <path>            Print the values pins.json needs: a file's
                              SHA-256, and for an archive or folder the
                              digest of its files (the Strata source pin).
@@ -4992,6 +5011,10 @@ def install_strata_code(version):
     if os.path.isfile(os.path.join(destination, "setup.py")):
         return destination
 
+    if network_disabled():
+        fail("Strata %s is not installed and the no-network switch is on." % version,
+             "Install it from an offline bundle (reconstruct.py), or turn the switch off: scode -NoNetwork off")
+
     zip_path = os.path.join(DOWNLOAD_DIR, "strata-%s.zip" % version)
     integrity = load_integrity()
     pinned_tree = integrity.pinned_hash(load_pins(), "strata", version, "tree")
@@ -5060,6 +5083,51 @@ def install_strata_code(version):
     return destination
 
 
+def model_source(saved=None):
+    """-ModelSource: ("url", "https://...") for a site mirror of Hugging Face (Strata reads HF_ENDPOINT),
+    ("folder", path) for a folder of approved GGUF files (Strata's --gguf-dir), or None."""
+    saved = read_json(SETUP_PATH) if saved is None else saved
+    value = str((saved or {}).get("modelSource") or "").strip() if isinstance(saved, dict) else ""
+
+    if not value:
+        return None
+
+    if re.match(r"^https?://", value, re.IGNORECASE):
+        return ("url", value.rstrip("/"))
+
+    return ("folder", os.path.abspath(os.path.expanduser(value)))
+
+
+def strata_setup_env():
+    """The environment Strata's setup and tuner run in. With -ModelSource <url>, HF_ENDPOINT points at the
+    site's mirror. With the no-network switch on, every proxy variable points at a dead local port (only
+    loopback and the mirror stay reachable), Hugging Face is offline, and STRATA_ALLOW_UNPINNED is dropped."""
+    env = without_sinkhole_proxy(os.environ)
+    source = model_source()
+
+    if source and source[0] == "url":
+        env["HF_ENDPOINT"] = source[1]
+
+    if network_disabled():
+        no_proxy = OFFLINE_NO_PROXY
+
+        if source and source[0] == "url":
+            host = re.sub(r"^https?://", "", source[1], flags=re.IGNORECASE).split("/", 1)[0].split(":", 1)[0]
+            no_proxy += "," + host
+        else:
+            env["HF_HUB_OFFLINE"] = "1"
+
+        for name in SINKHOLE_PROXY_NAMES:
+            env[name] = OFFLINE_PROXY_URL
+            env[name.lower()] = OFFLINE_PROXY_URL
+
+        env["NO_PROXY"] = no_proxy
+        env["no_proxy"] = no_proxy
+        env.pop("STRATA_ALLOW_UNPINNED", None)
+
+    return env
+
+
 def invoke_strata_setup(root, arguments):
     if IS_WINDOWS:
         command = ["cmd.exe", "/d", "/c", os.path.join(root, "START-HERE.bat")] + arguments
@@ -5070,8 +5138,8 @@ def invoke_strata_setup(root, arguments):
         popen_kwargs = dict(start_new_session=True)
 
     # the offline dead proxy must not block the engine and model downloads;
-    # isolation resumes when OpenCode starts after this step
-    popen_kwargs["env"] = without_sinkhole_proxy(os.environ)
+    # isolation resumes when OpenCode starts after this step (unless -NoNetwork is on: strata_setup_env)
+    popen_kwargs["env"] = strata_setup_env()
 
     process = subprocess.Popen(
         command,
@@ -5154,7 +5222,7 @@ def invoke_model_tuning(root, config_path, mode):
     if not os.path.isfile(python) or not os.path.isfile(os.path.join(root, "strata.py")):
         return False
 
-    env = without_sinkhole_proxy(os.environ)
+    env = strata_setup_env()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
 
@@ -5598,6 +5666,7 @@ def ensure_sandbox_image(backend, tool, avx2):
                 write_skip("using existing sandbox image (%s)" % found)
                 return found
 
+    require_network("building the sandbox image %s (base image and Debian packages)" % tag)
     write_info("staging the linux OpenCode and ripgrep binaries for the sandbox image")
 
     try:
@@ -5998,9 +6067,10 @@ def wsl_is_mirrored(wsl, distro):
 def ensure_wsl_packages(wsl, distro):
     script = ("missing=''; for p in %s; do dpkg -s \"$p\" >/dev/null 2>&1 || missing=\"$missing $p\"; done; "
               "if [ -n \"$missing\" ]; then export DEBIAN_FRONTEND=noninteractive; "
-              "apt-get update -qq || true; apt-get install -y -qq $missing || true; fi; "
+              "%s fi; "
               "for p in $missing; do dpkg -s \"$p\" >/dev/null 2>&1 || { echo \"still missing: $p\"; exit 1; }; done"
-              % " ".join(WSL_HOST_PACKAGES))
+              % (" ".join(WSL_HOST_PACKAGES),
+                 "" if network_disabled() else "apt-get update -qq || true; apt-get install -y -qq $missing || true;"))
     proc = wsl_run_script(wsl, distro, script, "packages")
 
     if proc.returncode:
@@ -6057,6 +6127,7 @@ def ensure_wsl_rootfs(wsl, distro, avx2):
     ) % {"rootfs": WSL_ROOTFS, "stamp": stamp, "suite": WSL_DEBIAN_SUITE, "mirror": WSL_DEBIAN_MIRROR,
          "packages": packages, "user": WSL_SANDBOX_USER, "stage": stage, "home": WSL_HOME}
 
+    require_network("building the WSL sandbox rootfs (Debian packages)")
     write_info("building the WSL sandbox rootfs in %s "
                "(the first build downloads the debian base and the toolchain, so it can take a few minutes)"
                % WSL_ROOTFS)
@@ -6333,6 +6404,8 @@ def ensure_strata_sandbox_image(backend, tool, strata_version):
         prune_old_strata_sandbox_images(tool, loaded_tag)
         return loaded_tag
 
+    require_network("building the Strata sandbox image %s (base image and Debian packages)" % tag)
+
     build = os.path.join(SANDBOX_DIR, "strata-build")
     os.makedirs(build, exist_ok=True)
     write_text_file(os.path.join(build, "Dockerfile"), pinned_dockerfile(STRATA_SANDBOX_DOCKERFILE))
@@ -6385,6 +6458,7 @@ def ensure_linux_strata_engine(strata_root):
     if not os.path.isfile(python):
         fail("Strata Python environment was not found: %s" % python)
 
+    require_network("fetching the Linux Strata engine from Strata's feed")
     write_info("fetching the Linux x86_64 Strata engine for container isolation from the signed feed")
 
     fetch_script = (
@@ -6698,6 +6772,7 @@ def ensure_wsl_strata_rootfs(wsl, distro, avx2):
         write_skip("WSL Strata Python runtime packages are already installed in the rootfs")
         return
 
+    require_network("installing Strata's Python packages in the WSL sandbox rootfs")
     write_info("installing Python runtime packages for Strata inside the WSL sandbox rootfs")
     install_script = (
         "set -e\n"
@@ -6913,6 +6988,8 @@ def parse_args():
     parser.add_argument("-ApiKey", dest="api_key", choices=["on", "off"])
     parser.add_argument("-SandboxBind", dest="sandbox_bind")
     parser.add_argument("-PinHash", dest="pin_hash")
+    parser.add_argument("-NoNetwork", dest="no_network", choices=["on", "off"])
+    parser.add_argument("-ModelSource", dest="model_source")
     parser.add_argument("-Stop", dest="stop", action="store_true")
     parser.add_argument("-Status", dest="status", action="store_true")
     parser.add_argument("-Setup", dest="setup", action="store_true")
@@ -7202,6 +7279,37 @@ def main():
             else:
                 write_ok("API key off: the server answers loopback requests without a key "
                          "(still required when it listens beyond this PC)")
+
+        if args.no_network:
+            saved_setup = update_setup({"noNetwork": True if args.no_network == "on" else None})
+            write_ok("no-network switch %s: %s" % (
+                args.no_network,
+                "no GitHub, feed, Hugging Face or container-registry calls; everything must already be "
+                "here or come from an offline bundle" if args.no_network == "on"
+                else "downloads are allowed again (still only pinned ones)"))
+
+        if args.model_source is not None:
+            value = args.model_source.strip()
+
+            if value.lower() in ("", "none", "default"):
+                saved_setup = update_setup({"modelSource": None})
+                write_ok("model source: Hugging Face (Strata's default)")
+            else:
+                if not re.match(r"^https?://", value, re.IGNORECASE):
+                    value = os.path.abspath(os.path.expanduser(value))
+                    if not os.path.isdir(value):
+                        fail("-ModelSource: no such folder: %s" % value,
+                             "Give a folder of approved GGUF files or an https:// mirror URL.")
+                saved_setup = update_setup({"modelSource": value})
+                write_ok("model source: %s" % value)
+
+        if network_disabled() and (os.environ.get("STRATA_ALLOW_UNPINNED") or "").strip() == "1":
+            fail("STRATA_ALLOW_UNPINNED=1 is refused while the no-network switch is on.",
+                 "Unset STRATA_ALLOW_UNPINNED, or turn the switch off with: scode -NoNetwork off")
+
+        if network_disabled() and state["update"]:
+            fail("-Update needs network access, and the no-network switch is on.",
+                 "Bring updates in with an offline bundle (-MakeOffline on a networked PC).")
 
         if args.sandbox_bind is not None:
             address = args.sandbox_bind.strip()
@@ -7542,8 +7650,26 @@ def main():
                 if first_shard and count_matching(os.path.dirname(first_shard), any_shard_filter) >= 2:
                     gguf_dir = os.path.dirname(first_shard)
 
+            source = model_source()
+
+            if source and source[0] == "folder":
+                # the site's approved weights win over any copy found elsewhere; Strata checks each file's
+                # size and SHA-256 against its pins when it takes them (--gguf-dir)
+                folder = source[1]
+                candidates = [folder, os.path.join(folder, variant["model"])]
+                gguf_dir = next((c for c in candidates
+                                 if count_matching(c, shard_filter) >= 1
+                                 and count_matching(c, any_shard_filter) >= 2), None)
+
+                if not gguf_dir:
+                    fail("the model source folder %s has no %s shards." % (folder, variant["model"]),
+                         "Put the model's GGUF files there, or choose another source with -ModelSource.")
+
             if gguf_dir:
                 write_ok("model files already downloaded: %s" % gguf_dir)
+            elif network_disabled() and not (source and source[0] == "url"):
+                fail("the model %s is not on this PC and the no-network switch is on." % variant["model"],
+                     "Bring the GGUF files in (offline bundle or -ModelSource <folder>), or turn the switch off.")
 
         need_gb = 0
 
