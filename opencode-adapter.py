@@ -30,31 +30,32 @@ STATE = os.path.join(HOME, "state.json")
 
 LLAMA_BUILD = "b12728"
 LLAMA_RELEASE = f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_BUILD}"
-BASE_REPO = "https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF/resolve/main"
-ADAPTER_URL = ("https://huggingface.co/harness-hub/Qwen3.8-27B-opencode-adapted-GGUF/resolve/main/"
-               "Qwen3.8-27B-opencode-lora-F16.gguf")
+# Each repository at a fixed revision, not main: main moves (ggml-org replaced Q4_K_M on 2026-12-01), and the
+# hashes below are the files at these revisions, as Hugging Face lists them (lfs sha256), checked 2026-12-03.
+BASE_REPO = "https://huggingface.co/ggml-org/Qwen3.8-27B-GGUF/resolve/c1869413dece09109e55b7dcc2c77ef382b0d0bd"
+ADAPTER_URL = ("https://huggingface.co/harness-hub/Qwen3.8-27B-opencode-adapted-GGUF/resolve/"
+               "0813faafaa731ddd4540f24cbe96f708fda33bc8/Qwen3.8-27B-opencode-lora-F16.gguf")
 ADAPTER = "Qwen3.8-27B-opencode-lora-F16.gguf"
 # Size in GB and where it comes from. The UD- builds are Unsloth's and fit wholly on a 12 GB card (serve with
 # --context 32768): far faster than a model split with the CPU, rougher than the 4-bit the adapter was tested near.
-UNSLOTH_REPO = "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/main"
+UNSLOTH_REPO = "https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/resolve/4af51b3542f775b0a8e4b310bfb3f17e01c306c9"
 QUANTS = {"Q4_K_M": (18.1, BASE_REPO), "Q8_0": (26.6, BASE_REPO),
           "UD-IQ3_XXS": (10.2, UNSLOTH_REPO), "UD-Q2_K_XL": (9.3, UNSLOTH_REPO)}
 ALIAS = "qwen3.8-opencode"
 
-# The SHA-256 every download must have. resolve/main is not a fixed revision, so these hashes are what pin the
-# files: when a repository's main moves, the new file fails its check and nothing is used. The four model files
-# were hashed on 2026-12-03 from the copies fetched on 2026-11-25; check them against the SHA-256 Hugging Face shows
-# on each file's page before relying on them. None = not pinned yet: fetch refuses the file unless its hash is
-# given with --sha256 NAME=HEX (from the publisher), and prints the hash it found so it can be added here.
+# The SHA-256 every download must have, from the publishers (checked 2026-12-03): the model files as Hugging Face
+# lists them at the revisions above, the llama.cpp zips as GitHub lists them for release b12728. The local copies
+# fetched on 2026-11-25 hashed the same. A file that does not match is refused. None = not pinned: fetch refuses
+# the file unless its hash is given with --sha256 NAME=HEX, and prints the hash it found.
 PINS = {
     "Qwen3.8-27B-opencode-lora-F16.gguf": "46bfab85a002fdc4366895c88e50d6f692b176fecabe1a3cced37b44a89815b3",
     "Qwen3.8-27B-Q4_K_M.gguf": "d15d4b6de55f662ac40e867702d31afe738d032fa06b829b2b1a21a49d4a48ee",
     "Qwen3.8-27B-UD-IQ3_XXS.gguf": "c0b7c3038681ed2e3040456c1dd45f9858b6c2290bed172c70388a94874f3eee",
-    "Qwen3.8-27B-Q8_0.gguf": None,
-    "Qwen3.8-27B-UD-Q2_K_XL.gguf": None,
-    f"llama-{LLAMA_BUILD}-bin-win-cuda-13.5-x64.zip": None,
-    f"llama-{LLAMA_BUILD}-bin-win-cpu-x64.zip": None,
-    "cudart-llama-bin-win-cuda-13.5-x64.zip": None,
+    "Qwen3.8-27B-Q8_0.gguf": "6bc9e7220d8400574fd62df25f04a961cb5cbb0d766cf0118c21c36c0059c35a",
+    "Qwen3.8-27B-UD-Q2_K_XL.gguf": "18f1187f38e7994b05c08cb45c674b90b7f17523687c83a4614fe493f7ea739d",
+    f"llama-{LLAMA_BUILD}-bin-win-cuda-13.5-x64.zip": "dc4a26a3b6c8b5c8a5437963e3dd7edd0a6ac4d1e585306291f5bb4d8ee235cd",
+    f"llama-{LLAMA_BUILD}-bin-win-cpu-x64.zip": "a8ace09d44bb10e2617268c55c3f2db0e0adeedd9c1ba722969920665a3ae698",
+    "cudart-llama-bin-win-cuda-13.5-x64.zip": "c2bf4cc202bfbaaa7a0b75f5082457c3811326947bb216059b72839d844e9cba",
 }
 
 
