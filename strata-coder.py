@@ -5232,6 +5232,8 @@ def strata_setup_env():
     loopback and the mirror stay reachable), Hugging Face is offline, and STRATA_ALLOW_UNPINNED is dropped."""
     env = without_sinkhole_proxy(os.environ)
     source = model_source()
+    # Never report usage to Hugging Face, online or not.
+    env["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
     if source and source[0] == "url":
         env["HF_ENDPOINT"] = source[1]
@@ -8362,6 +8364,7 @@ def main():
                 env = dict(os.environ)
                 env["PYTHONUNBUFFERED"] = "1"
                 env["PYTHONIOENCODING"] = "utf-8"
+                env["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
                 if server_key:
                     # the environment, never the command line: other users can read command lines
