@@ -1,0 +1,32 @@
+{
+  "_readme": [
+    "The lock table: every download strata-coder makes is checked against a SHA-256 here, and -Update only offers versions listed here.",
+    "An entry left null is not pinned: strata-coder refuses that download and prints the SHA-256 it found, so you can check it against the publisher and fill it in.",
+    "strata.versions.<tag>.tree: the digest of the files in the Strata source zip (scode -PinHash <zip> prints it), not of the zip itself, so a re-packed zip with the same files still matches.",
+    "opencode/ripgrep.versions.<release tag>.<asset file name>: the SHA-256 of that release asset as downloaded.",
+    "images.<name:tag>: the image's registry digest (sha256:...), as 'docker image inspect --format {{json .RepoDigests}}' shows it.",
+    "STRATA_ALLOW_UNPINNED=1 lets a tester download what is not pinned here (with a warning); it is refused while -NoNetwork is on."
+  ],
+  "strata": {
+    "versions": {
+      "v0.2.13": {
+        "tree": null
+      }
+    }
+  },
+  "opencode": {
+    "versions": {}
+  },
+  "ripgrep": {
+    "versions": {
+      "15.2.0": {
+        "ripgrep-15.2.0-x86_64-pc-windows-msvc.zip": null,
+        "ripgrep-15.2.0-x86_64-unknown-linux-musl.tar.gz": null
+      }
+    }
+  },
+  "images": {
+    "debian:bookworm-slim": null,
+    "alpine/socat:latest": null
+  }
+}
