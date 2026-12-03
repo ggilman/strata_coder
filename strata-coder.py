@@ -1534,6 +1534,10 @@ Options:
                              (defaults to thorough) even if already configured.
   -Update                    Update Strata, OpenCode, and ripgrep to
                              newest releases.
+  -Verify                    Hash every model file again before the server
+                             starts (otherwise only files whose size or
+                             modified time changed are hashed) and stop on
+                             any mismatch with the SHA-256 in state.json.
   -Alias                     Add the scode shortcut. Pick the shell with
                              -AliasShell: auto (default), cmd, powershell,
                              bash, or zsh.
@@ -1765,6 +1769,51 @@ def record_model_hashes(strata_root, tag, model_id=None):
     save_model_record(record)
     write_ok("model SHA-256 recorded: %s" % record["sha256"])
     return record
+
+
+def verify_model_at_start(strata_root, tag, force=False):
+    """Before the server starts: compare each model file's size and modified time with state.json and hash
+    again any that changed (every one with -Verify). Stops on a mismatch or a missing file. A model with no
+    record yet (installed before hashes were recorded) is hashed now and becomes the record."""
+    integrity = load_integrity()
+    config = read_json(os.path.join(strata_root, "strata-%s.json" % tag)) or {}
+    paths = integrity.model_files(config, strata_root)
+
+    if not paths:
+        write_warn("the model config names no GGUF files; the model hash cannot be checked")
+        return
+
+    state = read_json(STATE_PATH) or {}
+
+    if not integrity.has_baseline(state, paths):
+        write_info("no model hash is recorded for these files yet")
+        record_model_hashes(strata_root, tag, state.get("model_id"))
+        return
+
+    if force:
+        write_info("-Verify: hashing every model file again")
+
+    check = integrity.check_model(paths, state, force=force, progress=_hash_progress())
+
+    if check.missing:
+        fail("model file(s) missing: %s" % ", ".join(check.missing),
+             "Run the script again without the server running so Strata's setup restores them.")
+
+    if check.mismatched:
+        for path, recorded, now in check.mismatched:
+            _emit(RED, "         %s: recorded %s, now %s" % (path, recorded, now))
+        fail("the model files changed since they were verified; the server was not started.",
+             "Delete the changed file(s) and run the script again: Strata's setup downloads them "
+             "again and checks each one against its pinned SHA-256.")
+
+    record = integrity.model_record(state.get("model_id") or config.get("model_name") or tag, check.shards,
+                                    integrity.utc_now() if (force or check.hashed) else state.get("verified_at"))
+    save_model_record(record)
+
+    if check.hashed:
+        write_ok("model hash checked: %d file(s) hashed again, all match" % len(check.hashed))
+    else:
+        write_ok("model hash checked (sizes and times unchanged): %s" % record["sha256"][:16])
 
 
 def save_model_record(record):
@@ -6221,6 +6270,7 @@ def parse_args():
     parser.add_argument("-Tune", dest="tune", nargs="?", const="thorough",
                         choices=["quick", "thorough"])
     parser.add_argument("-Update", dest="update", action="store_true")
+    parser.add_argument("-Verify", dest="verify", action="store_true")
     parser.add_argument("-Stop", dest="stop", action="store_true")
     parser.add_argument("-Status", dest="status", action="store_true")
     parser.add_argument("-Setup", dest="setup", action="store_true")
@@ -7293,6 +7343,10 @@ def main():
         # --------------------------------------------------------------------------------------------
 
         server_log = os.path.join(LOG_DIR, "server.log")
+
+        if not server_running or args.verify:
+            write_step("Checking the model files against their recorded SHA-256")
+            verify_model_at_start(strata_root, tag, force=args.verify)
 
         if not server_running:
             write_step("Starting the Strata server" + (
