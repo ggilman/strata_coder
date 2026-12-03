@@ -1860,6 +1860,11 @@ Options:
                              (HF_ENDPOINT; reachable even with -NoNetwork)
                              or a folder of approved GGUF files
                              (--gguf-dir). "none" goes back to Hugging Face.
+  -RequestLog on|off         The metadata-only request log (saved; on by
+                             default): logs\\requests.jsonl gets each
+                             finished request's time, model, client,
+                             token counts, duration and status - never a
+                             prompt or an answer.
   -PinHash <path>            Print the values pins.json needs: a file's
                              SHA-256, and for an archive or folder the
                              digest of its files (the Strata source pin).
@@ -2145,6 +2150,72 @@ def verify_model_at_start(strata_root, tag, force=False):
         write_ok("model hash checked: %d file(s) hashed again, all match" % len(check.hashed))
     else:
         write_ok("model hash checked (sizes and times unchanged): %s" % record["sha256"][:16])
+
+
+REQUEST_LOG_PATH = os.path.join(LOG_DIR, "requests.jsonl")
+REQUEST_LOG_POLL_SECONDS = 15
+
+
+def request_log_on(saved=None):
+    saved = read_json(SETUP_PATH) if saved is None else saved
+    return not (isinstance(saved, dict) and saved.get("requestLog") is False)
+
+
+def start_request_log(port, client):
+    """Start the metadata-only request logger beside the server (one per PC; it ends with the server)."""
+    if not request_log_on():
+        return
+
+    try:
+        spawn_detached_gui(SCRIPT_PATH, None, ["-RequestLogWorker", str(port), "-RequestLogClient", client])
+        write_info("request log (metadata only): %s" % REQUEST_LOG_PATH)
+    except OSError as exc:
+        write_warn("the request log could not be started (%s)" % exc)
+
+
+def run_request_log_worker(port, client):
+    """Poll the server's request history (GET /metrics?requests=all: counts and times, no text) and append
+    each finished request to logs/requests.jsonl. Ends when the server stops answering."""
+    integrity = load_integrity()
+    os.makedirs(LOG_DIR, exist_ok=True)
+
+    try:
+        lock = lock_file(os.path.join(LOG_DIR, ".request-log.lock"))
+    except OSError:
+        return
+
+    seen = integrity.seen_from_log(REQUEST_LOG_PATH)
+    misses = 0
+
+    try:
+        while misses < 4:
+            health = strata_health(port)
+
+            if not health:
+                misses += 1
+                time.sleep(REQUEST_LOG_POLL_SECONDS)
+                continue
+
+            misses = 0
+
+            try:
+                request = add_api_key(urllib.request.Request(
+                    "http://127.0.0.1:%d/metrics?requests=all" % port))
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    metrics = json.load(response)
+            except Exception:
+                metrics = None
+
+            entries = integrity.new_request_entries(metrics, seen, health.get("model"), client)
+
+            if entries:
+                with open(REQUEST_LOG_PATH, "a", encoding="utf-8", newline="\n") as handle:
+                    for entry in entries:
+                        handle.write(json.dumps(entry) + "\n")
+
+            time.sleep(REQUEST_LOG_POLL_SECONDS)
+    finally:
+        unlock_file(lock)
 
 
 def save_model_record(record):
@@ -6989,6 +7060,9 @@ def parse_args():
     parser.add_argument("-SandboxBind", dest="sandbox_bind")
     parser.add_argument("-PinHash", dest="pin_hash")
     parser.add_argument("-NoNetwork", dest="no_network", choices=["on", "off"])
+    parser.add_argument("-RequestLog", dest="request_log", choices=["on", "off"])
+    parser.add_argument("-RequestLogWorker", dest="request_log_worker", type=int)
+    parser.add_argument("-RequestLogClient", dest="request_log_client", default="127.0.0.1")
     parser.add_argument("-ModelSource", dest="model_source")
     parser.add_argument("-Stop", dest="stop", action="store_true")
     parser.add_argument("-Status", dest="status", action="store_true")
@@ -7068,6 +7142,10 @@ def main():
         sys.exit(0)
 
     args = parse_args()
+
+    if args.request_log_worker:
+        run_request_log_worker(args.request_log_worker, args.request_log_client)
+        sys.exit(0)
 
     state = {
         "family": args.family or "",
@@ -7279,6 +7357,10 @@ def main():
             else:
                 write_ok("API key off: the server answers loopback requests without a key "
                          "(still required when it listens beyond this PC)")
+
+        if args.request_log:
+            saved_setup = update_setup({"requestLog": None if args.request_log == "on" else False})
+            write_ok("request log %s: %s" % (args.request_log, REQUEST_LOG_PATH))
 
         if args.no_network:
             saved_setup = update_setup({"noNetwork": True if args.no_network == "on" else None})
@@ -8142,6 +8224,9 @@ def main():
 
         server_log = os.path.join(LOG_DIR, "server.log")
 
+        server_bind_host = None
+        server_started_now = not server_running
+
         if not server_running or args.verify:
             write_step("Checking the model files against their recorded SHA-256")
             verify_model_at_start(strata_root, tag, force=args.verify)
@@ -8178,6 +8263,7 @@ def main():
             if sandbox_backend and not (strata_sandbox_backend or strata_wsl_handle):
                 bind_host = str((read_json(SETUP_PATH) or {}).get("sandboxBind") or "0.0.0.0").strip()
 
+            server_bind_host = bind_host
             binds_beyond_loopback = bool(bind_host) and bind_host not in ("127.0.0.1", "localhost", "::1")
             server_key = prepare_api_key(
                 read_json(SETUP_PATH), must=binds_beyond_loopback,
@@ -8295,6 +8381,15 @@ def main():
 
         write_ok("Strata is serving %s on http://127.0.0.1:%d (context %s)"
                  % (health.get("model"), port, health.get("max_context")))
+
+        # a loopback server's clients are all 127.0.0.1; the server does not report a wider client's address
+        if server_started_now:
+            log_client = ("127.0.0.1" if not server_bind_host or server_bind_host == "127.0.0.1"
+                          else "unknown (listening on %s)" % server_bind_host)
+        else:
+            log_client = "unknown (server started earlier)"
+
+        start_request_log(port, log_client)
 
         # --------------------------------------------------------------------------------------------
         # Verify Strata API and build OpenCode config

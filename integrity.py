@@ -364,6 +364,84 @@ def pinned_hash(pins, tool, version, asset):
 
 
 # ----------------------------------------------------------------------------------------------------
+# The request log: metadata only (item 8)
+# ----------------------------------------------------------------------------------------------------
+
+# the only fields copied from the server's request history (GET /metrics?requests=all): counts and times,
+# never text, so nothing a later server adds to a record can reach the log
+REQUEST_FIELDS = ("prompt_tokens", "output_tokens", "duration_s")
+
+
+def request_key(record):
+    return "%s|%s" % (record.get("id"), record.get("time"))
+
+
+def iso_time(seconds):
+    try:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(seconds)))
+    except (TypeError, ValueError):
+        return None
+
+
+def new_request_entries(metrics, seen, model, client):
+    """Log lines for the finished requests in a /metrics answer not yet in seen (updated in place):
+    time, model, client, token counts, duration and status (the server's finish reason)."""
+    records = metrics.get("requests") if isinstance(metrics, dict) else None
+    out = []
+
+    for record in records if isinstance(records, list) else []:
+        if not isinstance(record, dict):
+            continue
+
+        key = request_key(record)
+
+        if key in seen:
+            continue
+
+        seen.add(key)
+        entry = {"time": iso_time(record.get("time")), "id": record.get("id"), "key": key, "model": model,
+                 "client": client}
+
+        for field in REQUEST_FIELDS:
+            value = record.get(field)
+            entry[field] = value if isinstance(value, (int, float)) else None
+
+        finish = record.get("finish")
+        entry["status"] = finish if isinstance(finish, str) and len(finish) <= 32 else None
+        entry["_t"] = record.get("time") if isinstance(record.get("time"), (int, float)) else 0
+        out.append(entry)
+
+    out.sort(key=lambda e: e["_t"])
+
+    for entry in out:
+        del entry["_t"]
+
+    return out
+
+
+def seen_from_log(path, limit=2000):
+    """The keys of the last entries in a request log, so a restarted logger does not repeat them."""
+    seen = set()
+
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            lines = handle.readlines()[-limit:]
+    except OSError:
+        return seen
+
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+
+        if isinstance(entry, dict) and entry.get("key"):
+            seen.add(entry["key"])
+
+    return seen
+
+
+# ----------------------------------------------------------------------------------------------------
 # Wingman's manifest (item 5)
 # ----------------------------------------------------------------------------------------------------
 
