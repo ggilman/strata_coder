@@ -14,8 +14,10 @@ Experimental: a temporary branch to measure it against Flash-Next before anythin
 """
 
 import argparse
+import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -39,6 +41,22 @@ QUANTS = {"Q4_K_M": (18.1, BASE_REPO), "Q8_0": (26.6, BASE_REPO),
           "UD-IQ3_XXS": (10.2, UNSLOTH_REPO), "UD-Q2_K_XL": (9.3, UNSLOTH_REPO)}
 ALIAS = "qwen3.8-opencode"
 
+# The SHA-256 every download must have. resolve/main is not a fixed revision, so these hashes are what pin the
+# files: when a repository's main moves, the new file fails its check and nothing is used. The four model files
+# were hashed on 2026-12-03 from the copies fetched on 2026-11-25; check them against the SHA-256 Hugging Face shows
+# on each file's page before relying on them. None = not pinned yet: fetch refuses the file unless its hash is
+# given with --sha256 NAME=HEX (from the publisher), and prints the hash it found so it can be added here.
+PINS = {
+    "Qwen3.8-27B-opencode-lora-F16.gguf": "46bfab85a002fdc4366895c88e50d6f692b176fecabe1a3cced37b44a89815b3",
+    "Qwen3.8-27B-Q4_K_M.gguf": "d15d4b6de55f662ac40e867702d31afe738d032fa06b829b2b1a21a49d4a48ee",
+    "Qwen3.8-27B-UD-IQ3_XXS.gguf": "c0b7c3038681ed2e3040456c1dd45f9858b6c2290bed172c70388a94874f3eee",
+    "Qwen3.8-27B-Q8_0.gguf": None,
+    "Qwen3.8-27B-UD-Q2_K_XL.gguf": None,
+    f"llama-{LLAMA_BUILD}-bin-win-cuda-13.5-x64.zip": None,
+    f"llama-{LLAMA_BUILD}-bin-win-cpu-x64.zip": None,
+    "cudart-llama-bin-win-cuda-13.5-x64.zip": None,
+}
+
 
 def say(text):
     print(text, flush=True)
@@ -58,12 +76,66 @@ def save_state(state):
         json.dump(state, f, indent=2)
 
 
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def expected_hash(name, given):
+    value = (given or {}).get(name) or PINS.get(name)
+    return value.lower() if isinstance(value, str) and re.fullmatch(r"[0-9a-fA-F]{64}", value) else None
+
+
+def check(path, given, state):
+    """Stop unless the file has its pinned SHA-256; a file that fails is removed. The result is remembered by size
+    and modified time, so serve can tell a file changed without hashing it again."""
+    name = os.path.basename(path)
+    want = expected_hash(name, given)
+    say(f"  checking {name}")
+    got = sha256_of(path)
+    if not want:
+        os.remove(path)
+        sys.exit(f"{name} is not pinned (opencode-adapter.py PINS); it was removed. Its SHA-256 is {got}.\n"
+                 f"Check that against the publisher, then pass --sha256 {name}={got} or add it to PINS.")
+    if got != want:
+        os.remove(path)
+        sys.exit(f"{name} does not match its pinned SHA-256 (pinned {want}, downloaded {got}); it was removed.")
+    stat = os.stat(path)
+    state.setdefault("verified", {})[path] = {"size": stat.st_size, "mtime": stat.st_mtime, "sha256": got}
+
+
+def still_verified(path, state):
+    """serve: the file is the one fetch checked (same size and time), or it is hashed again against its pin."""
+    record = (state.get("verified") or {}).get(path)
+    if not record or not os.path.isfile(path):
+        return False
+    stat = os.stat(path)
+    if record.get("size") == stat.st_size and abs(record.get("mtime", 0) - stat.st_mtime) < 0.001:
+        return True
+    return sha256_of(path) == record.get("sha256")
+
+
+def network_disabled():
+    if os.environ.get("STRATA_CODER_NO_NETWORK", "").strip() == "1":
+        return True
+    try:
+        with open(os.path.join(APP_DIR, "setup.json"), encoding="utf-8-sig") as f:
+            return bool(json.load(f).get("noNetwork"))
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def download(url, dest):
     """Resumable: curl picks up a partial file. On Windows, --ssl-no-revoke because a TLS-inspecting proxy's
     certificate often has no reachable revocation list; the certificate itself is still verified."""
     if os.path.isfile(dest) and not os.path.isfile(dest + ".part"):
         say(f"  have {os.path.basename(dest)}")
         return
+    if network_disabled():
+        sys.exit(f"{os.path.basename(dest)} is not here and strata-coder's no-network switch is on.")
     say(f"  downloading {os.path.basename(dest)}")
     part = dest + ".part"
     curl = shutil.which("curl.exe" if os.name == "nt" else "curl")
@@ -80,24 +152,34 @@ def download(url, dest):
 
 def fetch(args):
     os.makedirs(HOME, exist_ok=True)
+    given = dict(item.split("=", 1) for item in (args.sha256 or []) if "=" in item)
+    state = load_state()
     flavour = "cpu-x64" if args.cpu else "cuda-13.5-x64"
     llama_dir = os.path.join(HOME, "llama-" + LLAMA_BUILD + "-" + flavour)
-    if not os.path.isfile(os.path.join(llama_dir, "llama-server.exe" if os.name == "nt" else "llama-server")):
+    llama_ok = state.get("llama_verified") == llama_dir and os.path.isfile(
+        os.path.join(llama_dir, "llama-server.exe" if os.name == "nt" else "llama-server"))
+    if not llama_ok:
         if os.name != "nt":
             sys.exit("Only Windows builds are fetched here; on Linux, install llama.cpp and pass its folder with --llama.")
+        shutil.rmtree(llama_dir, ignore_errors=True)   # a copy from before the zips were checked is not trusted
         zips = [f"llama-{LLAMA_BUILD}-bin-win-{flavour}.zip"] + ([] if args.cpu else ["cudart-llama-bin-win-cuda-13.5-x64.zip"])
         for name in zips:
             path = os.path.join(HOME, name)
             download(f"{LLAMA_RELEASE}/{name}", path)
+            check(path, given, {})
             with zipfile.ZipFile(path) as z:
                 z.extractall(llama_dir)
             os.remove(path)
+        state["llama_verified"] = llama_dir
     base = f"Qwen3.8-27B-{args.quant}.gguf"
     size, repo = QUANTS[args.quant]
     say(f"Base model {base} ({size} GB) and the adapter (0.3 GB):")
-    download(f"{repo}/{base}", os.path.join(HOME, base))
-    download(ADAPTER_URL, os.path.join(HOME, ADAPTER))
-    save_state({"llama": llama_dir, "base": os.path.join(HOME, base), "adapter": os.path.join(HOME, ADAPTER)})
+    for url, name in ((f"{repo}/{base}", base), (ADAPTER_URL, ADAPTER)):
+        path = os.path.join(HOME, name)
+        download(url, path)
+        check(path, given, state)
+    state.update({"llama": llama_dir, "base": os.path.join(HOME, base), "adapter": os.path.join(HOME, ADAPTER)})
+    save_state(state)
     say("Ready. Start it with: python opencode-adapter.py serve")
 
 
@@ -108,6 +190,13 @@ def serve(args):
         downloading = os.path.isdir(HOME) and any(name.endswith(".part") for name in os.listdir(HOME))
         sys.exit("Still downloading: run serve once fetch finishes." if downloading
                  else "Nothing fetched yet: python opencode-adapter.py fetch")
+    if not args.llama and state.get("llama_verified") != llama:
+        sys.exit("The llama.cpp build was fetched before downloads were checked: run fetch again (it re-downloads "
+                 "and checks it), or pass your own build with --llama.")
+    for key in ("base", "adapter"):
+        if not still_verified(state[key], state):
+            sys.exit(f"{state[key]} is not the file fetch checked (changed, or fetched before downloads were "
+                     "checked): run fetch again.")
     server = os.path.join(llama, "llama-server.exe" if os.name == "nt" else "llama-server")
     command = [
         server,
@@ -144,6 +233,8 @@ def main():
     f = sub.add_parser("fetch", help="download llama.cpp, the base model and the adapter")
     f.add_argument("--quant", choices=list(QUANTS), default="Q4_K_M")
     f.add_argument("--cpu", action="store_true", help="the CPU build of llama.cpp (no NVIDIA card)")
+    f.add_argument("--sha256", action="append", metavar="NAME=HEX",
+                   help="the publisher's SHA-256 for a file PINS leaves unpinned (repeat for each file)")
     f.set_defaults(run=fetch)
     s = sub.add_parser("serve", help="serve the adapted model, OpenAI-compatible")
     s.add_argument("--port", type=int, default=8090, help="beside Strata's 8080, so both can run")
