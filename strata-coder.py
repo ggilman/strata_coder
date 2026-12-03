@@ -18,6 +18,7 @@ import base64
 import ctypes
 import fnmatch
 import glob
+import hashlib
 import importlib.util
 import io
 import json
@@ -2349,6 +2350,73 @@ def make_offline_bundle(state):
     build_offline_bundle(selection)
 
 
+def bundle_model_hashes(models_out, model_reports, models_choice, found_models):
+    """{path, size, sha256} for every file in the bundle's models folder, path relative to the bundle folder.
+    The hash is the source file's (state.json's record when its size and time still match), so a copy that
+    went wrong is caught when reconstruct.py checks it."""
+    integrity = load_integrity()
+    recorded = integrity.recorded_shards(read_json(STATE_PATH) or {})
+    sources = {}
+
+    for report in model_reports:
+        entry = models_choice.get(report["name"])
+        src = entry.get("path") if isinstance(entry, dict) and entry.get("path") else report.get("path")
+        if src:
+            sources[report["name"]] = src
+
+    out = []
+
+    if not os.path.isdir(models_out):
+        return out
+
+    for current, dirs, files in os.walk(models_out):
+        dirs.sort()
+
+        for name in sorted(files):
+            copy = os.path.join(current, name)
+            rel = os.path.relpath(copy, models_out)
+            parts = rel.split(os.sep)
+            source = None
+
+            if len(parts) > 1 and parts[0] in sources:
+                candidate = os.path.join(sources[parts[0]], *parts[1:])
+                if os.path.isfile(candidate) and os.path.getsize(candidate) == os.path.getsize(copy):
+                    source = candidate
+
+            source = source or copy
+            stat = os.stat(source)
+            before = recorded.get(os.path.normcase(os.path.abspath(source)))
+
+            if before and before.get("size") == stat.st_size and integrity._same_mtime(before.get("mtime"),
+                                                                                         stat.st_mtime):
+                sha = before["sha256"].lower()
+            else:
+                sha = integrity.file_sha256(source)
+
+            out.append({"path": "models/" + rel.replace(os.sep, "/"), "size": stat.st_size, "sha256": sha})
+
+    return out
+
+
+def bundle_wingman_manifest(model_files, state_json):
+    """strata-manifest.json (Wingman's format) for the configured model when every one of its recorded shards
+    is in the bundle with the recorded hash, else None."""
+    integrity = load_integrity()
+    shards = list(integrity.recorded_shards(state_json).values())
+    model_id = state_json.get("model_id")
+    digest = state_json.get("sha256")
+
+    if not shards or not model_id or not isinstance(digest, str):
+        return None
+
+    bundled = {(os.path.basename(entry["path"]).lower(), entry["sha256"]) for entry in model_files}
+
+    if not all((os.path.basename(s["path"]).lower(), s["sha256"].lower()) in bundled for s in shards):
+        return None
+
+    return integrity.wingman_manifest(model_id, digest.lower())
+
+
 def build_offline_bundle(selection):
     """Stage the checked pieces, write one offline-bundle.zip (everything but the
     models), the loose models folder (kept even when empty), reconstruct.py and
@@ -2648,7 +2716,8 @@ def build_offline_bundle(selection):
     file_entries = []
     scripts_dir = os.path.dirname(SCRIPT_PATH)
 
-    for name in ("strata-coder.py", "setup.py", "status.py", "README.md", "CODE_STRUCTURE.md"):
+    for name in ("strata-coder.py", "setup.py", "status.py", "integrity.py", "pins.json", "README.md",
+                 "CODE_STRUCTURE.md"):
         src = os.path.join(scripts_dir, name)
 
         if os.path.isfile(src):
@@ -2702,13 +2771,29 @@ def build_offline_bundle(selection):
         },
     }
 
+    # every file gets {path, size, sha256} in the manifest; reconstruct.py checks each before placing it
+    integrity = load_integrity()
+    zip_hashes = []
+
+    def put_file(handle, src, arcname):
+        zip_hashes.append({"path": arcname, "size": os.path.getsize(src), "sha256": integrity.file_sha256(src)})
+        handle.write(src, arcname)
+
+    def put_bytes(handle, arcname, data):
+        zip_hashes.append({"path": arcname, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+        handle.writestr(arcname, data)
+
+    write_step("Hashing the bundle's model files")
+    manifest["model_files"] = bundle_model_hashes(models_out, model_reports, models_choice, found_models)
+    write_ok("%d model file(s) hashed" % len(manifest["model_files"]))
+
     try:
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as handle:
             for arcname, src in file_entries:
-                handle.write(src, arcname)
+                put_file(handle, src, arcname)
 
             if isinstance(bundle_setup, dict):
-                handle.writestr("settings/setup.json", json.dumps(bundle_setup, indent=2))
+                put_bytes(handle, "settings/setup.json", json.dumps(bundle_setup, indent=2).encode("utf-8"))
 
             if strata_source:
                 arc_root = "strata/" + os.path.basename(strata_source)
@@ -2718,7 +2803,7 @@ def build_offline_bundle(selection):
                     arc = arc_root if rel == "." else arc_root + "/" + rel.replace(os.sep, "/")
 
                     for name in files:
-                        handle.write(os.path.join(current, name), arc + "/" + name)
+                        put_file(handle, os.path.join(current, name), arc + "/" + name)
 
             if sandbox_staged and os.path.isdir(SANDBOX_DIR):
                 for current, _dirs, files in os.walk(SANDBOX_DIR):
@@ -2729,11 +2814,27 @@ def build_offline_bundle(selection):
                     arc = "sandbox" if rel == "." else "sandbox/" + rel.replace(os.sep, "/")
 
                     for name in files:
-                        handle.write(os.path.join(current, name), arc + "/" + name)
+                        put_file(handle, os.path.join(current, name), arc + "/" + name)
 
+            manifest["files"] = zip_hashes
             handle.writestr("manifest.json", json.dumps(manifest, indent=2))
     except Exception as exc:
         fail("the bundle zip could not be written (%s)" % exc)
+
+    zip_sha = integrity.file_sha256(zip_path)
+    write_text_file(os.path.join(dest, BUNDLE_ZIP_NAME + ".sha256"), "%s  %s\n" % (zip_sha, BUNDLE_ZIP_NAME))
+    write_ok("bundle zip SHA-256: %s (also in %s.sha256; compare it on the offline machine)"
+             % (zip_sha, BUNDLE_ZIP_NAME))
+
+    wingman = bundle_wingman_manifest(manifest["model_files"], state_json)
+
+    if wingman:
+        write_text_file(os.path.join(dest, "strata-manifest.json"), json.dumps(wingman, indent=2))
+        write_ok("strata-manifest.json written for Wingman (copy it into Wingman's config folder or point "
+                 "STRATA_MANIFEST at it)")
+    else:
+        write_warn("no strata-manifest.json for Wingman: the configured model's files are not in the bundle "
+                   "or have no recorded hash")
 
     for stage in staged_downloads:
         shutil.rmtree(stage, ignore_errors=True)
@@ -2762,6 +2863,16 @@ def build_offline_bundle(selection):
         "  2. it prints where the strata_coder scripts landed (Documents\\strata_coder);",
         "     from your project folder run that script path to start the server",
         "     (add the scode shortcut with -Alias if you like)",
+        "",
+        "Integrity:",
+        "  - offline-bundle.zip.sha256 holds the zip's SHA-256; reconstruct.py prints",
+        "    the SHA-256 it finds - compare it with the value recorded when the",
+        "    bundle was built (keep that value apart from the media)",
+        "  - every file in the zip and every model file has a SHA-256 in the",
+        "    manifest; reconstruct.py checks all of them and stops on any mismatch",
+        "    before it places anything",
+        "  - strata-manifest.json (when present) is the model hash list in Wingman's",
+        "    format: copy it into Wingman's config folder or point STRATA_MANIFEST at it",
         "",
         "Notes:",
         "  - the zip was written on the source PC; the Strata engine inside it was",
@@ -2816,9 +2927,16 @@ otherwise; the copied settings are fixed up to point at the new paths.
 
 A hidden --base PATH option (for tests only) places everything under PATH
 instead of the real locations.
+
+Before anything is placed, every file in the zip and every model file is
+checked against the SHA-256 the manifest records, and the script stops on any
+mismatch. A model file the manifest does not list (dropped in by hand) stops
+it too, unless --allow-unlisted-models is given; Strata's setup checks such
+files against its own pinned hashes when it configures them.
 """
 
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -2831,6 +2949,133 @@ WINDOWS = os.name == "nt"
 
 def note(text):
     print(text)
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_zip(zf, manifest):
+    """Every file in the zip must be listed in the manifest with its size and SHA-256, and match."""
+    listed = manifest.get("files")
+
+    if not isinstance(listed, list):
+        raise SystemExit("this bundle records no file hashes, so it cannot be checked: build it again "
+                         "with the current strata-coder (-MakeOffline)")
+
+    expected = {}
+
+    for entry in listed:
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            expected[entry["path"]] = entry
+
+    problems = []
+    seen = set()
+
+    for info in zf.infolist():
+        name = info.filename
+
+        if name == "manifest.json" or name.endswith("/"):
+            continue
+
+        entry = expected.get(name)
+
+        if entry is None:
+            problems.append("%s: in the zip but not in the manifest" % name)
+            continue
+
+        seen.add(name)
+        digest = hashlib.sha256()
+        size = 0
+
+        with zf.open(info) as source:
+            for chunk in iter(lambda: source.read(8 * 1024 * 1024), b""):
+                digest.update(chunk)
+                size += len(chunk)
+
+        if size != entry.get("size") or digest.hexdigest() != str(entry.get("sha256", "")).lower():
+            problems.append("%s: SHA-256 %s, the manifest says %s" % (name, digest.hexdigest(), entry.get("sha256")))
+
+    for name in expected:
+        if name not in seen:
+            problems.append("%s: in the manifest but missing from the zip" % name)
+
+    if problems:
+        for line in problems[:20]:
+            note("  " + line)
+        raise SystemExit("the bundle zip does not match its manifest (%d problem(s)); nothing was placed"
+                         % len(problems))
+
+    note("checked %d file(s) in the zip against their SHA-256" % len(seen))
+
+
+def verify_models(here, manifest, allow_unlisted):
+    """Every file in the bundle's models folder must match the manifest's SHA-256."""
+    listed = manifest.get("model_files")
+    listed = listed if isinstance(listed, list) else []
+    expected = {}
+
+    for entry in listed:
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            expected[os.path.normcase(os.path.normpath(os.path.join(here, entry["path"])))] = entry
+
+    models_dir = os.path.join(here, "models")
+    problems = []
+    unlisted = []
+    checked = 0
+
+    for current, _dirs, files in os.walk(models_dir):
+        for name in files:
+            path = os.path.join(current, name)
+            entry = expected.pop(os.path.normcase(os.path.normpath(path)), None)
+
+            if entry is None:
+                unlisted.append(path)
+                continue
+
+            note("checking %s" % os.path.relpath(path, here))
+            sha = file_sha256(path)
+            checked += 1
+
+            if os.path.getsize(path) != entry.get("size") or sha != str(entry.get("sha256", "")).lower():
+                problems.append("%s: SHA-256 %s, the manifest says %s" % (path, sha, entry.get("sha256")))
+
+    for path in expected:
+        problems.append("%s: in the manifest but missing" % path)
+
+    if unlisted and not allow_unlisted:
+        for path in unlisted[:20]:
+            problems.append("%s: not in the manifest (pass --allow-unlisted-models to place it anyway)" % path)
+    elif unlisted:
+        for path in unlisted:
+            note("warning: %s is not in the manifest and was not checked" % path)
+
+    if problems:
+        for line in problems[:20]:
+            note("  " + line)
+        raise SystemExit("the bundle's model files do not match the manifest (%d problem(s)); nothing more "
+                         "was placed" % len(problems))
+
+    note("checked %d model file(s) against their SHA-256" % checked)
+
+
+def check_zip_digest(here, zip_path):
+    sha = file_sha256(zip_path)
+    note("offline-bundle.zip SHA-256: %s" % sha)
+    note("compare it with the value recorded when the bundle was built")
+    recorded_file = zip_path + ".sha256"
+
+    if os.path.isfile(recorded_file):
+        with open(recorded_file, "r", encoding="utf-8") as handle:
+            recorded = handle.read().split()[:1]
+
+        if recorded and recorded[0].lower() != sha:
+            raise SystemExit("offline-bundle.zip does not match offline-bundle.zip.sha256 (%s); nothing was "
+                             "placed" % recorded[0])
 
 
 def merge_tree(src, dst):
@@ -3329,10 +3574,18 @@ def report(where, manifest, placed, new_root):
 
 def main():
     base = None
+    allow_unlisted = False
     args = sys.argv[1:]
 
-    if len(args) >= 2 and args[0] == "--base":
-        base = args[1]
+    while args:
+        if args[0] == "--base" and len(args) >= 2:
+            base = args[1]
+            args = args[2:]
+        elif args[0] == "--allow-unlisted-models":
+            allow_unlisted = True
+            args = args[1:]
+        else:
+            raise SystemExit("unknown option: %s" % args[0])
 
     here = os.path.dirname(os.path.abspath(__file__))
     zip_path = os.path.join(here, "offline-bundle.zip")
@@ -3340,15 +3593,19 @@ def main():
     if not os.path.isfile(zip_path):
         raise SystemExit("no offline-bundle.zip next to this script: %s" % zip_path)
 
-    where = roots(base)
-    os.makedirs(where["app"], exist_ok=True)
-    os.makedirs(where["scripts"], exist_ok=True)
+    check_zip_digest(here, zip_path)
 
     try:
         with zipfile.ZipFile(zip_path) as zf:
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
             if not isinstance(manifest, dict):
                 raise ValueError("manifest.json is not a JSON object")
+            verify_zip(zf, manifest)
+            verify_models(here, manifest, allow_unlisted)
+
+            where = roots(base)
+            os.makedirs(where["app"], exist_ok=True)
+            os.makedirs(where["scripts"], exist_ok=True)
             reconstitute(zf, where, manifest)
     except (zipfile.BadZipFile, KeyError, ValueError) as exc:
         raise SystemExit("invalid or damaged offline-bundle.zip (%s)" % exc)
