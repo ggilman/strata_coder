@@ -1817,8 +1817,8 @@ Options:
                              opening OpenCode the run ends with a small
                              window that holds the server - its Close
                              button stops the server and ends the process.
-   -StartOpencode             Force Start OpenCode on for this run, even when
-                             setup.json has it unchecked.
+                             Saved for later runs, like the menu's box.
+   -StartOpencode             Turn Start OpenCode back on (saved).
    -MakeOffline               Build an offline installer bundle: a GUI window
                              (console menu with -NoGui) chooses which pieces to
                              pack - Strata, OpenCode, ripgrep and any models
@@ -7407,6 +7407,10 @@ def main():
             else:
                 write_ok("API key off: the server answers loopback requests without a key "
                          "(still required when it listens beyond this PC)")
+
+        if state["opencode_specified"] and not state["setup"] and not state["check_only"]:
+            # -NoOpencode / -StartOpencode stay in effect for later runs, as the setup menu's box does
+            saved_setup = update_setup({"startOpencode": not state["no_opencode"]})
 
         if args.request_log:
             saved_setup = update_setup({"requestLog": None if args.request_log == "on" else False})
