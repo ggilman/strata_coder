@@ -110,6 +110,7 @@ WSL_DISTRO_ENV = "STRATA_WSL_DISTRO"
 SCRIPT_PATH = os.path.abspath(__file__)
 MENU_PATH = os.path.join(os.path.dirname(SCRIPT_PATH), "setup.py")
 STATUS_PATH = os.path.join(os.path.dirname(SCRIPT_PATH), "status.py")
+INTEGRITY_PATH = os.path.join(os.path.dirname(SCRIPT_PATH), "integrity.py")
 
 PINNED_STRATA = "v0.2.13"
 
@@ -1716,6 +1717,64 @@ def load_setup():
 
 def load_status():
     return load_companion(STATUS_PATH, "strata_status_panel", "to show the status panel")
+
+
+def load_integrity():
+    return load_companion(INTEGRITY_PATH, "strata_integrity", "to check model hashes, keys and pins")
+
+
+# ----------------------------------------------------------------------------------------------------
+# Model hashes in state.json (Wingman reads model_id, sha256 and shards)
+# ----------------------------------------------------------------------------------------------------
+
+def _hash_progress():
+    shown = {}
+
+    def progress(path, done, total):
+        step = int(done * 10 / total) if total else 10
+        if shown.get(path) != step:
+            shown[path] = step
+            if step in (0, 5, 10):
+                write_info("hashing %s: %d%%" % (os.path.basename(path), step * 10))
+
+    return progress
+
+
+def record_model_hashes(strata_root, tag, model_id=None):
+    """Hash every file of the configured model and record it in state.json, after Strata's setup has verified
+    the files. Returns the record, or None when the config names no GGUF files."""
+    integrity = load_integrity()
+    config = read_json(os.path.join(strata_root, "strata-%s.json" % tag)) or {}
+    paths = integrity.model_files(config, strata_root)
+
+    if not paths:
+        write_warn("the model config names no GGUF files; no model hash was recorded")
+        return None
+
+    total_gb = sum(os.path.getsize(p) for p in paths if os.path.isfile(p)) / (1024 ** 3)
+    write_info("recording the model's SHA-256 (%d file(s), %.1f GB; this can take a few minutes)"
+               % (len(paths), total_gb))
+
+    check = integrity.check_model(paths, None, force=True, progress=_hash_progress())
+
+    if check.missing:
+        fail("model file(s) missing after setup: %s" % ", ".join(check.missing),
+             "Run the script again so Strata's setup downloads and verifies them.")
+
+    record = integrity.model_record(model_id or config.get("model_name") or tag, check.shards)
+    save_model_record(record)
+    write_ok("model SHA-256 recorded: %s" % record["sha256"])
+    return record
+
+
+def save_model_record(record):
+    state = read_json(STATE_PATH)
+    state = state if isinstance(state, dict) else {}
+    # a split model has no single file: Wingman would hash only model_path's file
+    state.pop("model_path", None)
+    state.update(record)
+    os.makedirs(APP_DIR, exist_ok=True)
+    write_text_file(STATE_PATH, json.dumps(state, indent=2))
 
 
 def _enable_dpi_awareness():
@@ -6913,6 +6972,8 @@ def main():
                     "DataDir": data_dir,
                 })
 
+                record_model_hashes(strata_root, tag)
+
                 if (old_root and old_root.lower().startswith(APP_DIR.lower())
                         and old_root != new_root):
                     try:
@@ -6995,6 +7056,8 @@ def main():
                 "Model": tag,
                 "DataDir": data_dir,
             })
+
+            record_model_hashes(strata_root, tag)
 
             write_ok("model %s is configured" % tag)
         elif state["tune"]:
@@ -7387,6 +7450,12 @@ def main():
 
         write_info("Strata health model: %s" % health.get("model"))
         write_info("OpenAI API model ID: %s" % model_id)
+
+        recorded_state = read_json(STATE_PATH) or {}
+
+        if recorded_state.get("shards") and recorded_state.get("model_id") != model_id:
+            recorded_state["model_id"] = model_id
+            write_text_file(STATE_PATH, json.dumps(recorded_state, indent=2))
 
         ok, error, _reply = strata_chat_completion(port, model_id)
 
