@@ -9,9 +9,13 @@ flowchart LR
     CLI["strata-coder.py<br/>(main CLI, entry point)"]
     SETUP["setup.py<br/>(setup menu / GUI)"]
     STATUS["status.py<br/>(status panel / GUI)"]
+    INTEG["integrity.py<br/>(model hashes, API key,<br/>pins, request log; stdlib only)"]
+    PINS[("pins.json<br/>(download lock table)")]
 
     CLI -- "load_setup()<br/>importlib.util" --> SETUP
     CLI -- "load_status()<br/>importlib.util" --> STATUS
+    CLI -- "load_integrity()<br/>importlib.util" --> INTEG
+    CLI -- "load_pins()" --> PINS
     SETUP -- "load_cli()<br/>importlib.util" --> CLI
     STATUS -- "load_cli()<br/>importlib.util" --> CLI
 
