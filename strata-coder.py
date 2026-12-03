@@ -69,7 +69,7 @@ API_KEY_PATH = os.path.join(APP_DIR, "api-key")
 
 # setup.json keys set by their own switches (-ApiKey, -NoNetwork, -ModelSource, ...): a new -Setup keeps them
 PRESERVED_SETUP_KEYS = ("requireApiKey", "api_key_file", "noNetwork", "modelSource", "keepConversationSpill",
-                        "requestLog")
+                        "requestLog", "sandboxBind")
 DOWNLOAD_DIR = os.path.join(APP_DIR, "downloads")
 LOG_DIR = os.path.join(APP_DIR, "logs")
 UNPACK_DIR = os.path.join(APP_DIR, "strata-unpack")
@@ -1617,6 +1617,12 @@ Options:
                              only, and reaches the server through
                              STRATA_API_KEY. A server that listens beyond
                              this PC always requires it.
+  -SandboxBind <address>     With OpenCode in a Docker/Podman container and
+                             Strata on the host, listen on this address
+                             (saved) instead of 0.0.0.0, e.g. the container
+                             bridge's gateway, so the port is not on the
+                             LAN. "default" goes back to 0.0.0.0. Either
+                             way the API key is required.
   -Alias                     Add the scode shortcut. Pick the shell with
                              -AliasShell: auto (default), cmd, powershell,
                              bash, or zsh.
@@ -6388,6 +6394,7 @@ def parse_args():
     parser.add_argument("-Update", dest="update", action="store_true")
     parser.add_argument("-Verify", dest="verify", action="store_true")
     parser.add_argument("-ApiKey", dest="api_key", choices=["on", "off"])
+    parser.add_argument("-SandboxBind", dest="sandbox_bind")
     parser.add_argument("-Stop", dest="stop", action="store_true")
     parser.add_argument("-Status", dest="status", action="store_true")
     parser.add_argument("-Setup", dest="setup", action="store_true")
@@ -6673,6 +6680,20 @@ def main():
             else:
                 write_ok("API key off: the server answers loopback requests without a key "
                          "(still required when it listens beyond this PC)")
+
+        if args.sandbox_bind is not None:
+            address = args.sandbox_bind.strip()
+
+            if address and address.lower() not in ("default", "none"):
+                try:
+                    socket.inet_aton(address)
+                except OSError:
+                    fail("-SandboxBind needs an IPv4 address, e.g. the Docker bridge's 172.17.0.1.")
+
+            saved_setup = update_setup({"sandboxBind": address if address.lower() not in ("", "default", "none")
+                                        else None})
+            write_ok("with OpenCode in a container, the server listens on %s"
+                     % (saved_setup.get("sandboxBind") or "0.0.0.0 (the default)"))
 
         if state["setup"] and not state["check_only"]:
             if run_setup_menu(state):
@@ -7500,12 +7521,19 @@ def main():
                 except OSError:
                     pass
 
-            # the key is optional on loopback; a server that listens beyond this PC always requires it
-            binds_beyond_loopback = bool(sandbox_backend) and not (strata_sandbox_backend or strata_wsl_handle)
+            # OpenCode in a container with Strata on the host: the server must listen where the container can
+            # reach it. 0.0.0.0 unless the site set an address (-SandboxBind, e.g. the Docker bridge's), and
+            # the key is optional on loopback but always required when the server listens beyond it
+            bind_host = None
+
+            if sandbox_backend and not (strata_sandbox_backend or strata_wsl_handle):
+                bind_host = str((read_json(SETUP_PATH) or {}).get("sandboxBind") or "0.0.0.0").strip()
+
+            binds_beyond_loopback = bool(bind_host) and bind_host not in ("127.0.0.1", "localhost", "::1")
             server_key = prepare_api_key(
                 read_json(SETUP_PATH), must=binds_beyond_loopback,
-                why="it listens on 0.0.0.0 so the OpenCode container can reach it" if binds_beyond_loopback
-                else "")
+                why="it listens on %s so the OpenCode container can reach it" % bind_host
+                if binds_beyond_loopback else "")
 
             if strata_sandbox_backend:
                 write_info("Strata runs in container '%s' on internal network '%s' "
@@ -7532,10 +7560,14 @@ def main():
                     # the environment, never the command line: other users can read command lines
                     env["STRATA_API_KEY"] = server_key
 
-                if sandbox_backend:
+                if bind_host:
                     env["STRATA_ALLOWED_HOSTS"] = "%s,host.docker.internal" % SANDBOX_RELAY
-                    write_info("the server will listen on 0.0.0.0 so the container can reach it; "
-                               "every request must carry the API key")
+                    write_info("the server will listen on %s so the container can reach it; "
+                               "every /v1 request must carry the API key" % bind_host)
+
+                    if bind_host == "0.0.0.0":
+                        write_info("to keep the port off the network entirely, set the container bridge's "
+                                   "address: scode -SandboxBind <address> (see README, API key)")
 
                 popen_kwargs = {}
                 if IS_WINDOWS:
@@ -7557,7 +7589,7 @@ def main():
                     server_process = subprocess.Popen(
                         [python, os.path.join(strata_root, "serve", "server.py"),
                          "--engine", "strata", "--config", strata_config_path, "--port", str(port)] +
-                        (["--host", "0.0.0.0"] if sandbox_backend else []),
+                        (["--host", bind_host] if bind_host else []),
                         cwd=strata_root,
                         stdin=subprocess.DEVNULL,
                         stdout=log_handle,
