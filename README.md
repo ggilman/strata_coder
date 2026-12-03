@@ -398,10 +398,10 @@ set STRATA_ENDPOINT=http://127.0.0.1:8090/v1  # then start Wingman
 model, so expect well under Flash-Next's speed: compare the two on the same tasks before preferring it.
 
 Every download is checked against a SHA-256 in `PINS` (top of `opencode-adapter.py`); a file that fails is removed,
-and `serve` refuses a file that changed since `fetch` checked it. The Q4_K_M, UD-IQ3_XXS and adapter files are pinned
-(hashed from copies fetched on 2026-11-25: confirm them against the SHA-256 on each file's Hugging Face page). The
-llama.cpp `b12728` zips, Q8_0 and UD-Q2_K_XL are not pinned yet: `fetch` refuses them and prints the hash it found;
-check it against the publisher and pass `--sha256 <file>=<hex>` (or add it to `PINS`). A llama.cpp folder fetched
+and `serve` refuses a file that changed since `fetch` checked it. Every model file and llama.cpp `b12728` zip is
+pinned to the SHA-256 its publisher lists (Hugging Face's file hashes, GitHub's release-asset digests; checked
+2026-12-03), and each Hugging Face repository is fetched at a fixed revision, not `main`, so a re-upload cannot
+change what is downloaded. A llama.cpp folder fetched
 before these checks is fetched again. `fetch` makes no downloads while `-NoNetwork` is on.
 
 ## Security controls
@@ -463,9 +463,11 @@ pinned, is removed and the run stops, printing the SHA-256 it found:
 - `images.<name:tag>`: the registry digest of `debian:bookworm-slim` (the sandbox images' base, built as
   `FROM debian:bookworm-slim@sha256:...`) and `alpine/socat:latest` (pulled by digest and tagged).
 
-Entries the maintainer could not verify offline are `null` in this branch, so those downloads stop until they are
-filled in: download each file on a trusted, networked PC, check it against the publisher's published hash, and
-add it (`scode -PinHash <file>`). `STRATA_ALLOW_UNPINNED=1` (Strata's own switch) lets a tester proceed with a warning;
+Every entry is filled in (2026-12-03): Strata v0.2.13 by the digest of its source files (two downloads agreed, and the
+zip names the commit tag v0.2.13 points to), ripgrep 15.2.0 by the hashes ripgrep publishes beside each asset, OpenCode
+v2.4.4 by GitHub's release-asset digests, and the base images by their Docker Hub index digests. To move to a new
+version, download it on a trusted, networked PC, check it against the publisher's hash, and add it
+(`scode -PinHash <file>`). `STRATA_ALLOW_UNPINNED=1` (Strata's own switch) lets a tester proceed with a warning;
 it is refused with `-NoNetwork`. Strata's own downloads stay under Strata's pins (`setup.py` pins every model
 repository to a commit and every file to a SHA-256); the Linux engine comes from Strata's signed feed; Debian
 packages are checked by apt against Debian's keys.
