@@ -1865,6 +1865,11 @@ Options:
                              finished request's time, model, client,
                              token counts, duration and status - never a
                              prompt or an answer.
+  -KeepConversationSpill on|off
+                             Keep the engine's parked conversations
+                             (<model folder>\\conversation-spill, derived
+                             from prompts) between sessions (saved; off by
+                             default: emptied when the server starts/stops).
   -PinHash <path>            Print the values pins.json needs: a file's
                              SHA-256, and for an archive or folder the
                              digest of its files (the Strata source pin).
@@ -2218,6 +2223,46 @@ def run_request_log_worker(port, client):
         unlock_file(lock)
 
 
+def clear_conversation_spill(data_dir):
+    """The engine can park conversations (their KV cache, derived from prompt text) in
+    <model folder>/conversation-spill. Unless -KeepConversationSpill on, scode empties it when the server
+    starts and stops, so nothing derived from a prompt stays on disk between sessions."""
+    if not data_dir or (read_json(SETUP_PATH) or {}).get("keepConversationSpill"):
+        return
+
+    spill = os.path.join(data_dir, "conversation-spill")
+
+    if not os.path.isdir(spill):
+        return
+
+    removed = 0
+
+    for entry in os.listdir(spill):
+        if entry == ".lock":
+            continue
+
+        path = os.path.join(spill, entry)
+
+        try:
+            if os.path.isdir(path):
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+            removed += 1
+        except OSError:
+            pass
+
+    if removed:
+        write_info("removed %d parked conversation file(s) from %s" % (removed, spill))
+
+
+def warn_prompt_retention(strata_config):
+    """Strata keeps prompt text only in its API monitor, in memory, and only when the config turns it on."""
+    if isinstance(strata_config, dict) and strata_config.get("api_monitor"):
+        write_warn("this Strata config turns on the API monitor (\"api_monitor\"), which keeps the last 100 "
+                   "prompts and answers in the server's memory; remove it from the config to keep none")
+
+
 def save_model_record(record):
     state = read_json(STATE_PATH)
     state = state if isinstance(state, dict) else {}
@@ -2380,6 +2425,8 @@ def session_hold_gui():
 
     if stop_strata_servers(port) == 0:
         write_skip("no Strata server process was found")
+
+    clear_conversation_spill((read_json(STATE_PATH) or {}).get("DataDir"))
 
 
 def run_setup_menu(state):
@@ -7061,6 +7108,7 @@ def parse_args():
     parser.add_argument("-PinHash", dest="pin_hash")
     parser.add_argument("-NoNetwork", dest="no_network", choices=["on", "off"])
     parser.add_argument("-RequestLog", dest="request_log", choices=["on", "off"])
+    parser.add_argument("-KeepConversationSpill", dest="keep_spill", choices=["on", "off"])
     parser.add_argument("-RequestLogWorker", dest="request_log_worker", type=int)
     parser.add_argument("-RequestLogClient", dest="request_log_client", default="127.0.0.1")
     parser.add_argument("-ModelSource", dest="model_source")
@@ -7226,6 +7274,8 @@ def main():
             if stop_strata_servers() == 0:
                 write_skip("no Strata server process was found")
 
+            clear_conversation_spill((read_json(STATE_PATH) or {}).get("DataDir"))
+
             # best effort: a WSL relay left behind by an interrupted sandbox session
             stop_wsl = wsl_exe()
             stop_distro = (os.environ.get(WSL_DISTRO_ENV) or "").strip()
@@ -7361,6 +7411,11 @@ def main():
         if args.request_log:
             saved_setup = update_setup({"requestLog": None if args.request_log == "on" else False})
             write_ok("request log %s: %s" % (args.request_log, REQUEST_LOG_PATH))
+
+        if args.keep_spill:
+            saved_setup = update_setup({"keepConversationSpill": True if args.keep_spill == "on" else None})
+            write_ok("parked conversations are %s when the server starts and stops"
+                     % ("kept" if args.keep_spill == "on" else "removed"))
 
         if args.no_network:
             saved_setup = update_setup({"noNetwork": True if args.no_network == "on" else None})
@@ -8247,6 +8302,9 @@ def main():
             if not os.path.isfile(strata_config_path):
                 fail("Strata model configuration was not found: %s" % strata_config_path)
 
+            warn_prompt_retention(strata_config)
+            clear_conversation_spill(data_dir)
+
             os.makedirs(LOG_DIR, exist_ok=True)
 
             if os.path.isfile(server_log):
@@ -8639,6 +8697,8 @@ def main():
 
         if stop_strata_servers(port) == 0:
             write_skip("no Strata server process was found")
+
+        clear_conversation_spill(data_dir)
     except SystemExit:
         close_session_resources()
         raise
