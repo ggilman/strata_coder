@@ -10,23 +10,29 @@
   "strata": {
     "versions": {
       "v0.2.13": {
-        "tree": null
+        "tree": "4351b105cea3b0ccf60881bd1c9a6df4d28d5116dcb045bfc338447fa8659038"
       }
     }
   },
   "opencode": {
-    "versions": {}
+    "versions": {
+      "v2.4.4": {
+        "opencode-windows-x64-baseline.zip": "d4bfb040fc558f7fa7ebd77319e2aa2fdea9f847cce765a77b852b25d70b12ae",
+        "opencode-linux-x64-baseline.tar.gz": "c70a43cb2fbbf9724aaba2c7fa47124f5af434f382083fab01508e08ed51c93c",
+        "opencode-linux-x64.tar.gz": "c70a43cb2fbbf9724aaba2c7fa47124f5af434f382083fab01508e08ed51c93c"
+      }
+    }
   },
   "ripgrep": {
     "versions": {
       "15.2.0": {
-        "ripgrep-15.2.0-x86_64-pc-windows-msvc.zip": null,
-        "ripgrep-15.2.0-x86_64-unknown-linux-musl.tar.gz": null
+        "ripgrep-15.2.0-x86_64-pc-windows-msvc.zip": "71b2fef860abe467217a538ff31de02f5258807c0129f771846f87bd029aafc5",
+        "ripgrep-15.2.0-x86_64-unknown-linux-musl.tar.gz": "33e15bcf1624b25cdd2a55813a47a2f95dbe126268203e76aa6a585d1e7b149c"
       }
     }
   },
   "images": {
-    "debian:bookworm-slim": null,
-    "alpine/socat:latest": null
+    "debian:bookworm-slim": "sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+    "alpine/socat:latest": "sha256:c95c67c1b4860a195bb2ea1351cb8388e1ec1bf4636633ccac7e0d19661ed5fe"
   }
 }
