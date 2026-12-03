@@ -65,6 +65,11 @@ OPENCODE_EXE = os.path.join(OPENCODE_DIR, "opencode.exe" if IS_WINDOWS else "ope
 OPENCODE_CFG = os.path.join(APP_DIR, "opencode.json")
 STATE_PATH = os.path.join(APP_DIR, "state.json")
 SETUP_PATH = os.path.join(APP_DIR, "setup.json")
+API_KEY_PATH = os.path.join(APP_DIR, "api-key")
+
+# setup.json keys set by their own switches (-ApiKey, -NoNetwork, -ModelSource, ...): a new -Setup keeps them
+PRESERVED_SETUP_KEYS = ("requireApiKey", "api_key_file", "noNetwork", "modelSource", "keepConversationSpill",
+                        "requestLog")
 DOWNLOAD_DIR = os.path.join(APP_DIR, "downloads")
 LOG_DIR = os.path.join(APP_DIR, "logs")
 UNPACK_DIR = os.path.join(APP_DIR, "strata-unpack")
@@ -928,9 +933,77 @@ def show_log_tail(path, lines=25):
 # Strata server helpers
 # ----------------------------------------------------------------------------------------------------
 
+def api_key_file(saved=None):
+    """Where the server's API key lives: the file setup.json's api_key_file names, else <app dir>/api-key."""
+    saved = read_json(SETUP_PATH) if saved is None else saved
+    path = (saved or {}).get("api_key_file") if isinstance(saved, dict) else None
+    return path if isinstance(path, str) and path.strip() else API_KEY_PATH
+
+
+def client_api_key():
+    """The key scode's own requests send: $STRATA_API_KEY, else the key file, else None (no key)."""
+    from_env = (os.environ.get("STRATA_API_KEY") or "").strip()
+
+    if from_env and from_env.lower() != "none":
+        return from_env
+
+    return load_integrity().read_key_file(api_key_file())
+
+
+def add_api_key(request):
+    key = client_api_key()
+    request.add_header("Authorization", "Bearer " + (key or "local"))
+    return request
+
+
+def update_setup(changes):
+    """Merge changes into setup.json (None removes a key) and return the new contents."""
+    current = read_json(SETUP_PATH)
+    current = current if isinstance(current, dict) else {}
+
+    for key, value in changes.items():
+        if value is None:
+            current.pop(key, None)
+        else:
+            current[key] = value
+
+    os.makedirs(APP_DIR, exist_ok=True)
+    write_text_file(SETUP_PATH, json.dumps(current, indent=2))
+    return current
+
+
+def api_key_required(saved):
+    return bool((saved or {}).get("requireApiKey")) if isinstance(saved, dict) else False
+
+
+def prepare_api_key(saved, must=False, why=""):
+    """The key the server will require, generated owner-only on first use, or None when the key is off.
+    setup.json records the key file's path (api_key_file), never the key."""
+    if not (must or api_key_required(saved)):
+        return None
+
+    path = api_key_file(saved)
+
+    try:
+        key, created = load_integrity().ensure_api_key(path)
+    except OSError as exc:
+        fail("could not create the API key file %s (%s)." % (path, exc))
+
+    if created:
+        write_ok("API key created: %s (readable by this user only)" % path)
+
+    if why:
+        write_info("the server requires the API key: %s" % why)
+
+    if (read_json(SETUP_PATH) or {}).get("api_key_file") != path:
+        update_setup({"api_key_file": path})
+
+    return key
+
+
 def strata_health(server_port):
     try:
-        request = urllib.request.Request("http://127.0.0.1:%d/health" % server_port)
+        request = add_api_key(urllib.request.Request("http://127.0.0.1:%d/health" % server_port))
         with urllib.request.urlopen(request, timeout=5) as response:
             health = json.load(response)
         if isinstance(health, dict) and health.get("service") == "strata":
@@ -942,7 +1015,7 @@ def strata_health(server_port):
 
 def strata_models(server_port):
     try:
-        request = urllib.request.Request("http://127.0.0.1:%d/v1/models" % server_port)
+        request = add_api_key(urllib.request.Request("http://127.0.0.1:%d/v1/models" % server_port))
         with urllib.request.urlopen(request, timeout=10) as response:
             body = json.load(response)
         if not isinstance(body, dict):
@@ -976,7 +1049,7 @@ def strata_chat_completion(server_port, model_id):
             "http://127.0.0.1:%d/v1/chat/completions" % server_port,
             data=body, method="POST")
         request.add_header("Content-Type", "application/json")
-        request.add_header("Authorization", "Bearer local")
+        add_api_key(request)
         with urllib.request.urlopen(request, timeout=180) as response:
             return True, None, json.load(response)
     except Exception as exc:
@@ -1538,6 +1611,12 @@ Options:
                              starts (otherwise only files whose size or
                              modified time changed are hashed) and stop on
                              any mismatch with the SHA-256 in state.json.
+  -ApiKey on|off             Require an API key on the server's /v1 API
+                             (saved; off by default). The key is generated
+                             into <app dir>\\api-key, readable by this user
+                             only, and reaches the server through
+                             STRATA_API_KEY. A server that listens beyond
+                             this PC always requires it.
   -Alias                     Add the scode shortcut. Pick the shell with
                              -AliasShell: auto (default), cmd, powershell,
                              bash, or zsh.
@@ -2575,8 +2654,13 @@ def build_offline_bundle(selection):
     if rg_source:
         file_entries.append(("ripgrep/" + os.path.basename(rg_source), rg_source))
 
-    if os.path.isfile(SETUP_PATH):
-        file_entries.append(("settings/setup.json", SETUP_PATH))
+    # setup.json goes in without the API key settings (written with writestr below): the offline machine
+    # makes its own key when -ApiKey on is kept ("requireApiKey" stays)
+    bundle_setup = read_json(SETUP_PATH) if os.path.isfile(SETUP_PATH) else None
+
+    if isinstance(bundle_setup, dict):
+        for secret_key in ("api_key", "apiKey", "api_key_file"):
+            bundle_setup.pop(secret_key, None)
 
     if os.path.isfile(STRATA_SETTINGS_PATH):
         file_entries.append(("settings/strata-settings.json", STRATA_SETTINGS_PATH))
@@ -2616,6 +2700,9 @@ def build_offline_bundle(selection):
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as handle:
             for arcname, src in file_entries:
                 handle.write(src, arcname)
+
+            if isinstance(bundle_setup, dict):
+                handle.writestr("settings/setup.json", json.dumps(bundle_setup, indent=2))
 
             if strata_source:
                 arc_root = "strata/" + os.path.basename(strata_source)
@@ -3719,6 +3806,11 @@ def prompt_setup_params(spec, state):
         "strataIsolation": selected_strata_isolation,
         "startOpencode": selected_start_opencode,
     }
+
+    # settings the setup questions do not ask about survive a new setup
+    for key in PRESERVED_SETUP_KEYS:
+        if isinstance(saved, dict) and key in saved and key not in config:
+            config[key] = saved[key]
 
     os.makedirs(APP_DIR, exist_ok=True)
     write_text_file(SETUP_PATH, json.dumps(config, indent=2))
@@ -5082,11 +5174,12 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
     base_url = "http://host.docker.internal"
     probe_port = port
 
+    # the probes ask /health, which needs no API key, so no key goes onto a probe's command line
     if sandbox_models_reachable(backend, tool, tag,
-                                "http://%s:%d/v1/models" % (STRATA_SANDBOX_CONTAINER, port)):
+                                "http://%s:%d/health" % (STRATA_SANDBOX_CONTAINER, port)):
         base_url = "http://%s" % STRATA_SANDBOX_CONTAINER
         probe_port = port
-    elif not sandbox_models_reachable(backend, tool, tag, "http://host.docker.internal:%d/v1/models" % port):
+    elif not sandbox_models_reachable(backend, tool, tag, "http://host.docker.internal:%d/health" % port):
         write_info("the internal network resolves no outside names (normal); "
                    "routing the model connection through the socat relay")
 
@@ -5101,7 +5194,7 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
         probe_port = SANDBOX_RELAY_PORT
 
         if not sandbox_models_reachable(backend, tool, tag,
-                                        "http://%s:%d/v1/models" % (SANDBOX_RELAY, SANDBOX_RELAY_PORT)):
+                                        "http://%s:%d/health" % (SANDBOX_RELAY, SANDBOX_RELAY_PORT)):
             run_native(tool, ["rm", "-f", SANDBOX_RELAY])
             fail("the Strata server refused the sandboxed connection through the relay.",
                  "A server started before the sandbox was turned on listens only on 127.0.0.1 and lacks the "
@@ -5118,7 +5211,9 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
         "--hostname", "strata-sandbox",
         "-v", "%s:%s" % (PROJECT_DIR, mount),
         "-w", mount,
-        "-e", "OPENCODE_CONFIG_CONTENT=" + sandbox_json,
+        # copied from this process's environment ("-e NAME"): the config carries the API key when one is on,
+        # and a docker/podman command line is readable by every user
+        "-e", "OPENCODE_CONFIG_CONTENT",
         "-e", "HTTP_PROXY=" + OFFLINE_PROXY_URL,
         "-e", "HTTPS_PROXY=" + OFFLINE_PROXY_URL,
         "-e", "http_proxy=" + OFFLINE_PROXY_URL,
@@ -5145,7 +5240,7 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
     write_info("project folder mounted at %s (read-write)" % mount)
 
     try:
-        subprocess.run(arguments)
+        subprocess.run(arguments, env=dict(os.environ, OPENCODE_CONFIG_CONTENT=sandbox_json))
     finally:
         reset_terminal_mouse()
 
@@ -5268,7 +5363,7 @@ WSL_PROBE_SH = '''#!/bin/sh
 socat TCP-LISTEN:"$1",fork,reuseaddr UNIX-CONNECT:/run/strata-coder-wsl/relay.sock &
 SPID=$!
 sleep 1
-python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$1/v1/models', timeout=10).read(64)"
+python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$1/health', timeout=10).read(64)"
 RC=$?
 kill $SPID 2>/dev/null
 exit $RC
@@ -5972,7 +6067,8 @@ def start_strata_host_relay(tool, port):
     return True
 
 
-def start_strata_container_server(backend_name, image_tag, strata_root, tag, strata_config, port, server_log):
+def start_strata_container_server(backend_name, image_tag, strata_root, tag, strata_config, port, server_log,
+                                  api_key=None):
     backend = CONTAINER_BACKENDS[backend_name]
     tool, detail = container_ready(backend)
 
@@ -5999,6 +6095,13 @@ def start_strata_container_server(backend_name, image_tag, strata_root, tag, str
         "--shm-size", "16g",
         "-e", "STRATA_ALLOWED_HOSTS=" + allowed_hosts,
     ]
+
+    container_env = dict(os.environ)
+
+    if api_key:
+        # "-e NAME" with no value copies it from this process's environment: the key stays off the command line
+        container_env["STRATA_API_KEY"] = api_key
+        arguments += ["-e", "STRATA_API_KEY"]
 
     for host_path, container_path, read_only in mounts:
         spec = "%s:%s%s" % (host_path, container_path, ":ro" if read_only else "")
@@ -6034,6 +6137,7 @@ def start_strata_container_server(backend_name, image_tag, strata_root, tag, str
             stdin=subprocess.DEVNULL,
             stdout=log_handle,
             stderr=subprocess.STDOUT,
+            env=container_env,
             **popen_kwargs
         )
     finally:
@@ -6174,7 +6278,7 @@ def wsl_start_strata_relay(wsl, distro, port):
              "Check that port %d is free inside WSL (%s) and run the script again." % (port, distro))
 
 
-def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, server_log):
+def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, server_log, api_key=None):
     wsl, distro = handle["wsl"], handle["distro"]
 
     stop_strata_wsl()
@@ -6202,7 +6306,19 @@ def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, serve
     rewritten_cfg = read_json(rewritten_path) or {}
     rewritten_cfg["exe"] = "/strata-engine-bin/strata"
     rewritten_cfg["lib_dirs"] = ["/strata-engine-bin", "/usr/lib/wsl/lib"]
+
+    if api_key:
+        # the server reads "api_key" from its config; wsl.exe and nspawn command lines never carry it
+        rewritten_cfg["api_key"] = api_key
+    else:
+        rewritten_cfg.pop("api_key", None)
+
     write_text_file(rewritten_path, json.dumps(rewritten_cfg, indent=2))
+
+    if api_key:
+        ok, detail = load_integrity().restrict_to_owner(rewritten_path)
+        if not ok:
+            write_warn("could not limit %s to this user (%s)" % (rewritten_path, detail))
 
     extras = [
         "--setenv=LD_LIBRARY_PATH=/strata-engine-bin:/usr/lib/wsl/lib",
@@ -6271,6 +6387,7 @@ def parse_args():
                         choices=["quick", "thorough"])
     parser.add_argument("-Update", dest="update", action="store_true")
     parser.add_argument("-Verify", dest="verify", action="store_true")
+    parser.add_argument("-ApiKey", dest="api_key", choices=["on", "off"])
     parser.add_argument("-Stop", dest="stop", action="store_true")
     parser.add_argument("-Status", dest="status", action="store_true")
     parser.add_argument("-Setup", dest="setup", action="store_true")
@@ -6545,6 +6662,17 @@ def main():
         # --------------------------------------------------------------------------------------------
 
         saved_setup = read_json(SETUP_PATH)
+
+        if args.api_key:
+            saved_setup = update_setup({"requireApiKey": args.api_key == "on"})
+
+            if args.api_key == "on":
+                prepare_api_key(saved_setup)
+                write_ok("API key on: the server requires it from the next start (Wingman and scode read "
+                         "it from %s)" % api_key_file(saved_setup))
+            else:
+                write_ok("API key off: the server answers loopback requests without a key "
+                         "(still required when it listens beyond this PC)")
 
         if state["setup"] and not state["check_only"]:
             if run_setup_menu(state):
@@ -7372,6 +7500,13 @@ def main():
                 except OSError:
                     pass
 
+            # the key is optional on loopback; a server that listens beyond this PC always requires it
+            binds_beyond_loopback = bool(sandbox_backend) and not (strata_sandbox_backend or strata_wsl_handle)
+            server_key = prepare_api_key(
+                read_json(SETUP_PATH), must=binds_beyond_loopback,
+                why="it listens on 0.0.0.0 so the OpenCode container can reach it" if binds_beyond_loopback
+                else "")
+
             if strata_sandbox_backend:
                 write_info("Strata runs in container '%s' on internal network '%s' "
                            "(host relay '%s' forwards 127.0.0.1:%d)"
@@ -7379,24 +7514,28 @@ def main():
                               STRATA_SANDBOX_HOST_RELAY, port))
                 server_process = start_strata_container_server(
                     strata_container_backend, strata_sandbox_tag,
-                    strata_root, tag, strata_config, port, server_log
+                    strata_root, tag, strata_config, port, server_log, server_key
                 )
             elif strata_wsl_handle:
                 write_info("Strata runs in a systemd-nspawn container in WSL distro '%s' "
                            "with --private-network (reverse relay forwards 127.0.0.1:%d)"
                            % (strata_wsl_handle["distro"], port))
                 server_process = start_strata_wsl_server(
-                    strata_wsl_handle, strata_root, tag, strata_config, port, server_log
+                    strata_wsl_handle, strata_root, tag, strata_config, port, server_log, server_key
                 )
             else:
                 env = dict(os.environ)
                 env["PYTHONUNBUFFERED"] = "1"
                 env["PYTHONIOENCODING"] = "utf-8"
 
+                if server_key:
+                    # the environment, never the command line: other users can read command lines
+                    env["STRATA_API_KEY"] = server_key
+
                 if sandbox_backend:
                     env["STRATA_ALLOWED_HOSTS"] = "%s,host.docker.internal" % SANDBOX_RELAY
                     write_info("the server will listen on 0.0.0.0 so the container can reach it; "
-                               "Windows Firewall blocks other devices by default")
+                               "every request must carry the API key")
 
                 popen_kwargs = {}
                 if IS_WINDOWS:
@@ -7565,7 +7704,19 @@ def main():
         if isolation != "none":
             open_code_config["permission"] = offline_permission_block()
 
+        # OpenCode gets the key in OPENCODE_CONFIG_CONTENT (the environment); the config file on disk names the
+        # key file instead ({file:...}), so the key itself is only ever in the owner-only key file
+        open_code_key = client_api_key()
+        open_code_file_config = open_code_config
+
+        if open_code_key:
+            open_code_config = json.loads(json.dumps(open_code_config))
+            open_code_config["provider"]["strata"]["options"]["apiKey"] = open_code_key
+            open_code_file_config["provider"]["strata"]["options"]["apiKey"] = \
+                "{file:%s}" % api_key_file().replace("\\", "/")
+
         open_code_json = json.dumps(open_code_config, indent=2)
+        open_code_file_json = json.dumps(open_code_file_config, indent=2)
 
         if opencode_off:
             write_skip("OpenCode config not written (Start OpenCode is off)")
@@ -7578,8 +7729,8 @@ def main():
                 except OSError:
                     pass
 
-            if old_open_code_json.strip() != open_code_json.strip():
-                write_text_file(OPENCODE_CFG, open_code_json)
+            if old_open_code_json.strip() != open_code_file_json.strip():
+                write_text_file(OPENCODE_CFG, open_code_file_json)
                 write_ok("OpenCode config written: " + OPENCODE_CFG)
             else:
                 write_skip("OpenCode config is already current")
