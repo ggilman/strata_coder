@@ -62,13 +62,21 @@ specific shell when detection picks the wrong one.
 | `strata-coder` | Sets up whatever is missing, starts the server, and opens OpenCode in the current folder |
 | `strata-coder -CheckOnly` | Shows the specs, the chosen model, disk space, and what is installed. Changes nothing |
 | `strata-coder -NoLaunch` | Sets up and starts the server only |
-| `strata-coder -NoOpencode` | Same as leaving Start OpenCode unchecked in the setup menu: OpenCode is never checked for or installed, isolation is ignored, and a run ends with a small window holding the server instead of OpenCode (its Close button stops the server); `-StartOpencode` forces it back on for the run |
+| `strata-coder -NoOpencode` | Same as leaving Start OpenCode unchecked in the setup menu: OpenCode is never checked for or installed, isolation is ignored, and a run ends with a small window holding the server instead of OpenCode (its Close button stops the server). Saved for later runs; `-StartOpencode` turns it back on |
 | `strata-coder -MakeOffline` | Builds an offline installer bundle (GUI menu, console with `-NoGui`): check boxes for the Strata install, OpenCode, ripgrep and every model folder found on this PC — all checked by default, uncheck any to leave out; a checked piece not on this PC is downloaded. The `-Dest` output folder (default `Documents\strata-offline-bundle`) gets one `offline-bundle.zip` (everything except the models), the chosen model folders copied loose beside it, and `reconstruct.py` — burn or copy the whole folder to media and reconstitute it on a machine with no network (see "The offline bundle" below) |
 | `strata-coder -Stop` | Stops the Strata server |
 | `strata-coder -Status` | Live dashboard of the running server: tokens/sec for the current answer plus the average over all answers, context use, GPU/RAM, uptime — in a GUI window when the machine can display one, otherwise refreshing in place in the console (Ctrl+C or closing the window quits) |
 | `python status.py [port]` | Opens the status dashboard directly; port defaults to the saved one |
 | `strata-coder -Tune` | Tunes the chosen model with Strata's auto-tuner (`thorough` by default, or `-Tune quick`) even if already configured |
-| `strata-coder -Update` | Moves Strata, OpenCode, and ripgrep to their newest releases |
+| `strata-coder -Update` | Moves Strata, OpenCode, and ripgrep to the newest releases pinned in `pins.json` |
+| `strata-coder -Verify` | Hashes every model file again before the server starts and stops on any mismatch (see [Security and compliance](#security-and-compliance)) |
+| `strata-coder -ApiKey on` | Requires an API key on the server (saved; `off` to stop requiring it) |
+| `strata-coder -NoNetwork on` | High-side switch (saved): no GitHub, feed, Hugging Face or registry calls at all |
+| `strata-coder -ModelSource <url\|folder>` | Where approved model weights come from (saved; `none` for Hugging Face) |
+| `strata-coder -SandboxBind <address>` | Where the server listens for a containerized OpenCode instead of `0.0.0.0` (saved) |
+| `strata-coder -RequestLog off` | Turns off the metadata-only request log (on by default) |
+| `strata-coder -KeepConversationSpill on` | Keeps the engine's parked conversations between sessions (removed by default) |
+| `strata-coder -PinHash <file>` | Prints the SHA-256 (and for an archive the file digest) to put in `pins.json` |
 | `strata-coder -Setup` | Setup-parameter menu (see below), then installs and configures everything and stops. Opens the GUI menu automatically when the machine can display one |
 | `python setup.py` | Opens the GUI setup window directly — same parameters as `-Setup` |
 | `strata-coder -NoGui` | Force the console versions of the setup menu and status dashboard |
@@ -287,6 +295,18 @@ if it does not run). A bundle built without OpenCode behaves exactly like Start 
 One hardware caveat: the Strata engine in the zip was compiled on the source PC — if the offline
 machine's GPU is very different, a `-Setup` run on a networked machine is the way back.
 
+**Integrity.** The zip's `manifest.json` records `{path, size, sha256}` for every file in the zip and every
+model file beside it (a model file's hash is taken from the source file, so a bad copy is caught).
+`reconstruct.py` checks all of them before it places anything and stops on any mismatch, on a file the
+manifest does not list, and on a bundle built before hashes were recorded. A GGUF dropped into `models\` by
+hand is not in the manifest: pass `--allow-unlisted-models` to place it anyway (Strata's setup checks it
+against its own pins when it configures it). `offline-bundle.zip.sha256` holds the zip's own SHA-256, which
+`reconstruct.py` prints: write it down when the bundle is built and compare, since anyone who can change the
+media can change that file too. The `-ApiKey` key and its path are left out of the bundled `setup.json`; the
+offline machine makes its own key. When the configured model is in the bundle, `strata-manifest.json` lists
+its hash in Wingman's format, `{ "models": { "<model_id>": "<sha256>" } }`: copy it into Wingman's config
+folder or point `STRATA_MANIFEST` at it.
+
 ## What it does
 
 1. **Checks the PC.** It looks at the NVIDIA GPU (needs RTX 20 or newer, 12 GB+ VRAM, and driver 580+), RAM, and CPU,
@@ -300,7 +320,7 @@ machine's GPU is very different, a `-Setup` run on a networked machine is the wa
    `%LOCALAPPDATA%\strata-coder\setup.json`; `strata-coder -Setup` asks for them again and re-saves the file, and
    every other run reads them to fill in whatever the command line did not decide.
 4. **Installs** Strata, the model, OpenCode, and [ripgrep](https://github.com/BurntSushi/ripgrep) into `%LOCALAPPDATA%\strata-coder\`. If interrupted, run it again and the download resumes. ripgrep is the `rg` command OpenCode uses for content search; its folder is added to `PATH` when OpenCode starts, and a failed ripgrep download is only a warning (search still works, just slower).
-5. **Starts the server** hidden on `http://127.0.0.1:8080/v1`, with its output in `%LOCALAPPDATA%\strata-coder\logs\server.log`. The server is OpenAI- and Anthropic-compatible. Each run also keeps a transcript in `logs\run-*.log`. A fresh install uses the tested Strata release (v0.1.40.3); `strata-coder -Update` moves Strata and OpenCode to their newest releases and keeps the old Strata if the new one fails to set up.
+5. **Starts the server** hidden on `http://127.0.0.1:8080/v1`, with its output in `%LOCALAPPDATA%\strata-coder\logs\server.log`. The server is OpenAI- and Anthropic-compatible. Each run also keeps a transcript in `logs\run-*.log`. A fresh install uses the tested Strata release (v0.1.40.3); `strata-coder -Update` moves Strata, OpenCode and ripgrep to the newest releases pinned in `pins.json` and keeps the old Strata if the new one fails to set up.
 6. **Opens OpenCode** in the current folder. Its config is in `%LOCALAPPDATA%\strata-coder\opencode.json`, so nothing is
    written into your project. With Start OpenCode unchecked (`-NoOpencode`), OpenCode is never installed and the
    run instead ends holding the server in a small window that names its local endpoint.
@@ -334,10 +354,12 @@ on the host, and `-Status` works the same in every mode.
   Your current folder is mounted read-write at a path named after it, sessions persist in a named volume, and the
   image ships an offline developer toolchain but deliberately no network utilities. Inside the container the Local
   Only policies apply as well. Docker needs Docker Desktop/Engine (admin installs it; check licensing); Podman needs
-  a podman machine started on Windows. While one of these is on, the server listens on all interfaces of this PC
-  so the relay can reach it, and Windows Firewall is what keeps other devices out; `-Setup` restarts a running
-  server once so it picks this up. The script reports a clear error instead of running unprotected if the
-  chosen engine is missing.
+  a podman machine started on Windows. While one of these is on (and Strata itself runs on the host), the
+  server must listen beyond loopback so the relay can reach it: on `0.0.0.0` by default, or on the address you
+  give with `-SandboxBind <address>` (the container bridge's gateway keeps the port off the LAN). Either way the
+  server then **requires the API key** (see [Security and compliance](#security-and-compliance)), so another
+  device that reaches the port gets `401`; `-Setup` restarts a running server once so it picks this up. The
+  script reports a clear error instead of running unprotected if the chosen engine is missing.
 - **WSL Containers** (`-Isolation wsl`, Windows only) — the same wall with no container engine at all: the same
   Debian rootfs is run by `systemd-nspawn` inside a systemd-enabled WSL 2 distro, and the container is given
   *no network interfaces* (`--private-network`), so there is nothing to block — the only path to the model is a
@@ -374,6 +396,114 @@ set STRATA_ENDPOINT=http://127.0.0.1:8090/v1  # then start Wingman
 
 `--quant Q8_0` (27 GB) is closer to the weights it was trained on, and slower on a 12 GB card. It is a dense 27B
 model, so expect well under Flash-Next's speed: compare the two on the same tasks before preferring it.
+
+Every download is checked against a SHA-256 in `PINS` (top of `opencode-adapter.py`); a file that fails is removed,
+and `serve` refuses a file that changed since `fetch` checked it. The Q4_K_M, UD-IQ3_XXS and adapter files are pinned
+(hashed from copies fetched on 2026-11-25: confirm them against the SHA-256 on each file's Hugging Face page). The
+llama.cpp `b12728` zips, Q8_0 and UD-Q2_K_XL are not pinned yet: `fetch` refuses them and prints the hash it found;
+check it against the publisher and pass `--sha256 <file>=<hex>` (or add it to `PINS`). A llama.cpp folder fetched
+before these checks is fetched again. `fetch` makes no downloads while `-NoNetwork` is on.
+
+## Security controls
+
+These controls harden a site's install and support the Wingman integration,
+which reads what scode records. Everything is stdlib Python; the helpers are in `integrity.py`.
+
+### Model hashes in `state.json`
+
+After Strata's setup has verified the model's files, scode hashes every GGUF file the model config serves from
+(`--native`, `--ple-gguf`, ... and every shard of a split model) and records, in
+`%LOCALAPPDATA%\strata-coder\state.json`:
+
+```json
+{
+  "model_id": "<the id GET /v1/models lists>",
+  "sha256": "<one digest for the model>",
+  "shards": [{ "path": "C:\\...\\M-00001-of-00002.gguf", "size": 123, "sha256": "<file sha256>", "mtime": 1764000000.0 }],
+  "verified_at": "2026-12-03T15:00:00Z"
+}
+```
+
+`sha256` is the file's own SHA-256 for a one-file model; for a split model it is the SHA-256 of one line per shard,
+`"<shard sha256>  <file name>\n"` (two spaces, no folder), in file-name order. Paths are absolute, and no `model_path`
+is written. This is the format Wingman reads, so `wingman strata` shows the same digest.
+
+**Every server start** compares each shard's size and modified time with the record and hashes again any that
+changed (every one with `-Verify`). A missing or changed shard stops the server from starting, with the file and both
+hashes. Repair: delete the changed file and run scode again; Strata's setup downloads it again and checks it against
+its own pinned SHA-256, and the new hashes are recorded. An install from before this change is hashed on its first
+start and that becomes the record.
+
+### API key
+
+`scode -ApiKey on` (saved; off by default, so plain loopback use keeps working) generates a random key (48 bytes,
+URL-safe) into `%LOCALAPPDATA%\strata-coder\api-key`, readable only by you (an ACL with no inherited entries on
+Windows, mode 600 elsewhere). `setup.json` records only `"api_key_file"`, never the key. The key reaches the
+server through `STRATA_API_KEY` in its environment (the Strata container gets it with `-e STRATA_API_KEY`, the WSL
+one in its owner-only isolated config), never on a command line. scode's own checks, `-Status` and OpenCode send
+it: OpenCode's `opencode.json` names the key file (`{file:...}`) and the key itself travels only in
+`OPENCODE_CONFIG_CONTENT`, which the container gets from the environment too. `-MakeOffline` leaves the key and its
+path out of the bundled `setup.json`. Wingman reads the key from `STRATA_API_KEY`, `setup.json` `api_key`, the
+file `api_key_file` names, or `<strata-coder>\api-key`. `/health` needs no key, so the sandbox probes use it.
+
+The key is **required whatever the setting** when the server listens beyond loopback: OpenCode in a Docker or
+Podman container with Strata on the host. Use `-SandboxBind <address>` to listen on the container bridge's address
+rather than `0.0.0.0` (find it with `docker network inspect bridge`, `Gateway`); `-SandboxBind default` goes back.
+
+### Download pins [supply chain]
+
+`pins.json` is the lock table. Every download is checked against it, and a file that does not match, or is not
+pinned, is removed and the run stops, printing the SHA-256 it found:
+
+- `strata.versions.<tag>.tree`: the Strata source zip is the root of trust for Strata's own model hash list, so it is
+  pinned by the digest of its files (`scode -PinHash <zip>` prints it), which a re-packed zip with the same files
+  still matches.
+- `opencode` / `ripgrep` `.versions.<release tag>.<asset>`: each release asset's SHA-256. Only listed versions are
+  installed, and `-Update` only offers listed versions (the newest one).
+- `images.<name:tag>`: the registry digest of `debian:bookworm-slim` (the sandbox images' base, built as
+  `FROM debian:bookworm-slim@sha256:...`) and `alpine/socat:latest` (pulled by digest and tagged).
+
+Entries the maintainer could not verify offline are `null` in this branch, so those downloads stop until they are
+filled in: download each file on a trusted, networked PC, check it against the publisher's published hash, and
+add it (`scode -PinHash <file>`). `STRATA_ALLOW_UNPINNED=1` (Strata's own switch) lets a tester proceed with a warning;
+it is refused with `-NoNetwork`. Strata's own downloads stay under Strata's pins (`setup.py` pins every model
+repository to a commit and every file to a SHA-256); the Linux engine comes from Strata's signed feed; Debian
+packages are checked by apt against Debian's keys.
+
+### No network and the model source [high side]
+
+`scode -NoNetwork on` (saved; or `STRATA_CODER_NO_NETWORK=1`) makes scode call no GitHub, feed, Hugging Face or
+container registry at all: downloads, release lookups, `-Update`, image pulls and builds, the WSL rootfs and the
+Linux engine fetch all stop with a message pointing at the offline bundle, and Strata's setup and tuner run with
+every proxy variable set to a dead local port, `HF_HUB_OFFLINE=1` and `STRATA_ALLOW_UNPINNED` removed.
+`-NoNetwork off` turns it off.
+
+`scode -ModelSource <url|folder>` (saved) sets where approved weights come from: an `https://` mirror of Hugging
+Face (passed to Strata as `HF_ENDPOINT`, and the one host left reachable under `-NoNetwork`), or a folder of
+GGUF files (passed as `--gguf-dir`; Strata checks each file's size and SHA-256 against its pins).
+`-ModelSource none` goes back to Hugging Face.
+
+### Logs and prompt text
+
+- `logs\requests.jsonl` (`-RequestLog on|off`, on by default): one line per finished request, with time, request
+  id, model, client, prompt and output token counts, duration and status (the finish reason). A small background
+  process copies these from the server's request history (`GET /metrics?requests=all`), taking only those
+  fields, and ends when the server stops. The server does not report the client's address: a loopback server's
+  clients are all `127.0.0.1`, and a server listening wider is logged as `unknown (listening on ...)`.
+- `logs\server.log` is the server's console output. Strata v0.2.13's server logs no requests (its request log
+  handler is a no-op) and writes no prompt or answer text there. Its API monitor, which keeps the last 100 prompts
+  and answers, is off unless the config sets `"api_monitor"`, and is in memory only; scode warns when a config
+  turns it on.
+- `<model folder>\conversation-spill` is where the engine can park conversations' KV cache, which is derived from
+  prompt text. scode empties it whenever the server starts or stops; `-KeepConversationSpill on` keeps it.
+
+### Service account
+
+`STRATA_CODER_HOME=<folder>` moves everything scode keeps (state, setup, key, logs, Strata itself) out of the user
+profile, e.g. `C:\ProgramData\strata-coder`. A site that wants the server under a service account can install with
+that variable set, give the folder and the model folder to the service account (users read-only), and start the
+server with a scheduled task that runs `python strata-coder.py -NoLaunch -NoOpencode` as that account at boot.
+Wingman then needs the same folder for its Strata state. This path has not been tested end to end here.
 
 ## Notes
 
