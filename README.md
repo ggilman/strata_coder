@@ -410,7 +410,6 @@ These controls harden a site's install and support the Wingman integration,
 which reads what scode records. Everything is stdlib Python; the helpers are in `integrity.py`.
 
 ### Model hashes in `state.json`
-
 After Strata's setup has verified the model's files, scode hashes every GGUF file the model config serves from
 (`--native`, `--ple-gguf`, ... and every shard of a split model) and records, in
 `%LOCALAPPDATA%\strata-coder\state.json`:
@@ -435,7 +434,6 @@ its own pinned SHA-256, and the new hashes are recorded. An install from before 
 start and that becomes the record.
 
 ### API key
-
 `scode -ApiKey on` (saved; off by default, so plain loopback use keeps working) generates a random key (48 bytes,
 URL-safe) into `%LOCALAPPDATA%\strata-coder\api-key`, readable only by you (an ACL with no inherited entries on
 Windows, mode 600 elsewhere). `setup.json` records only `"api_key_file"`, never the key. The key reaches the
@@ -486,7 +484,6 @@ GGUF files (passed as `--gguf-dir`; Strata checks each file's size and SHA-256 a
 `-ModelSource none` goes back to Hugging Face.
 
 ### Logs and prompt text
-
 - `logs\requests.jsonl` (`-RequestLog on|off`, on by default): one line per finished request, with time, request
   id, model, client, prompt and output token counts, duration and status (the finish reason). A small background
   process copies these from the server's request history (`GET /metrics?requests=all`), taking only those
