@@ -61,6 +61,11 @@ else:
     APP_DIR = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "strata-coder")
     STRATA_SETTINGS_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "strata", "settings.json")
 
+# STRATA_CODER_HOME moves everything strata-coder keeps (state.json, setup.json, the API key, logs, Strata
+# itself) to another folder, e.g. C:\ProgramData\strata-coder for a server run by a service account
+if (os.environ.get("STRATA_CODER_HOME") or "").strip():
+    APP_DIR = os.path.abspath(os.path.expanduser(os.environ["STRATA_CODER_HOME"].strip()))
+
 OPENCODE_DIR = os.path.join(APP_DIR, "opencode")
 OPENCODE_EXE = os.path.join(OPENCODE_DIR, "opencode.exe" if IS_WINDOWS else "opencode")
 OPENCODE_CFG = os.path.join(APP_DIR, "opencode.json")
@@ -3471,8 +3476,13 @@ def roots(base):
         roaming = base
         home = base
 
+    app_dir = os.path.join(app_root, "strata-coder")
+
+    if not base and (os.environ.get("STRATA_CODER_HOME") or "").strip():
+        app_dir = os.path.abspath(os.path.expanduser(os.environ["STRATA_CODER_HOME"].strip()))
+
     return {
-        "app": os.path.join(app_root, "strata-coder"),
+        "app": app_dir,
         "scripts": os.path.join(home, "Documents", "strata_coder"),
         "models": os.path.join(home, "ai-models", "models"),
         "strata_settings": os.path.join(roaming, "Strata" if WINDOWS else "strata",
