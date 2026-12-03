@@ -363,18 +363,6 @@ def pinned_hash(pins, tool, version, asset):
     return None
 
 
-def pinned_image(pins, image):
-    """The image reference pinned by digest (name@sha256:...), or None."""
-    images = pins.get("images") if isinstance(pins.get("images"), dict) else {}
-    digest = images.get(image)
-
-    if isinstance(digest, str) and re.match(r"^sha256:[0-9a-f]{64}$", digest.strip().lower()):
-        name = image.rsplit(":", 1)[0] if ":" in image.split("/")[-1] else image
-        return "%s@%s" % (name, digest.strip().lower())
-
-    return None
-
-
 # ----------------------------------------------------------------------------------------------------
 # Wingman's manifest (item 5)
 # ----------------------------------------------------------------------------------------------------

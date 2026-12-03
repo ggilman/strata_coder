@@ -745,7 +745,19 @@ def http_head_size(url):
         return int(value) if value and value.strip().isdigit() else None
 
 
+def network_disabled():
+    """The no-network switch: -NoNetwork on (setup.json "noNetwork") or STRATA_CODER_NO_NETWORK=1."""
+    if (os.environ.get("STRATA_CODER_NO_NETWORK") or "").strip() == "1":
+        return True
+
+    saved = read_json(SETUP_PATH) if os.path.isfile(SETUP_PATH) else None
+    return bool((saved or {}).get("noNetwork")) if isinstance(saved, dict) else False
+
+
 def download_file(url, out_file):
+    if network_disabled():
+        raise RuntimeError("the no-network switch is on, so %s is not downloaded" % url)
+
     parent = os.path.dirname(out_file)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -835,6 +847,7 @@ def extract_archive(archive, destination):
 
 def get_downloaded_file(url, zip_path, stage, file_filter):
     download_file(url, zip_path)
+    check_pinned_download(url, zip_path)
 
     shutil.rmtree(stage, ignore_errors=True)
 
@@ -865,7 +878,124 @@ def find_matching_file(root, pattern):
     return None
 
 
+# ----------------------------------------------------------------------------------------------------
+# Download pins (pins.json): every download is checked against a SHA-256 there, and only versions listed
+# there are installed or offered by -Update
+# ----------------------------------------------------------------------------------------------------
+
+PINS_PATH = os.path.join(os.path.dirname(SCRIPT_PATH), "pins.json")
+REPO_TOOLS = {"anomalyco/opencode": "opencode", "BurntSushi/ripgrep": "ripgrep", "Niko1221/Strata": "strata"}
+GITHUB_ASSET_RE = re.compile(r"^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?#]+)$")
+
+
+def load_pins():
+    return load_integrity().load_pins(PINS_PATH)
+
+
+def unpinned_allowed():
+    """STRATA_ALLOW_UNPINNED=1 (Strata's own switch) lets a tester take what pins.json does not pin."""
+    if (os.environ.get("STRATA_ALLOW_UNPINNED") or "").strip() != "1":
+        return False
+
+    if network_disabled():
+        fail("STRATA_ALLOW_UNPINNED=1 is refused while the no-network switch is on.",
+             "Unset STRATA_ALLOW_UNPINNED, or turn the switch off with: scode -NoNetwork off")
+
+    return True
+
+
+def check_pinned_file(tool, version, asset, path):
+    """Stop unless path's SHA-256 is the one pins.json pins for this tool's version and asset. The file is
+    removed on a mismatch, or when nothing is pinned (unless STRATA_ALLOW_UNPINNED=1)."""
+    integrity = load_integrity()
+    expected = integrity.pinned_hash(load_pins(), tool, version, asset)
+    actual = integrity.file_sha256(path)
+
+    if expected and actual == expected:
+        write_ok("%s matches its pinned SHA-256" % asset)
+        return
+
+    if not expected and unpinned_allowed():
+        write_warn("%s %s is not pinned in pins.json (STRATA_ALLOW_UNPINNED=1): SHA-256 %s"
+                   % (tool, asset, actual))
+        return
+
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+    if expected:
+        fail("%s does not match its pinned SHA-256 (pinned %s, downloaded %s); it was removed."
+             % (asset, expected, actual),
+             "Do not use this file. Check the release with its publisher before changing pins.json.")
+
+    fail("%s %s (%s) is not pinned in pins.json; it was removed. Its SHA-256 is %s."
+         % (tool, version, asset, actual),
+         "Check that value against the publisher's release, then add it to pins.json under "
+         "%s.versions.%s, and run again." % (tool, version))
+
+
+def show_pin_hash(path):
+    """-PinHash: the values pins.json needs for a file, an archive (also its tree digest) or a folder."""
+    integrity = load_integrity()
+    path = os.path.abspath(os.path.expanduser(path))
+
+    if os.path.isdir(path):
+        write_info("tree digest of %s: %s" % (path, integrity.tree_digest(path)))
+        return
+
+    if not os.path.isfile(path):
+        fail("-PinHash: no such file or folder: %s" % path)
+
+    write_info("SHA-256 of %s: %s" % (os.path.basename(path), integrity.file_sha256(path)))
+
+    lower = path.lower()
+
+    if lower.endswith((".zip", ".tar.gz", ".tgz", ".tar")):
+        stage = os.path.join(APP_DIR, "pin-hash-unpack")
+        shutil.rmtree(stage, ignore_errors=True)
+
+        try:
+            extract_archive(path, stage)
+            entries = [os.path.join(stage, name) for name in os.listdir(stage)]
+            inner = entries[0] if len(entries) == 1 and os.path.isdir(entries[0]) else stage
+            write_info("tree digest of its files (pins.json strata.versions.<tag>.tree): %s"
+                       % integrity.tree_digest(inner))
+        finally:
+            shutil.rmtree(stage, ignore_errors=True)
+
+
+def github_release(repository, tag):
+    try:
+        request = urllib.request.Request(
+            "https://api.github.com/repos/%s/releases/tags/%s" % (repository, tag))
+        request.add_header("User-Agent", "strata-coder")
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except Exception as exc:
+        write_warn("could not contact GitHub for %s %s (%s)" % (repository, tag, exc))
+        return None
+
+
 def get_latest_release(repository):
+    """The newest release of a repository that pins.json lists (GitHub's latest only with
+    STRATA_ALLOW_UNPINNED=1), or None. Never contacts GitHub while the no-network switch is on."""
+    if network_disabled():
+        write_info("no network (-NoNetwork): not asking GitHub about %s" % repository)
+        return None
+
+    tool = REPO_TOOLS.get(repository)
+    versions = load_integrity().pinned_versions(load_pins(), tool) if tool else []
+
+    if versions:
+        return github_release(repository, versions[-1])
+
+    if not unpinned_allowed():
+        write_warn("no %s version is pinned in pins.json, so none is downloaded (see README, Download pins)"
+                   % (tool or repository))
+        return None
+
     try:
         request = urllib.request.Request(
             "https://api.github.com/repos/%s/releases/latest" % repository)
@@ -875,6 +1005,99 @@ def get_latest_release(repository):
     except Exception as exc:
         write_warn("could not contact GitHub for %s (%s)" % (repository, exc))
         return None
+
+
+def check_pinned_download(url, path):
+    """Check a GitHub release asset against pins.json; any other URL counts as unpinned."""
+    match = GITHUB_ASSET_RE.match(url)
+    tool = REPO_TOOLS.get(match.group(1)) if match else None
+
+    if not match or not tool:
+        check_pinned_file("download", "-", os.path.basename(path), path)
+        return
+
+    check_pinned_file(tool, match.group(2), match.group(3), path)
+
+
+def pinned_image_digest(image):
+    images = load_pins().get("images")
+    value = images.get(image) if isinstance(images, dict) else None
+
+    if isinstance(value, str) and re.match(r"^sha256:[0-9a-f]{64}$", value.strip().lower()):
+        return value.strip().lower()
+
+    return None
+
+
+def pinned_dockerfile(text):
+    """A Dockerfile with its FROM image pinned by digest (name:tag@sha256:...)."""
+    def pin(match):
+        image = match.group(1)
+        digest = pinned_image_digest(image)
+
+        if digest:
+            return "FROM %s@%s" % (image, digest)
+
+        if unpinned_allowed():
+            write_warn("base image %s is not pinned in pins.json (STRATA_ALLOW_UNPINNED=1)" % image)
+            return match.group(0)
+
+        fail("the container base image %s is not pinned in pins.json." % image,
+             "Add its registry digest under images (see README, Download pins), or switch isolation off.")
+
+    return re.sub(r"(?m)^FROM (\S+)$", pin, text)
+
+
+def image_repo_digests(tool, image):
+    proc = subprocess.run([tool, "image", "inspect", "--format", "{{json .RepoDigests}}", image],
+                          capture_output=True, text=True, errors="replace")
+
+    if proc.returncode != 0:
+        return None
+
+    try:
+        digests = json.loads((proc.stdout or "").strip() or "[]")
+    except ValueError:
+        digests = []
+
+    return [str(d).split("@", 1)[-1].lower() for d in (digests or [])]
+
+
+def ensure_pinned_image(tool, image):
+    """Make sure the local image is the pinned one: pulled by digest and tagged, or already present with that
+    digest. An image loaded from an offline bundle has no registry digest; reconstruct.py checked its file."""
+    digest = pinned_image_digest(image)
+    present = image_repo_digests(tool, image)
+
+    if present is not None:
+        if digest and digest in present:
+            return True
+        if not present:
+            write_info("%s was loaded from an image archive (checked by reconstruct.py)" % image)
+            return True
+        if not digest and unpinned_allowed():
+            return True
+
+    if not digest:
+        if unpinned_allowed():
+            write_warn("%s is not pinned in pins.json (STRATA_ALLOW_UNPINNED=1)" % image)
+            return True
+        fail("the container image %s is not pinned in pins.json." % image,
+             "Add its registry digest under images (see README, Download pins), or switch isolation off.")
+
+    if network_disabled():
+        fail("the container image %s (%s) is not on this PC and the no-network switch is on." % (image, digest),
+             "Load it from an offline bundle (reconstruct.py) or turn the switch off.")
+
+    name = image.rsplit(":", 1)[0] if ":" in image.split("/")[-1] else image
+    write_info("pulling %s@%s" % (name, digest))
+    rc, _lines = run_native(tool, ["pull", "%s@%s" % (name, digest)])
+
+    if rc != 0:
+        fail("could not pull %s@%s." % (name, digest), "Check network access and run the script again.")
+
+    run_native(tool, ["tag", "%s@%s" % (name, digest), image])
+    return True
 
 
 def install_tool_from_release(repo, release, asset_filter, exe_name, dest_exe, stage_name, fail_hint):
@@ -1606,8 +1829,8 @@ Options:
                              in place in this console (-NoGui forces it).
   -Tune [thorough|quick]     Tune the chosen model with Strata's auto-tuner
                              (defaults to thorough) even if already configured.
-  -Update                    Update Strata, OpenCode, and ripgrep to
-                             newest releases.
+  -Update                    Update Strata, OpenCode, and ripgrep to the
+                             newest releases pinned in pins.json.
   -Verify                    Hash every model file again before the server
                              starts (otherwise only files whose size or
                              modified time changed are hashed) and stop on
@@ -1618,6 +1841,9 @@ Options:
                              only, and reaches the server through
                              STRATA_API_KEY. A server that listens beyond
                              this PC always requires it.
+  -PinHash <path>            Print the values pins.json needs: a file's
+                             SHA-256, and for an archive or folder the
+                             digest of its files (the Strata source pin).
   -SandboxBind <address>     With OpenCode in a Docker/Podman container and
                              Strata on the host, listen on this address
                              (saved) instead of 0.0.0.0, e.g. the container
@@ -2539,7 +2765,7 @@ def build_offline_bundle(selection):
             stage_sandbox_binaries(ver_for_sandbox, False)
             strata_build_dir = os.path.join(SANDBOX_DIR, "strata-build")
             os.makedirs(strata_build_dir, exist_ok=True)
-            write_text_file(os.path.join(strata_build_dir, "Dockerfile"), STRATA_SANDBOX_DOCKERFILE)
+            write_text_file(os.path.join(strata_build_dir, "Dockerfile"), pinned_dockerfile(STRATA_SANDBOX_DOCKERFILE))
             sandbox_staged = True
             write_ok("staged Linux OpenCode, ripgrep and Dockerfiles in %s" % SANDBOX_DIR)
         except SystemExit:
@@ -2590,11 +2816,13 @@ def build_offline_bundle(selection):
                 except Exception as exc:
                     write_warn("could not build Strata sandbox image (%s)" % exc)
 
-            rc, _lines = run_native(active_tool, ["image", "inspect", SANDBOX_RELAY_IMAGE])
-            if rc != 0:
-                write_info("pulling %s for the offline bundle" % SANDBOX_RELAY_IMAGE)
-                run_native(active_tool, ["pull", SANDBOX_RELAY_IMAGE])
-            rc, _lines = run_native(active_tool, ["image", "inspect", SANDBOX_RELAY_IMAGE])
+            try:
+                ensure_pinned_image(active_tool, SANDBOX_RELAY_IMAGE)
+                rc, _lines = run_native(active_tool, ["image", "inspect", SANDBOX_RELAY_IMAGE])
+            except SystemExit:
+                write_warn("the relay image %s is not packed: it is not pinned or could not be pulled"
+                           % SANDBOX_RELAY_IMAGE)
+                rc = 1
             if rc == 0:
                 images_to_export.append(("sandbox-relay.tar", SANDBOX_RELAY_IMAGE))
             else:
@@ -4765,6 +4993,14 @@ def install_strata_code(version):
         return destination
 
     zip_path = os.path.join(DOWNLOAD_DIR, "strata-%s.zip" % version)
+    integrity = load_integrity()
+    pinned_tree = integrity.pinned_hash(load_pins(), "strata", version, "tree")
+
+    if not pinned_tree and not unpinned_allowed():
+        fail("Strata %s is not pinned in pins.json (strata.versions.%s.tree), so it is not downloaded."
+             % (version, version),
+             "This zip is the root of trust for Strata's own model hashes. Download it on a trusted PC, run "
+             "scode -PinHash <zip>, check it, and add the tree digest to pins.json.")
 
     try:
         download_file(
@@ -4796,6 +5032,22 @@ def install_strata_code(version):
             os.remove(zip_path)
         fail("the Strata %s archive does not contain expected setup files." % version,
              "Run the script again. If it repeats, verify the Strata release.")
+
+    tree = integrity.tree_digest(inner)
+
+    if pinned_tree and tree != pinned_tree:
+        shutil.rmtree(UNPACK_DIR, ignore_errors=True)
+        if os.path.isfile(zip_path):
+            os.remove(zip_path)
+        fail("the Strata %s source does not match its pinned digest (pinned %s, downloaded %s); it was removed."
+             % (version, pinned_tree, tree),
+             "Do not use this download. Check the release before changing pins.json.")
+
+    if pinned_tree:
+        write_ok("Strata %s source matches its pinned digest" % version)
+    else:
+        write_warn("Strata %s is not pinned in pins.json (STRATA_ALLOW_UNPINNED=1): tree digest %s"
+                   % (version, tree))
 
     shutil.rmtree(destination, ignore_errors=True)
 
@@ -5282,7 +5534,7 @@ def stage_sandbox_binaries(version, avx2):
         shutil.rmtree(os.path.join(SANDBOX_DIR, "unpack-rg"), ignore_errors=True)
 
     write_text_file(stamp_path, stamp_value + "\n")
-    write_text_file(os.path.join(build, "Dockerfile"), SANDBOX_DOCKERFILE)
+    write_text_file(os.path.join(build, "Dockerfile"), pinned_dockerfile(SANDBOX_DOCKERFILE))
 
     return build
 
@@ -5383,6 +5635,8 @@ def start_sandbox_relay(backend, tool, port):
     rc, _lines = run_native(tool, ["image", "inspect", SANDBOX_RELAY_IMAGE])
     if rc != 0:
         try_load_cached_image(tool, SANDBOX_RELAY_IMAGE, "sandbox-relay.tar")
+
+    ensure_pinned_image(tool, SANDBOX_RELAY_IMAGE)
 
     rc, lines = run_native(tool, [
         "run", "-d", "--rm", "--name", SANDBOX_RELAY] + host_gateway_arguments(backend) +
@@ -6081,7 +6335,7 @@ def ensure_strata_sandbox_image(backend, tool, strata_version):
 
     build = os.path.join(SANDBOX_DIR, "strata-build")
     os.makedirs(build, exist_ok=True)
-    write_text_file(os.path.join(build, "Dockerfile"), STRATA_SANDBOX_DOCKERFILE)
+    write_text_file(os.path.join(build, "Dockerfile"), pinned_dockerfile(STRATA_SANDBOX_DOCKERFILE))
 
     write_info("building the Strata sandbox image %s "
                "(the first build downloads the debian base and Python runtime packages)" % tag)
@@ -6309,6 +6563,12 @@ def prepare_isolated_strata_config(strata_root, tag, strata_config, engine_dir, 
 
 def start_strata_host_relay(tool, port):
     run_native(tool, ["rm", "-f", STRATA_SANDBOX_HOST_RELAY])
+
+    rc, _lines = run_native(tool, ["image", "inspect", SANDBOX_RELAY_IMAGE])
+    if rc != 0:
+        try_load_cached_image(tool, SANDBOX_RELAY_IMAGE, "sandbox-relay.tar")
+
+    ensure_pinned_image(tool, SANDBOX_RELAY_IMAGE)
 
     rc, _lines = run_native(tool, [
         "run", "-d", "--rm", "--name", STRATA_SANDBOX_HOST_RELAY,
@@ -6652,6 +6912,7 @@ def parse_args():
     parser.add_argument("-Verify", dest="verify", action="store_true")
     parser.add_argument("-ApiKey", dest="api_key", choices=["on", "off"])
     parser.add_argument("-SandboxBind", dest="sandbox_bind")
+    parser.add_argument("-PinHash", dest="pin_hash")
     parser.add_argument("-Stop", dest="stop", action="store_true")
     parser.add_argument("-Status", dest="status", action="store_true")
     parser.add_argument("-Setup", dest="setup", action="store_true")
@@ -6798,6 +7059,10 @@ def main():
                      "Use bash or zsh on this system.")
 
             install_scode_alias(shell)
+            sys.exit(0)
+
+        if args.pin_hash:
+            show_pin_hash(args.pin_hash)
             sys.exit(0)
 
         if args.stop:
@@ -7551,8 +7816,9 @@ def main():
             release = open_code_release or get_latest_release("anomalyco/opencode")
 
             if not release:
-                fail("could not contact GitHub for the OpenCode release.",
-                     "Check network access and run the script again.")
+                fail("no pinned OpenCode release could be fetched from GitHub.",
+                     "Check that pins.json pins an OpenCode version (opencode.versions) and that this PC "
+                     "has network access, then run the script again.")
 
             if spec["avx2"] is False:
                 asset_name = "opencode-windows-x64-baseline.zip" if IS_WINDOWS \
