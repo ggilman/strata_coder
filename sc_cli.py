@@ -267,9 +267,10 @@ Options:
   -NoGui                     Force the console setup menu instead of the GUI
                              window that -Setup opens when the machine can
                              display one.
-  -Family qwen|swift|coder|unsloth
-                               Model family.
-  -Model <name>              Model variant, e.g. IQ3_S, IQ1_M or UD-IQ4_XS.
+   -Family qwen|swift|coder|unsloth|qwen4
+                                Model family (qwen4 = Qwen4-35B-A3B).
+   -Model <name>              Model variant, e.g. IQ3_S, IQ1_M, UD-IQ4_XS
+                              or (family qwen4) Compact or GSQ-RCO-IQ3_S.
   -Context <tokens>          Context size; 0 = Strata recommendation.
   -Kv int8|k8v4|q4_0         KV cache quantization.
   -DataDir <path>            Model folder.
@@ -752,14 +753,16 @@ def prompt_setup_params(spec, state):
     if state["port_specified"]:
         default_port = state["port"]
 
+    vram_mib = sc_system.spec_vram_mib(spec)
+
     if state["family"] or state["model"]:
         requested = sc_system.get_candidates(state["family"], state["model"])
-        selected = sc_system.pick_best_variant(requested, spec["ram_gb"]) or (requested[0] if requested else None)
+        selected = sc_system.pick_best_variant(requested, spec["ram_gb"], vram_mib) or (requested[0] if requested else None)
     else:
-        selected = sc_system.pick_variant_default("", "", saved, spec["ram_gb"])
+        selected = sc_system.pick_variant_default("", "", saved, spec["ram_gb"], vram_mib)
 
     if not selected:
-        selected = sc_system.pick_best_variant(sc_data.VARIANTS, spec["ram_gb"])
+        selected = sc_system.pick_best_variant(sc_data.VARIANTS, spec["ram_gb"], vram_mib)
 
     if not selected:
         sc_console.fail("this PC does not have enough RAM for any configured Strata model variant.")
@@ -769,7 +772,8 @@ def prompt_setup_params(spec, state):
     if not (state["family"] or state["model"]):
         variant_rows = sorted(sc_data.VARIANTS, key=lambda v: -v["quality"])
         fitting = [v for v in variant_rows
-                   if spec["ram_gb"] >= v["min_ram_gb"] and v.get("speed_tok_s")]
+                   if spec["ram_gb"] >= v["min_ram_gb"] and v.get("speed_tok_s")
+                   and not (vram_mib and v.get("min_vram_mib") and vram_mib < v["min_vram_mib"])]
         fastest_variant = max(fitting, key=lambda v: v["speed_tok_s"]) if fitting else None
         star = "\u2605" if _encodable("\u2605") else "*"
         fastest_icon = "\u26a1" if _encodable("\u26a1") else ">>"

@@ -23,9 +23,12 @@ import sc_util
 if sys.platform == "win32":
     import winreg
 
-def grade_variant(variant, ram_gb):
-    """('green' | 'yellow' | 'red', the reason) for this PC's RAM: green runs at full speed,
-    yellow runs with a cost, red will not run."""
+def spec_vram_mib(spec):
+    """The biggest card's MB in a get_system_spec spec, None when the probe found none."""
+    return (spec.get("gpu") or {}).get("vram_mib")
+def grade_variant(variant, ram_gb, vram_mib=None):
+    """('green' | 'yellow' | 'red', the reason) for this PC's RAM (and card, when given):
+    green runs at full speed, yellow runs with a cost, red will not run."""
     if ram_gb < variant["min_ram_gb"]:
         return "red", "not enough RAM on this PC"
 
@@ -35,11 +38,16 @@ def grade_variant(variant, ram_gb):
     if variant.get("budget") and ram_gb < sc_data.SSD_BUDGET_RAM_GB:
         return "yellow", "part of the experts are read from the SSD (slower)"
 
+    if vram_mib and variant.get("min_vram_mib") and vram_mib < variant["min_vram_mib"]:
+        return "yellow", ("the card's %d GB is below this build's %d GB: part of the model is "
+                          "streamed from RAM (slower)"
+                          % (int(vram_mib // 1024), int(variant["min_vram_mib"] // 1024)))
+
     if ram_gb < variant["min_ram_gb"] + sc_data.TIGHT_HEADROOM_GB:
         return "yellow", "tight on this PC"
 
     return "green", ""
-def pick_best_variant(candidates, ram_gb):
+def pick_best_variant(candidates, ram_gb, vram_mib=None):
     """The best variant this PC can run: the highest quality one that fits without a warning;
     when every fitting variant carries a warning, the first fitting one in list order."""
     fitting = [c for c in candidates if ram_gb >= c["min_ram_gb"]]
@@ -47,24 +55,25 @@ def pick_best_variant(candidates, ram_gb):
     if not fitting:
         return None
 
-    comfortable = [c for c in fitting if grade_variant(c, ram_gb)[0] == "green"]
+    comfortable = [c for c in fitting if grade_variant(c, ram_gb, vram_mib)[0] == "green"]
 
     if comfortable:
         return max(comfortable, key=lambda c: c["quality"])
 
     return fitting[0]
 def variants_for(family, model):
+    fam = str(family or "").strip().lower()
     return [v for v in sc_data.VARIANTS
-            if (not family or v["family"] == family)
-            and (not model or v["model"] == model.upper())]
-def pick_variant_default(family, model, saved, ram_gb):
+            if (not fam or v["family"] == fam or v["family"].startswith(fam + "-"))
+            and (not model or v["model"].upper() == model.upper())]
+def pick_variant_default(family, model, saved, ram_gb, vram_mib=None):
     """The variant the -Family/-Model overrides point at, else the saved setup.json pair,
     else None: the caller picks its own final fallback."""
     if family or model:
         candidates = variants_for(family, model)
 
         if candidates:
-            return pick_best_variant(candidates, ram_gb) or candidates[0]
+            return pick_best_variant(candidates, ram_gb, vram_mib) or candidates[0]
 
     if saved and saved.get("family") and saved.get("model"):
         return next(
@@ -139,8 +148,9 @@ def variant_present(variant, data_dir=None, saved=None):
             if not native or os.path.isfile(native):
                 return True
 
-    shard_filter = model_shard_filter(variant["model"], True)
-    any_shard_filter = model_shard_filter(variant["model"], False)
+    prefix = variant_shard_prefix(variant)
+    shard_filter = model_shard_filter(variant["model"], True, prefix)
+    any_shard_filter = model_shard_filter(variant["model"], False, prefix)
 
     hf_cache = (os.environ.get("HF_HUB_CACHE")
                 or (os.path.join(os.environ["HF_HOME"], "hub")
@@ -192,8 +202,8 @@ def variant_present(variant, data_dir=None, saved=None):
     return False
 def find_local_models(saved):
     """[(display name, folder path, size GB)] for model folders on this machine:
-    the model folder plus Strata's last data_dir; any folder holding .gguf files
-    counts as one model, subfolders under a recorded folder are part of its copy."""
+    the model folder plus Strata's last data_dir; any folder holding .gguf or .strata
+    files counts as one model, subfolders under a recorded folder are part of its copy."""
     roots = []
 
     for candidate in (sc_util.default_model_folder(saved),
@@ -208,7 +218,8 @@ def find_local_models(saved):
 
     for root in roots:
         for current, _dirs, files in os.walk(root):
-            if not any(name.lower().endswith(".gguf") for name in files):
+            # .strata counts too: Qwen4's Compact/Balanced/Ultra builds are not GGUF
+            if not any(name.lower().endswith((".gguf", ".strata")) for name in files):
                 continue
 
             path = os.path.normpath(current)
@@ -479,8 +490,12 @@ def test_strata_model_files(config, root=None):
             return expanded
         return os.path.abspath(os.path.join(cwd, expanded)) if cwd else os.path.abspath(expanded)
 
+    # Flash-Next configs point at a HF-style tokenizer (vocab.json); the Qwen4 engine's
+    # tokenizer folder carries tokenizer.json instead
     tokenizer = resolve_path(config.get("tokenizer"))
-    if not tokenizer or not os.path.isfile(os.path.join(tokenizer, "vocab.json")):
+    if not tokenizer or not any(
+            os.path.isfile(os.path.join(tokenizer, name))
+            for name in ("vocab.json", "tokenizer.json")):
         return False
 
     args = config.get("args")
@@ -683,7 +698,31 @@ def get_configured_context(root, tag):
         return 0
 
     return sc_util.get_int_setting(get_config_arg_value(config, "--max-context"), 0)
-def model_shard_filter(model, first_shard):
+def variant_shard_prefix(variant):
+    """The name anchor for on-disk shard searches. Qwen4 reuses quant names (a Qwen4
+    UD-Q4_K_XL and a Flash-Next UD-Q4_K_XL are different models), and the Flash-Next
+    families share their own prefixes between themselves, so every Flash-Next and Qwen4
+    family gets an anchor: the variant's own, else the family's file-name prefix."""
+    prefix = variant.get("shard_prefix")
+
+    if prefix is not None:
+        return prefix
+
+    return {
+        "qwen": "Qwen3.8-Flash-Next-GSQ-RCO-",
+        "coder": "Qwen3.8-Flash-Next-GSQ-RCO-",
+        "swift": "Swift-Qwen3.8-Flash-Next-GSQ-RCO-",
+        "unsloth": "Qwen3.8-Flash-Next-",
+    }.get(variant["family"], "")
+def model_shard_filter(model, first_shard, prefix=""):
+    # the prefix anchors the name start when the variant gives one (a Qwen4 quant and a
+    # Flash-Next quant can carry the same quant name, in different families); the files are
+    # then exactly <prefix><model>-00001-of-NNNNN.gguf, without the leading wildcard
+    if prefix:
+        if first_shard:
+            return "%s%s-00001-of-*.gguf" % (prefix, model)
+        return "%s%s-*-of-*.gguf" % (prefix, model)
+
     if first_shard:
         return "*-%s-00001-of-*.gguf" % model
     return "*-%s-*-of-*.gguf" % model
@@ -697,7 +736,7 @@ def find_model_shard(directory, pattern):
 def show_ram_stability(spec, variant, context_tokens, kv_quant, root, tag, data_dir, gguf_dir):
     sc_console.write_step("Memory stability")
 
-    shard_filter = model_shard_filter(variant["model"], True)
+    shard_filter = model_shard_filter(variant["model"], True, variant_shard_prefix(variant))
     shard = None
 
     for search_dir in [gguf_dir, data_dir]:

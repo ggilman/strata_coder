@@ -4,7 +4,7 @@
 Runs identically on Windows (cmd, PowerShell, Git Bash) and Linux. Installs per-user.
 
 Modes:
-    strata-coder.py [-CheckOnly] [-Family qwen|swift|coder|unsloth] [-Model NAME] [-Context N]
+    strata-coder.py [-CheckOnly] [-Family qwen|swift|coder|unsloth|qwen4] [-Model NAME] [-Context N]
         [-Kv int8|k8v4|q4_0] [-DataDir PATH] [-Port N] [-NoLaunch] [-Update]
         [-Stop] [-Status] [-Setup] [-Isolation none|local|docker|podman|wsl]
         [-StrataIsolation none|docker|podman|wsl] [-Alias] [-NoAlias] [-NoGui]
@@ -111,6 +111,7 @@ from sc_server import (  # noqa: E402
 from sc_system import (  # noqa: E402
     grade_variant,
     pick_best_variant,
+    spec_vram_mib,
     variants_for,
     pick_variant_default,
     get_free_gb,
@@ -142,6 +143,7 @@ from sc_system import (  # noqa: E402
     get_config_arg_value,
     get_configured_context,
     model_shard_filter,
+    variant_shard_prefix,
     count_matching,
     find_model_shard,
     show_ram_stability,
@@ -919,7 +921,9 @@ def run_setup_menu(state):
 def parse_args():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("-CheckOnly", dest="check_only", action="store_true")
-    parser.add_argument("-Family", dest="family", choices=["qwen", "swift", "coder", "unsloth"])
+    parser.add_argument("-Family", dest="family",
+                       choices=["qwen", "swift", "coder", "unsloth",
+                                "qwen4", "qwen4-35b-a3b"])
     parser.add_argument("-Model", dest="model")
     parser.add_argument("-Context", dest="context", type=int)
     parser.add_argument("-Kv", dest="kv", choices=["int8", "k8v4", "q4_0"])
@@ -1285,13 +1289,13 @@ def main():
 
         candidates = get_candidates(family_filter, model_filter)
 
-        variant = pick_best_variant(candidates, spec["ram_gb"])
+        variant = pick_best_variant(candidates, spec["ram_gb"], spec_vram_mib(spec))
 
         family_specified = args.family is not None
         model_specified = args.model is not None
 
         if not variant and not (family_specified or model_specified):
-            variant = pick_best_variant(VARIANTS, spec["ram_gb"])
+            variant = pick_best_variant(VARIANTS, spec["ram_gb"], spec_vram_mib(spec))
 
             if variant:
                 write_warn("the saved variant no longer fits this PC's RAM; switching to %s"
@@ -1316,7 +1320,7 @@ def main():
 
         write_ok("chosen: %s" % variant["title"])
 
-        grade, note = grade_variant(variant, spec["ram_gb"])
+        grade, note = grade_variant(variant, spec["ram_gb"], spec_vram_mib(spec))
 
         if grade == "yellow":
             write_warn("%s on this PC: %s" % (variant["model"], note))
@@ -1510,8 +1514,8 @@ def main():
         gguf_dir = None
 
         if not model_ready:
-            shard_filter = model_shard_filter(variant["model"], True)
-            any_shard_filter = model_shard_filter(variant["model"], False)
+            shard_filter = model_shard_filter(variant["model"], True, variant_shard_prefix(variant))
+            any_shard_filter = model_shard_filter(variant["model"], False, variant_shard_prefix(variant))
 
             if os.environ.get("HF_HUB_CACHE"):
                 hf_hub = os.environ["HF_HUB_CACHE"]
@@ -1546,7 +1550,8 @@ def main():
         if not model_ready:
             download_gb = 0 if gguf_dir else variant["download_gb"]
 
-            full_requirement = (download_gb + MTP_GB + variant["arena_gb"] + SLACK_GB) * MARGIN
+            full_requirement = (download_gb + variant.get("mtp_gb", MTP_GB)
+                                + variant["arena_gb"] + SLACK_GB) * MARGIN
 
             existing_gb = get_folder_gb(data_dir)
 

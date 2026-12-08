@@ -113,8 +113,13 @@ plain `+ - |` frames are used instead.
      | Swift 1.5 IQ3_XXS (3-bit; short-thinking fine-tune) | 60 GB | ~76 GB | ~62 tok/s | great |
      | Swift 1.5 IQ2_XS (2-bit; short-thinking fine-tune) | 48 GB | ~68 GB | ~79 tok/s | better |
      | Qwen3.8-Flash-Next **Coder** IQ1_M (code-focused) | 30 GB | ~58 GB | ~55 tok/s | code only |
-     | Qwen3.8-Flash-Next (Unsloth) UD-IQ4_XS (~4-bit) | 48 GB | ~94 GB | see below | above IQ3_S |
-     | Qwen3.8-Flash-Next (Unsloth) UD-Q4_K_XL (4-bit, experimental) | 48 GB | ~111 GB | see below | best |
+      | Qwen3.8-Flash-Next (Unsloth) UD-IQ4_XS (~4-bit) | 48 GB | ~94 GB | see below | above IQ3_S |
+      | Qwen3.8-Flash-Next (Unsloth) UD-Q4_K_XL (4-bit, experimental) | 48 GB | ~111 GB | see below | best |
+      | Qwen4-35B-A3B Compact (Strata .strata, 11.5 GB) | 23 GB | ~23 GB | ~112 tok/s | good |
+      | Qwen4-35B-A3B GSQ-RCO IQ3_S (ISTA 3.5-bit) | 38 GB | ~38 GB | — | better+ |
+      | Qwen4-35B-A3B UD-Q4_K_XL (Unsloth 4-bit) | 36 GB | ~36 GB | — | great+ |
+      | Qwen4-35B-A3B Balanced (Strata .strata, 22.6 GB) | 35 GB | ~35 GB | see below | great |
+      | Qwen4-35B-A3B Ultra (Strata .strata, 28.1 GB) | 40 GB | ~40 GB | see below | best |
 
     Speeds are Strata's published figures for an RTX 5070 (12 GB) with 64 GB of RAM; the percentage in
     brackets is against IQ3_S. The `ⓘ` button beside the list opens a popup with everything the
@@ -128,6 +133,15 @@ plain `+ - |` frames are used instead.
     prints the marks and stars under it as a legend. The Unsloth variants keep a RAM budget of their
     experts and read the rest from the SSD on PCs with less than about 80 GB of RAM, so they are only
     recommended on large-RAM PCs; pick them explicitly with `-Family unsloth`.
+
+    The Qwen4-35B-A3B family (Qwen's successor to Qwen3.8-Flash-Next, 35B experts with 3B active;
+    `-Family qwen4`) runs on Strata 0.2.26's separate `strata-q4-lite` engine. The
+    Compact / Balanced / Ultra `.strata` tiers want a 12-16 GB, 24 GB, or 32 GB+ card; the
+    29 / 27 tok/s Strata measured for Balanced / Ultra on the 12 GB RTX 5070 are streaming
+    figures, so those rows say `see below` and are marked yellow here. The ISTA-DASLab
+    GSQ-RCO and Unsloth GGUF builds prepare a trunk view on disk (the `arena` figure) and
+    publish no RTX 5070 speed, so their rows carry no tok/s. On a 12 GB card Compact is the
+    Qwen4 row that runs at full speed.
 
 
 2. **Model folder** — where the model files live. Default: the folder Strata used before, otherwise

@@ -3,8 +3,14 @@
 
 VARIANTS = [
     # "speed_tok_s": answers written per second in a short chat, "prompt_tok_s": tokens/s read on a
-    # 32K prompt (Strata's published measurements on an RTX 5070 12 GB with 64 GB RAM; other cards
-    # land within about +-20%, more VRAM is faster), "quality": Strata's own one-word quality rating.
+    # 32K prompt (26K..65K for the Qwen4 rows) - Strata's published measurements on an RTX 5070
+    # 12 GB with 64 GB RAM; other cards land within about +-20%, more VRAM is faster;
+    # "quality": Strata's own one-word quality rating.
+    # Qwen4-35B-A3B rows (Strata 0.2.26 and newer): "min_vram_mib" is the card that holds the whole
+    # model (below it the rest streams from RAM/SSD: it runs, slower); "arena_gb" is the extra copy
+    # the install writes on disk (the trunk view + pack, 0 for a .strata build - no pack);
+    # "mtp_gb" overrides the global MTP_GB draft-layer allowance; "shard_prefix" anchors the
+    # on-disk GGUF search to the model family so same-named quants of other models never match.
     {
         "family": "qwen",
         "model": "IQ3_S",
@@ -191,6 +197,192 @@ VARIANTS = [
         "quality_word": "best",
         "title": "Qwen3.8-Flash-Next (Unsloth) UD-Q4_K_XL (4-bit, the best quality)",
         "repo": "unsloth/Qwen3.8-Flash-Next-GGUF",
+    },
+    # Qwen4-35B-A3B (the model Qwen published after Qwen3.8-Flash-Next: 35B experts, 3B active).
+    # Strata 0.2.26 added its own .strata tiers (Compact / Balanced / Ultra, run by the
+    # strata-q4-lite engine), then Unsloth's and ISTA-DASLab's GGUF builds. The speed figures of
+    # the three tiers are Strata's RTX 5070 12 GB measurements (0.1.75.1 notes, decode with the
+    # draft layer, 16K prompt read); the GGUF builds stream their trunk from RAM on a 12 GB card
+    # and Strata publishes no RTX 5070 figure for them, so they carry no tok/s number.
+    {
+        "family": "qwen4-35b-a3b",
+        "model": "Compact",
+        "min_ram_gb": 23,
+        "download_gb": 23.4,
+        "arena_gb": 0,
+        "mtp_gb": 0,
+        "min_vram_mib": 12288,
+        "quality": 80,
+        "speed_tok_s": 112,
+        "prompt_tok_s": 1981,
+        "quality_word": "good",
+        "title": "Qwen4-35B-A3B Compact (Strata .strata build, 11.5 GB, for a 12-16 GB card)",
+        "repo": "strata-engine/Qwen4-35B-A3B-Strata",
+    },
+    {
+        "family": "qwen4-35b-a3b",
+        "model": "Balanced",
+        "min_ram_gb": 35,
+        "download_gb": 34.5,
+        "arena_gb": 0,
+        "mtp_gb": 0,
+        "min_vram_mib": 24576,
+        "quality": 87,
+        "speed_tok_s": 29,
+        "prompt_tok_s": 416,
+        "quality_word": "great",
+        "title": "Qwen4-35B-A3B Balanced (Strata .strata build, 22.6 GB, for a 24 GB card)",
+        "repo": "strata-engine/Qwen4-35B-A3B-Strata",
+    },
+    {
+        "family": "qwen4-35b-a3b",
+        "model": "Ultra",
+        "min_ram_gb": 40,
+        "download_gb": 40.0,
+        "arena_gb": 0,
+        "mtp_gb": 0,
+        "min_vram_mib": 32768,
+        "quality": 92,
+        "speed_tok_s": 27,
+        "prompt_tok_s": 330,
+        "quality_word": "best",
+        "title": "Qwen4-35B-A3B Ultra (Strata .strata build, 28.1 GB, for a card of 32 GB or more)",
+        "repo": "strata-engine/Qwen4-35b-a3b-Strata",
+    },
+    {
+        "family": "qwen4-35b-a3b",
+        "model": "GSQ-RCO-IQ2_S",
+        "min_ram_gb": 35,
+        "download_gb": 35.1,
+        "arena_gb": 15.5,
+        "mtp_gb": 0,
+        "min_vram_mib": 14336,
+        "budget": True,
+        "quality": 76,
+        "quality_word": "good",
+        "shard_prefix": "Qwen4-35B-A3B-",
+        "title": "Qwen4-35B-A3B GSQ-RCO IQ2_S (ISTA-DASLab 2.75-bit, draft layer in the file)",
+        "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+    },
+    {
+        "family": "qwen4-35b-a3b",
+        "model": "GSQ-RCO-IQ3_XXS",
+        "min_ram_gb": 37,
+        "download_gb": 37.3,
+        "arena_gb": 17.5,
+        "mtp_gb": 0,
+        "min_vram_mib": 16384,
+        "budget": True,
+        "quality": 82,
+        "quality_word": "better",
+        "shard_prefix": "Qwen4-35B-A3B-",
+        "title": "Qwen4-35B-A3B GSQ-RCO IQ3_XXS (ISTA-DASLab 3.25-bit, draft layer in the file)",
+        "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+    },
+    {
+        "family": "qwen4-35b-a3b",
+        "model": "GSQ-RCO-IQ3_S",
+        "min_ram_gb": 38,
+        "download_gb": 38.4,
+        "arena_gb": 19.5,
+        "mtp_gb": 0,
+        "min_vram_mib": 18432,
+        "budget": True,
+        "quality": 85,
+        "quality_word": "better+",
+        "shard_prefix": "Qwen4-35B-A3B-",
+        "title": "Qwen4-35B-A3B GSQ-RCO IQ3_S (ISTA-DASLab 3.5-bit, for a 24 GB card or more)",
+        "repo": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+    },
+    {
+        "family": "qwen4-35b-a3b",
+        "model": "UD-IQ3_XXS",
+        "min_ram_gb": 29,
+        "download_gb": 28.7,
+        "arena_gb": 19.5,
+        "mtp_gb": 0,
+        "min_vram_mib": 16384,
+        "budget": True,
+        "quality": 81,
+        "quality_word": "better",
+        "shard_prefix": "Qwen4-35B-A3B-",
+        "title": "Qwen4-35B-A3B UD-IQ3_XXS (Unsloth GGUF, the smallest Unsloth size)",
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    },
+    {
+        "family": "qwen4-35b-a3b",
+        "model": "UD-IQ4_XS",
+        "min_ram_gb": 32,
+        "download_gb": 32.0,
+        "arena_gb": 23.0,
+        "mtp_gb": 0,
+        "min_vram_mib": 20480,
+        "budget": True,
+        "quality": 86,
+        "quality_word": "better+",
+        "shard_prefix": "Qwen4-35B-A3B-",
+        "title": "Qwen4-35B-A3B UD-IQ4_XS (Unsloth GGUF ~4-bit, fits a 24 GB card)",
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    },
+    {
+        "family": "qwen4-35b-a3b",
+        "model": "UD-Q4_K_XL",
+        "min_ram_gb": 36,
+        "download_gb": 36.2,
+        "arena_gb": 27.0,
+        "mtp_gb": 0,
+        "min_vram_mib": 22528,
+        "budget": True,
+        "quality": 90,
+        "quality_word": "great+",
+        "shard_prefix": "Qwen4-35B-A3B-",
+        "title": "Qwen4-35B-A3B UD-Q4_K_XL (Unsloth GGUF 4-bit, Strata's GGUF default)",
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    },
+    {
+        "family": "qwen4-35b-a3b",
+        "model": "UD-Q5_K_XL",
+        "min_ram_gb": 43,
+        "download_gb": 43.2,
+        "arena_gb": 30.0,
+        "mtp_gb": 0,
+        "min_vram_mib": 31744,
+        "budget": True,
+        "quality": 93,
+        "quality_word": "best",
+        "shard_prefix": "Qwen4-35B-A3B-",
+        "title": "Qwen4-35B-A3B UD-Q5_K_XL (Unsloth GGUF 5-bit, higher quality)",
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    },
+    {
+        "family": "qwen4-35b-a3b",
+        "model": "UD-Q6_K_XL",
+        "min_ram_gb": 52,
+        "download_gb": 52.2,
+        "arena_gb": 32.5,
+        "mtp_gb": 0,
+        "min_vram_mib": 49152,
+        "budget": True,
+        "quality": 94,
+        "quality_word": "best",
+        "shard_prefix": "Qwen4-35B-A3B-",
+        "title": "Qwen4-35B-A3B UD-Q6_K_XL (Unsloth GGUF 6-bit, near-lossless)",
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
+    },
+    {
+        "family": "qwen4-35b-a3b",
+        "model": "UD-Q8_K_XL",
+        "min_ram_gb": 61,
+        "download_gb": 62.3,
+        "arena_gb": 44.5,
+        "mtp_gb": 0,
+        "min_vram_mib": 61440,
+        "budget": True,
+        "quality": 95,
+        "quality_word": "best",
+        "shard_prefix": "Qwen4-35B-A3B-",
+        "title": "Qwen4-35B-A3B UD-Q8_K_XL (Unsloth GGUF 8-bit, Unsloth's highest quality)",
+        "repo": "unsloth/Qwen4-35B-A3B-GGUF",
     },
 ]
 
@@ -1110,7 +1302,7 @@ WSL_DEBIAN_MIRROR = "http://deb.debian.org/debian"
 
 WSL_DISTRO_ENV = "STRATA_WSL_DISTRO"
 
-PINNED_STRATA = "v0.2.13"
+PINNED_STRATA = "v0.2.29"
 
 MIN_VRAM_MIB = 11500
 

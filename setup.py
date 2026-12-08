@@ -579,6 +579,11 @@ def run_setup_gui(sc, overrides=None):
     saved = sc.read_json(sc.SETUP_PATH) or {}
     ram_gb = sc._ram_gb()
 
+    try:
+        vram_mib = sc.spec_vram_mib(sc.get_system_spec())
+    except Exception:                                  # a probe that fails just loses the grading
+        vram_mib = None
+
     default_data_dir = overrides.get("dataDir") or sc.default_model_folder(saved)
 
     default_context = overrides.get("context")
@@ -624,8 +629,8 @@ def run_setup_gui(sc, overrides=None):
                      if isinstance(variant_override, (list, tuple)) and len(variant_override) == 2
                      else ("", ""))
 
-    default_variant = sc.pick_variant_default(family, model, saved, ram_gb) or \
-        sc.pick_best_variant(sc.VARIANTS, ram_gb) or sc.VARIANTS[0]
+    default_variant = sc.pick_variant_default(family, model, saved, ram_gb, vram_mib) or \
+        sc.pick_best_variant(sc.VARIANTS, ram_gb, vram_mib) or sc.VARIANTS[0]
 
     context_values = {}
     context_labels = []
@@ -658,11 +663,13 @@ def run_setup_gui(sc, overrides=None):
     default_kv_label = next((l for l in kv_labels if kv_values[l] == default_kv), kv_labels[0])
 
     variant_rows = sorted(sc.VARIANTS, key=lambda v: -v["quality"])
-    best_variant = sc.pick_best_variant(variant_rows, ram_gb)
-    grades = {i: sc.grade_variant(v, ram_gb) for i, v in enumerate(variant_rows)}
+    best_variant = sc.pick_best_variant(variant_rows, ram_gb, vram_mib)
+    grades = {i: sc.grade_variant(v, ram_gb, vram_mib) for i, v in enumerate(variant_rows)}
     default_index = next((i for i, v in enumerate(variant_rows) if v is default_variant), 0)
 
-    fitting = [v for v in variant_rows if ram_gb >= v["min_ram_gb"] and v.get("speed_tok_s")]
+    fitting = [v for v in variant_rows
+               if ram_gb >= v["min_ram_gb"] and v.get("speed_tok_s")
+               and not (vram_mib and v.get("min_vram_mib") and vram_mib < v["min_vram_mib"])]
     fastest_variant = max(fitting, key=lambda v: v["speed_tok_s"]) if fitting else None
 
     alias_shells = ("auto", "cmd", "powershell") if sc.IS_WINDOWS else ("auto", "bash", "zsh")
