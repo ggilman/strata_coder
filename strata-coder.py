@@ -87,6 +87,7 @@ from sc_util import (  # noqa: E402
     find_matching_file,
     get_latest_release,
     get_release_by_tag,
+    check_strata_update,
     is_safe_version,
     sanitize_version_tag,
     install_tool_from_release,
@@ -1404,6 +1405,12 @@ def main():
                 write_info("Strata update available: %s -> %s" % (strata_version, strata_target))
             else:
                 write_ok("Strata is up to date (%s)" % latest_release["tag_name"])
+        elif not state["check_only"]:
+            newest_strata = check_strata_update(strata_version)
+
+            if newest_strata:
+                write_info("Strata %s is available (%s installed); run strata-coder -Update "
+                           "to upgrade" % (newest_strata, strata_version))
 
         open_code_present = False
         open_code_version = None

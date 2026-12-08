@@ -71,7 +71,7 @@ specific shell when detection picks the wrong one.
 | `strata-coder -Status` | Live dashboard of the running server: tokens/sec for the current answer plus the average over all answers, context use, GPU/RAM, uptime — in a GUI window when the machine can display one, otherwise refreshing in place in the console (Ctrl+C or closing the window quits) |
 | `python status.py [port]` | Opens the status dashboard directly; port defaults to the saved one |
 | `strata-coder -Tune` | Tunes the chosen model with Strata's auto-tuner (`thorough` by default, or `-Tune quick`) even if already configured |
-| `strata-coder -Update` | Moves Strata, OpenCode, and ripgrep to their newest releases |
+| `strata-coder -Update` | Moves Strata, OpenCode, and ripgrep to their newest releases. Ordinary runs check quietly once a day and print a one-line hint here when a newer Strata exists |
 | `strata-coder -Setup` | Setup-parameter menu (see below), then installs and configures everything and stops. Opens the GUI menu automatically when the machine can display one |
 | `python setup.py` | Opens the GUI setup window directly — same parameters as `-Setup` |
 | `strata-coder -NoGui` | Force the console versions of the setup menu and status dashboard |
@@ -318,7 +318,7 @@ machine's GPU is very different, a `-Setup` run on a networked machine is the wa
    `%LOCALAPPDATA%\strata-coder\setup.json`; `strata-coder -Setup` asks for them again and re-saves the file, and
    every other run reads them to fill in whatever the command line did not decide.
 4. **Installs** Strata, the model, OpenCode, and [ripgrep](https://github.com/BurntSushi/ripgrep) into `%LOCALAPPDATA%\strata-coder\`. If interrupted, run it again and the download resumes. ripgrep is the `rg` command OpenCode uses for content search; its folder is added to `PATH` when OpenCode starts, and a failed ripgrep download is only a warning (search still works, just slower).
-5. **Starts the server** hidden on `http://127.0.0.1:8080/v1`, with its output in `%LOCALAPPDATA%\strata-coder\logs\server.log`. The server is OpenAI- and Anthropic-compatible. Each run also keeps a transcript in `logs\run-*.log`. A fresh install uses the tested Strata release (v0.1.40.3); `strata-coder -Update` moves Strata and OpenCode to their newest releases and keeps the old Strata if the new one fails to set up.
+5. **Starts the server** hidden on `http://127.0.0.1:8080/v1`, with its output in `%LOCALAPPDATA%\strata-coder\logs\server.log`. The server is OpenAI- and Anthropic-compatible. Each run also keeps a transcript in `logs\run-*.log`. A fresh install uses the Strata release pinned and tested in the code (`PINNED_STRATA` in `sc_data.py`, currently v0.2.29); `strata-coder -Update` moves Strata, OpenCode, and ripgrep to their newest GitHub releases and keeps the old Strata if the new one fails to set up. When Strata is already installed, an ordinary run checks GitHub at most once a day (cached in `%LOCALAPPDATA%\strata-coder\updates.json`, 5-second cap, silent on failure) and prints a one-line hint naming `strata-coder -Update` when a newer release exists; nothing changes without `-Update`.
 6. **Opens OpenCode** in the current folder. Its config is in `%LOCALAPPDATA%\strata-coder\opencode.json`, so nothing is
    written into your project. With Start OpenCode unchecked (`-NoOpencode`), OpenCode is never installed and the
    run instead ends holding the server in a small window that names its local endpoint.

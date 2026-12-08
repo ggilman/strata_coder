@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import time
 import zipfile
 import urllib.parse
 import urllib.request
@@ -290,16 +291,53 @@ def find_matching_file(root, pattern):
             if fnmatch.fnmatch(name, pattern):
                 return os.path.join(current, name)
     return None
-def get_latest_release(repository):
+def get_latest_release(repository, timeout=30, quiet=False):
     try:
         request = urllib.request.Request(
             "https://api.github.com/repos/%s/releases/latest" % repository)
         request.add_header("User-Agent", "strata-coder")
-        with urllib.request.urlopen(request, timeout=30) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except Exception as exc:
-        sc_console.write_warn("could not contact GitHub for %s (%s)" % (repository, exc))
+        if not quiet:
+            sc_console.write_warn("could not contact GitHub for %s (%s)" % (repository, exc))
         return None
+def version_tuple(value):
+    return tuple(int(part) for part in re.findall(r"\d+", str(value or "")))
+UPDATE_CHECK_SECONDS = 24 * 3600
+def check_strata_update(installed_version):
+    """Quiet once-a-day look for a newer Strata release; returns its tag or None.
+
+    The result (even a failed look) is cached in updates.json under APP_DIR for a day,
+    so offline PCs pay at most one short network attempt per day and no warning."""
+    if not installed_version or installed_version == "unknown":
+        return None
+
+    cache_path = os.path.join(sc_paths.APP_DIR, "updates.json")
+    cache = read_json(cache_path) or {}
+
+    try:
+        fresh = time.time() - float(cache.get("checked") or 0) < UPDATE_CHECK_SECONDS
+    except (TypeError, ValueError):
+        fresh = False
+
+    if not fresh:
+        release = get_latest_release("Niko1221/Strata", timeout=5, quiet=True)
+        tag = (release or {}).get("tag_name")
+        cache = {"checked": time.time(),
+                 "latest": tag if is_safe_version(tag) else cache.get("latest")}
+
+        try:
+            write_text_file(cache_path, json.dumps(cache))
+        except OSError:
+            pass
+
+    latest = cache.get("latest")
+
+    if is_safe_version(latest) and version_tuple(latest) > version_tuple(installed_version):
+        return latest
+
+    return None
 def get_release_by_tag(repository, tag):
     try:
         request = urllib.request.Request(
