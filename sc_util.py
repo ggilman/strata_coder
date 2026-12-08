@@ -305,16 +305,22 @@ def get_latest_release(repository, timeout=30, quiet=False):
 def version_tuple(value):
     return tuple(int(part) for part in re.findall(r"\d+", str(value or "")))
 UPDATE_CHECK_SECONDS = 24 * 3600
-def check_strata_update(installed_version):
-    """Quiet once-a-day look for a newer Strata release; returns its tag or None.
+UPDATES_CACHE_VERSION = 1
+UPDATE_REPOSITORIES = (("strata", sc_data.STRATA_REPO), ("coder", sc_data.CODER_REPO))
+def check_repo_update(repository, installed_version, cache_field):
+    """Quiet once-a-day look for a newer release; returns its tag or None.
 
-    The result (even a failed look) is cached in updates.json under APP_DIR for a day,
-    so offline PCs pay at most one short network attempt per day and no warning."""
+    One updates.json under APP_DIR carries every checked repository and they are all
+    refreshed in the same pass (even a failed pass is cached), so offline PCs pay at
+    most one round of short network attempts per day and never see a warning."""
     if not installed_version or installed_version == "unknown":
         return None
 
     cache_path = os.path.join(sc_paths.APP_DIR, "updates.json")
-    cache = read_json(cache_path) or {}
+    cache = read_json(cache_path)
+
+    if not isinstance(cache, dict) or cache.get("cache") != UPDATES_CACHE_VERSION:
+        cache = {}
 
     try:
         fresh = time.time() - float(cache.get("checked") or 0) < UPDATE_CHECK_SECONDS
@@ -322,22 +328,83 @@ def check_strata_update(installed_version):
         fresh = False
 
     if not fresh:
-        release = get_latest_release("Niko1221/Strata", timeout=5, quiet=True)
-        tag = (release or {}).get("tag_name")
-        cache = {"checked": time.time(),
-                 "latest": tag if is_safe_version(tag) else cache.get("latest")}
+        cache = {"cache": UPDATES_CACHE_VERSION, "checked": time.time()}
+
+        for field, repo in UPDATE_REPOSITORIES:
+            release = get_latest_release(repo, timeout=5, quiet=True)
+            tag = (release or {}).get("tag_name")
+            cache[field] = tag if is_safe_version(tag) else None
 
         try:
             write_text_file(cache_path, json.dumps(cache))
         except OSError:
             pass
 
-    latest = cache.get("latest")
+    latest = cache.get(cache_field)
 
     if is_safe_version(latest) and version_tuple(latest) > version_tuple(installed_version):
         return latest
 
     return None
+def self_update_code(tag):
+    """Move the strata-coder scripts in SC_DIR to release tag; True when files changed.
+
+    A git clone moves with git pull --ff-only, so local edits are never clobbered;
+    any other install (a downloaded zip, an offline bundle copy) takes the release
+    archive and replaces the top-level .py files."""
+    if not is_safe_version(tag):
+        sc_console.write_warn("the strata-coder release tag '%s' is not a usable version "
+                              "string; skipping the self update" % tag)
+        return False
+
+    if os.path.isdir(os.path.join(sc_paths.SC_DIR, ".git")):
+        rc, before = run_native("git", ["-C", sc_paths.SC_DIR, "rev-parse", "HEAD"])
+
+        if rc != 0:
+            sc_console.write_warn("could not read the git state of %s; keeping the current "
+                                  "code" % sc_paths.SC_DIR)
+            return False
+
+        rc, _pull_out = run_native("git", ["-C", sc_paths.SC_DIR, "pull", "--ff-only"])
+
+        if rc != 0:
+            sc_console.write_warn("git pull --ff-only failed in %s (local edits or a diverged "
+                                  "clone); keeping the current code" % sc_paths.SC_DIR)
+            return False
+
+        rc, after = run_native("git", ["-C", sc_paths.SC_DIR, "rev-parse", "HEAD"])
+
+        return rc == 0 and after != before
+
+    zip_path = os.path.join(sc_paths.DOWNLOAD_DIR, "strata-coder-selfupdate-%s.zip" % tag)
+    stage = os.path.join(sc_paths.DOWNLOAD_DIR, "strata-coder-selfupdate")
+
+    try:
+        staged = get_downloaded_file(
+            "https://github.com/%s/archive/refs/tags/%s.zip" % (sc_data.CODER_REPO, tag),
+            zip_path, stage, "strata-coder.py")
+    except Exception as exc:
+        sc_console.write_warn("could not fetch strata-coder %s (%s); keeping the current "
+                              "code" % (tag, exc))
+        return False
+
+    source = os.path.dirname(staged)
+    changed = False
+
+    for name in sorted(n for n in os.listdir(source) if n.endswith(".py")):
+        try:
+            shutil.copy2(os.path.join(source, name), os.path.join(sc_paths.SC_DIR, name))
+            changed = True
+        except OSError as exc:
+            sc_console.write_warn("could not replace %s (%s); the self update is "
+                                  "incomplete" % (name, exc))
+
+    shutil.rmtree(stage, ignore_errors=True)
+
+    if os.path.isfile(zip_path):
+        os.remove(zip_path)
+
+    return changed
 def get_release_by_tag(repository, tag):
     try:
         request = urllib.request.Request(

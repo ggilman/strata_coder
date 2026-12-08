@@ -257,8 +257,9 @@ Options:
                              in place in this console (-NoGui forces it).
   -Tune [thorough|quick]     Tune the chosen model with Strata's auto-tuner
                              (defaults to thorough) even if already configured.
-  -Update                    Update Strata, OpenCode, and ripgrep to
-                             newest releases.
+   -Update                    Update strata-coder itself (git pull for a
+                              clone, release archive otherwise) plus Strata,
+                              OpenCode, and ripgrep to newest releases.
   -Alias                     Add the scode shortcut. Pick the shell with
                              -AliasShell: auto (default), cmd, powershell,
                              bash, or zsh.

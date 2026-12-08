@@ -1304,6 +1304,15 @@ WSL_DISTRO_ENV = "STRATA_WSL_DISTRO"
 
 PINNED_STRATA = "v0.2.29"
 
+STRATA_REPO = "Niko1221/Strata"
+
+# strata-coder's own repository and version stamp. CODER_VERSION is the single source of
+# truth for self-update: bump it here, tag the repo with the same value, and publish a
+# GitHub release; the quiet daily check and -Update compare against that tag.
+CODER_REPO = "ggilman/strata_coder"
+
+CODER_VERSION = "v1.0.0"
+
 MIN_VRAM_MIB = 11500
 
 MIN_DRIVER = 580

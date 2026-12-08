@@ -87,7 +87,8 @@ from sc_util import (  # noqa: E402
     find_matching_file,
     get_latest_release,
     get_release_by_tag,
-    check_strata_update,
+    check_repo_update,
+    self_update_code,
     is_safe_version,
     sanitize_version_tag,
     install_tool_from_release,
@@ -308,6 +309,9 @@ from sc_data import (  # noqa: E402  (constants moved in the split; re-exported)
     WSL_DEBIAN_MIRROR,
     WSL_DISTRO_ENV,
     PINNED_STRATA,
+    STRATA_REPO,
+    CODER_REPO,
+    CODER_VERSION,
     MIN_VRAM_MIB,
     MIN_DRIVER,
     MIN_COMPUTE_CAP,
@@ -1393,7 +1397,7 @@ def main():
         if not strata_present:
             strata_target = PINNED_STRATA
         elif state["update"]:
-            latest_release = get_latest_release("Niko1221/Strata")
+            latest_release = get_latest_release(STRATA_REPO)
 
             if not latest_release:
                 write_warn("skipping the Strata update check; continuing with the installed version")
@@ -1406,11 +1410,30 @@ def main():
             else:
                 write_ok("Strata is up to date (%s)" % latest_release["tag_name"])
         elif not state["check_only"]:
-            newest_strata = check_strata_update(strata_version)
+            newest_strata = check_repo_update(STRATA_REPO, strata_version, "strata")
 
             if newest_strata:
                 write_info("Strata %s is available (%s installed); run strata-coder -Update "
                            "to upgrade" % (newest_strata, strata_version))
+
+        if not state["check_only"]:
+            newest_coder = check_repo_update(CODER_REPO, CODER_VERSION, "coder")
+
+            if newest_coder:
+                if state["update"]:
+                    write_info("strata-coder update available: %s -> %s"
+                               % (CODER_VERSION, newest_coder))
+                    write_step("Updating strata-coder itself")
+
+                    if self_update_code(newest_coder):
+                        write_ok("strata-coder updated to %s; restarting the run on the new "
+                                 "code" % newest_coder)
+                        close_session_resources()
+                        proc = subprocess.run([sys.executable, SCRIPT_PATH] + sys.argv[1:])
+                        sys.exit(proc.returncode)
+                else:
+                    write_info("strata-coder %s is available (%s installed); run strata-coder "
+                               "-Update to upgrade" % (newest_coder, CODER_VERSION))
 
         open_code_present = False
         open_code_version = None
