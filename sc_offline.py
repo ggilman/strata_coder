@@ -201,8 +201,10 @@ def build_offline_bundle(selection):
     pack_containers = bool(items.get("containers", True))
     sandbox_staged = False
     exported_images = []
-    strata_ver = state_json.get("StrataVersion") or (
-        os.path.basename(strata_source).split("strata-")[-1] if strata_source else sc_data.PINNED_STRATA)
+    strata_ver = (sc_install.get_strata_version(strata_source, state_json)
+                  if strata_source else None)
+    if not strata_ver or strata_ver == "unknown":
+        strata_ver = state_json.get("StrataVersion") or sc_data.PINNED_STRATA
 
     if pack_containers:
         sc_console.write_step("Preparing container & WSL assets for the offline bundle")
@@ -434,10 +436,12 @@ def build_offline_bundle(selection):
         if os.path.isfile(img["path"]):
             file_entries.append((img["arcname"], img["path"]))
 
+    strata_install = sc_install.strata_install_dir(strata_source) if strata_source else None
+
     manifest = {
         "version": 1,
         "built": time.strftime("%Y-%m-%d %H:%M"),
-        "strata_root": {"name": os.path.basename(strata_source)} if strata_source else None,
+        "strata_root": {"name": os.path.basename(strata_install)} if strata_install else None,
         "strata_version": strata_ver if strata_source else state_json.get("StrataVersion"),
         "opencode_version": opencode_version,
         "ripgrep_version": rg_version,
@@ -466,11 +470,11 @@ def build_offline_bundle(selection):
             for arcname, src in file_entries:
                 handle.write(src, arcname)
 
-            if strata_source:
-                arc_root = "strata/" + os.path.basename(strata_source)
+            if strata_install:
+                arc_root = "strata/" + os.path.basename(strata_install)
 
-                for current, _dirs, files in os.walk(strata_source):
-                    rel = os.path.relpath(current, strata_source)
+                for current, _dirs, files in os.walk(strata_install):
+                    rel = os.path.relpath(current, strata_install)
                     arc = arc_root if rel == "." else arc_root + "/" + rel.replace(os.sep, "/")
 
                     for name in files:

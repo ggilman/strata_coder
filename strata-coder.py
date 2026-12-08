@@ -119,6 +119,7 @@ from sc_system import (  # noqa: E402
     get_free_gb,
     get_folder_gb,
     get_candidates,
+    resolve_strata_root,
     find_strata_roots,
     variant_tag,
     variant_present,
@@ -259,6 +260,8 @@ from sc_install import (  # noqa: E402
     install_ripgrep,
     delete_strata_engine,
     test_setup_drift,
+    strata_install_dir,
+    strata_setup_script,
     get_strata_version,
     install_strata_code,
     invoke_strata_setup,
@@ -1368,9 +1371,13 @@ def main():
             roots.extend(strata_settings["installs"])
 
         seen = set()
-        roots = [r for r in roots
-                 if r and os.path.isfile(os.path.join(r, "setup.py"))
-                 and not (r in seen or seen.add(r))]
+        resolved_roots = []
+        for raw_root in roots:
+            resolved = resolve_strata_root(raw_root)
+            if resolved and resolved not in seen:
+                seen.add(resolved)
+                resolved_roots.append(resolved)
+        roots = resolved_roots
 
         strata_root = next((r for r in roots if test_strata_config(r, tag)), None)
 
@@ -1706,7 +1713,7 @@ def main():
                     state["tune"] or "quick")
 
                 if not configured:
-                    shutil.rmtree(new_root, ignore_errors=True)
+                    shutil.rmtree(strata_install_dir(new_root), ignore_errors=True)
 
                     assert_not_blocked_by_smart_app_control(run_started)
 
@@ -1724,14 +1731,17 @@ def main():
                     "DataDir": data_dir,
                 })
 
-                if (old_root and _is_under_dir(old_root, APP_DIR)
-                        and _norm_host_path(old_root) != _norm_host_path(APP_DIR)
-                        and _norm_host_path(old_root) != _norm_host_path(new_root)):
+                old_install_dir = strata_install_dir(old_root)
+                new_install_dir = strata_install_dir(new_root)
+
+                if (old_install_dir and _is_under_dir(old_install_dir, APP_DIR)
+                        and _norm_host_path(old_install_dir) != _norm_host_path(APP_DIR)
+                        and _norm_host_path(old_install_dir) != _norm_host_path(new_install_dir)):
                     try:
-                        shutil.rmtree(old_root)
-                        write_ok("removed prior Strata version: %s" % old_root)
+                        shutil.rmtree(old_install_dir)
+                        write_ok("removed prior Strata version: %s" % old_install_dir)
                     except OSError as exc:
-                        write_warn("could not remove old Strata folder %s (%s)" % (old_root, exc))
+                        write_warn("could not remove old Strata folder %s (%s)" % (old_install_dir, exc))
 
                 write_ok("Strata updated to %s" % strata_target)
             else:
@@ -2180,7 +2190,7 @@ def main():
 
                 fail("the Strata server did not come up: %s." % reason,
                      "Review the logs above and %s."
-                     % os.path.join(strata_root, "START-HERE.bat" if IS_WINDOWS else "setup.sh"))
+                     % strata_setup_script(strata_root))
         elif not strata_ready(port):
             write_step("Waiting for the running Strata server to finish loading")
 

@@ -105,6 +105,16 @@ def get_candidates(family_filter, model_filter):
              "Choose one of: " + known)
 
     return candidates
+def resolve_strata_root(path):
+    """Return the directory holding setup.py for a Strata install (flat or terminal/ layout)."""
+    if not path or not isinstance(path, str):
+        return None
+    if os.path.isfile(os.path.join(path, "setup.py")):
+        return path
+    terminal_dir = os.path.join(path, "terminal")
+    if os.path.isfile(os.path.join(terminal_dir, "setup.py")):
+        return terminal_dir
+    return None
 def find_strata_roots():
     """Installed Strata roots on this machine, newest first (must hold setup.py)."""
     roots = []
@@ -126,8 +136,9 @@ def find_strata_roots():
     seen = set()
     found = []
 
-    for root in roots:
-        if root and os.path.isfile(os.path.join(root, "setup.py")) and root not in seen:
+    for raw in roots:
+        root = resolve_strata_root(raw)
+        if root and root not in seen:
             seen.add(root)
             found.append(root)
 

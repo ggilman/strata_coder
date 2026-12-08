@@ -953,9 +953,11 @@ def main():
     root_name = (manifest.get("strata_root") or {}).get("name")
     if isinstance(root_name, str) and root_name and os.path.basename(root_name) == root_name:
         candidate_root = os.path.join(where["app"], root_name)
-        new_root = candidate_root if (
-            path_is_under(candidate_root, where["app"]) and os.path.isdir(candidate_root)
-        ) else None
+        if path_is_under(candidate_root, where["app"]) and os.path.isdir(candidate_root):
+            term_root = os.path.join(candidate_root, "terminal")
+            new_root = term_root if os.path.isfile(os.path.join(term_root, "setup.py")) else candidate_root
+        else:
+            new_root = None
     else:
         new_root = None
 

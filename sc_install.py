@@ -105,11 +105,34 @@ def test_setup_drift(root, tag, context_tokens, kv_quant, data_dir):
             return True
 
     return False
+def strata_install_dir(root):
+    """Top-level Strata folder (parent of terminal/ in 0.2.16+ layout, or root itself)."""
+    if not root:
+        return root
+    norm = os.path.normpath(root)
+    if os.path.basename(norm).lower() == "terminal":
+        parent = os.path.dirname(norm)
+        if parent and parent != norm:
+            return parent
+    return norm
+def strata_setup_script(root):
+    """Path to START-HERE.bat / setup.sh in root or its parent Strata folder."""
+    marker = "START-HERE.bat" if sc_paths.IS_WINDOWS else "setup.sh"
+    direct = os.path.join(root, marker)
+    if os.path.isfile(direct):
+        return direct
+    parent = os.path.dirname(os.path.normpath(root))
+    parent_script = os.path.join(parent, marker)
+    if parent and parent != root and os.path.isfile(parent_script):
+        return parent_script
+    return direct
 def get_strata_version(root, state):
-    match = re.match(r"^strata-(v[\d.]+)$", os.path.basename(root))
-
-    if match:
-        return match.group(1)
+    for candidate in (root, strata_install_dir(root)):
+        if not candidate:
+            continue
+        match = re.match(r"^strata-(v[\d.]+)$", os.path.basename(os.path.normpath(candidate)))
+        if match:
+            return match.group(1)
 
     if state and state.get("StrataRoot") == root and state.get("StrataVersion"):
         return state["StrataVersion"]
@@ -121,9 +144,10 @@ def install_strata_code(version):
              "Report this to the Strata maintainer; refusing to unpack it.")
 
     destination = os.path.join(sc_paths.APP_DIR, "strata-%s" % version)
+    existing = sc_system.resolve_strata_root(destination)
 
-    if os.path.isfile(os.path.join(destination, "setup.py")):
-        return destination
+    if existing:
+        return existing
 
     zip_path = os.path.join(sc_paths.DOWNLOAD_DIR, "strata-%s.zip" % version)
 
@@ -150,7 +174,7 @@ def install_strata_code(version):
     marker = ("START-HERE.bat" if sc_paths.IS_WINDOWS else "setup.sh")
 
     if (not inner
-            or not os.path.isfile(os.path.join(inner, "setup.py"))
+            or not sc_system.resolve_strata_root(inner)
             or not os.path.isfile(os.path.join(inner, marker))):
         shutil.rmtree(sc_paths.UNPACK_DIR, ignore_errors=True)
         if os.path.isfile(zip_path):
@@ -166,14 +190,17 @@ def install_strata_code(version):
     if os.path.isfile(zip_path):
         os.remove(zip_path)
 
-    return destination
+    return sc_system.resolve_strata_root(destination) or destination
 def invoke_strata_setup(root, arguments):
+    script = strata_setup_script(root)
+    script_dir = os.path.dirname(script) or root
+
     if sc_paths.IS_WINDOWS:
-        command = ["cmd.exe", "/d", "/c", os.path.join(root, "START-HERE.bat")] + arguments
+        command = ["cmd.exe", "/d", "/c", script] + arguments
         creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP") else 0
         popen_kwargs = dict(creationflags=creationflags)
     else:
-        command = ["sh", os.path.join(root, "setup.sh")] + arguments
+        command = ["sh", script] + arguments
         popen_kwargs = dict(start_new_session=True)
 
     # the offline dead proxy must not block the engine and model downloads;
@@ -182,7 +209,7 @@ def invoke_strata_setup(root, arguments):
 
     process = subprocess.Popen(
         command,
-        cwd=root,
+        cwd=script_dir,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -211,7 +238,7 @@ def invoke_strata_setup(root, arguments):
                 sc_console.fail("Strata has no ready-made engine for this GPU and is requesting build tools "
                      "that require administrator rights.",
                      "On a system where you have administrator rights, run %s manually."
-                     % os.path.join(root, "START-HERE.bat" if sc_paths.IS_WINDOWS else "setup.sh"))
+                     % script)
 
             if re.search(r"\d+%\|", line) or re.search(r"[\d.]+\s*[MG]B/s", line):
                 if time.time() - last_progress < 5:
