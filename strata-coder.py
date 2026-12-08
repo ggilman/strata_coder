@@ -3080,10 +3080,10 @@ def load_container_images(where, manifest, base):
         for entry in images:
             tar_file = entry.get("file") if isinstance(entry, dict) else None
             tag = entry.get("tag") if isinstance(entry, dict) else None
-            if not tar_file:
+            if not isinstance(tar_file, str) or not tar_file or os.path.basename(tar_file) != tar_file:
                 continue
             tar_path = os.path.join(images_dir, tar_file)
-            if not os.path.isfile(tar_path):
+            if not path_is_under(tar_path, images_dir) or not os.path.isfile(tar_path):
                 continue
 
             try:
@@ -3153,8 +3153,13 @@ def main():
         raise SystemExit("invalid or damaged offline-bundle.zip (%s)" % exc)
 
     root_name = (manifest.get("strata_root") or {}).get("name")
-    new_root = os.path.join(where["app"], root_name) if root_name and os.path.isdir(
-        os.path.join(where["app"], root_name)) else None
+    if isinstance(root_name, str) and root_name and os.path.basename(root_name) == root_name:
+        candidate_root = os.path.join(where["app"], root_name)
+        new_root = candidate_root if (
+            path_is_under(candidate_root, where["app"]) and os.path.isdir(candidate_root)
+        ) else None
+    else:
+        new_root = None
 
     placed = place_models(here, where)
     fix_copied_settings(where, manifest, new_root)
@@ -3649,6 +3654,8 @@ def get_smart_app_control_blocks(since_epoch):
         return []
 
     tail = re.sub(r"^[A-Za-z]:", "", APP_DIR).rstrip("\\/").replace("\\", "/")
+    if not tail or tail == "/":
+        return []
 
     script = (
         "Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-CodeIntegrity/Operational';"
@@ -3675,7 +3682,7 @@ def get_smart_app_control_blocks(since_epoch):
         index = file_path.lower().find(tail.lower())
         if index >= 0:
             remainder = file_path[index + len(tail):].strip("/")
-            candidate = os.path.join(APP_DIR, remainder) if remainder else APP_DIR
+            candidate = os.path.normpath(os.path.join(APP_DIR, remainder)) if remainder else os.path.normpath(APP_DIR)
             if candidate not in blocks:
                 blocks.append(candidate)
 
@@ -3981,7 +3988,12 @@ def read_gguf_string(reader):
 GGUF_VALUE_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 
 
-def read_gguf_value(reader, value_type, depth=0):
+def read_gguf_value(reader, value_type, depth=0, budget=None):
+    if budget is not None:
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise ValueError("GGUF metadata value budget exceeded")
+
     if value_type == 0:
         return _read_exact(reader, 1)[0]
     if value_type == 1:
@@ -4019,7 +4031,7 @@ def read_gguf_value(reader, value_type, depth=0):
                 _read_exact(reader, 1)
         else:
             for _ in range(count):
-                read_gguf_value(reader, element_type, depth + 1)
+                read_gguf_value(reader, element_type, depth + 1, budget=budget)
 
         return None
     if value_type == 10:
@@ -4053,10 +4065,12 @@ def read_gguf_meta(path):
             if n_kv > 1048576:
                 return None
 
+            budget = [2097152]
+
             for _ in range(n_kv):
                 key = read_gguf_string(reader)
                 (value_type,) = struct.unpack("<I", _read_exact(reader, 4))
-                meta[key] = read_gguf_value(reader, value_type)
+                meta[key] = read_gguf_value(reader, value_type, budget=budget)
     except Exception:
         return None
 
@@ -4909,7 +4923,7 @@ def ensure_sandbox_image(backend, tool, avx2):
 def sandbox_models_reachable(backend, tool, tag, url):
     rc, _lines = run_native(tool, [
         "run", "--rm", "--network", SANDBOX_NETWORK] + host_gateway_arguments(backend) +
-        ["--entrypoint", "sh", tag, "-c", "wget -q -O - %s" % url])
+        ["--entrypoint", "wget", tag, "-q", "-O", "-", url])
 
     return rc == 0
 
@@ -5178,6 +5192,14 @@ def wsl_wslpath(win_path):
     return "/mnt/%s%s" % (drive[0].lower(), rest.replace("\\", "/"))
 
 
+def wsl_sh_escape(value):
+    return str(value).replace("'", "'\"'\"'")
+
+
+def wsl_wslpath_quoted(win_path):
+    return wsl_sh_escape(wsl_wslpath(win_path))
+
+
 def wsl_admin_lines(wsl, args_list):
     """wsl.exe management output (-l, --status) is UTF-16; command output inside a distro is UTF-8."""
     proc = subprocess.run([wsl] + list(args_list), capture_output=True)
@@ -5196,7 +5218,7 @@ def wsl_run_script(wsl, distro, script, tag, as_root=True):
     path = os.path.join(WSL_DIR, "%s.sh" % tag)
     write_text_file(path, script)
     command = [wsl, "-d", distro] + (["-u", "root"] if as_root else []) + \
-              ["--", "bash", "-c", "tr -d '\\r' < '%s' | bash -s" % wsl_wslpath(path)]
+              ["--", "bash", "-c", "tr -d '\\r' < '%s' | bash -s" % wsl_wslpath_quoted(path)]
     return subprocess.run(command, capture_output=True, text=True, errors="replace")
 
 
@@ -5311,7 +5333,7 @@ def ensure_wsl_rootfs(wsl, distro, avx2):
         fail("the WSL sandbox inputs could not be prepared (%s)." % exc,
              "Check network access and run the script again.")
 
-    stage = wsl_wslpath(build)
+    stage = wsl_wslpath_quoted(build)
     packages = " ".join(["ca-certificates", "wget", "socat"] + SANDBOX_APT_PACKAGES)
 
     script = (
@@ -5363,7 +5385,8 @@ def wsl_push_runtime_files(wsl, distro):
 
     script = (
         "set -e\n"
-        "tr -d '\\r' < '%(relay)s' > /tmp/strata-wsl-relay.py\n"
+        "mkdir -p '%(script_dir)s'\n"
+        "tr -d '\\r' < '%(relay)s' > '%(script_dir)s/strata-wsl-relay.py'\n"
         "tr -d '\\r' < '%(wrapper)s' > '%(nspawn)s'\n"
         "chmod +x '%(nspawn)s'\n"
         "rm -f '%(extras)s'\n"
@@ -5375,10 +5398,10 @@ def wsl_push_runtime_files(wsl, distro):
         "uid=$(chroot '%(rootfs)s' id -u %(user)s)\n"
         "mkdir -p '%(home)s'\n"
         "chown \"$uid:$uid\" '%(home)s'\n"
-    ) % {"relay": wsl_wslpath(relay_path), "wrapper": wsl_wslpath(wrapper_path),
+    ) % {"relay": wsl_wslpath_quoted(relay_path), "wrapper": wsl_wslpath_quoted(wrapper_path),
          "nspawn": WSL_NSPAWN_SCRIPT, "relay_dir": WSL_RELAY_DIR, "script_dir": WSL_SCRIPT_DIR,
          "extras": WSL_EXTRAS_PATH,
-         "launcher": wsl_wslpath(launcher_path), "probe": wsl_wslpath(probe_path),
+         "launcher": wsl_wslpath_quoted(launcher_path), "probe": wsl_wslpath_quoted(probe_path),
          "launcher_in": WSL_LAUNCHER_PATH, "probe_in": WSL_PROBE_PATH,
          "rootfs": WSL_ROOTFS, "user": WSL_SANDBOX_USER, "home": WSL_HOME}
 
@@ -5404,7 +5427,7 @@ def wsl_start_relay(wsl, distro, port):
     wsl_stop_relay(wsl, distro)
     proc = subprocess.run([wsl, "-d", distro, "-u", "root", "--",
                            "systemd-run", "--collect", "--unit", WSL_RELAY_UNIT,
-                           "python3", "/tmp/strata-wsl-relay.py", WSL_RELAY_DIR, str(port)],
+                           "python3", "%s/strata-wsl-relay.py" % WSL_SCRIPT_DIR, WSL_RELAY_DIR, str(port)],
                           capture_output=True, text=True, errors="replace")
 
     if proc.returncode:
@@ -5436,7 +5459,9 @@ def wsl_write_extras(wsl, distro, extras):
     path = os.path.join(WSL_DIR, "extras.txt")
     body = "".join("%s\n" % base64.b64encode(item.encode("utf-8")).decode("ascii") for item in extras)
     write_text_file(path, body)
-    script = "tr -d '\\r' < '%s' > '%s'\n" % (wsl_wslpath(path), WSL_EXTRAS_PATH)
+    script = "mkdir -p '%s'\ntr -d '\\r' < '%s' > '%s'\n" % (
+        WSL_SCRIPT_DIR, wsl_wslpath_quoted(path), WSL_EXTRAS_PATH
+    )
     proc = wsl_run_script(wsl, distro, script, "extras")
 
     if proc.returncode:
@@ -5901,10 +5926,12 @@ def start_strata_container_server(backend_name, image_tag, strata_root, tag, str
         "sh", "-c",
         "cp /strata-engine/strata /tmp/strata && chmod +x /tmp/strata && "
         "if [ -f /strata-engine/strata-vision ]; then cp /strata-engine/strata-vision /tmp/strata-vision && chmod +x /tmp/strata-vision; fi && "
-        "sed 's|\"/strata-engine/strata\"|\"/tmp/strata\"|g' %s > /tmp/strata-config.json && "
+        "sed 's|\"/strata-engine/strata\"|\"/tmp/strata\"|g' \"$1\" > /tmp/strata-config.json && "
         "export LD_LIBRARY_PATH=/strata-engine:${LD_LIBRARY_PATH:-} && "
-        "exec python3 /strata/serve/server.py --engine strata --config /tmp/strata-config.json --port %d --host 0.0.0.0"
-        % (container_cfg_path, port),
+        "exec python3 /strata/serve/server.py --engine strata --config /tmp/strata-config.json --port \"$2\" --host 0.0.0.0",
+        "strata-container-init",
+        container_cfg_path,
+        str(port),
     ]
 
     popen_kwargs = {}
@@ -6021,7 +6048,8 @@ def wsl_push_strata_runtime_files(wsl, distro, extras):
 
     script = (
         "set -e\n"
-        "tr -d '\\r' < '%(rev_relay)s' > /tmp/strata-wsl-strata-relay.py\n"
+        "mkdir -p '%(script_dir)s'\n"
+        "tr -d '\\r' < '%(rev_relay)s' > '%(script_dir)s/strata-wsl-strata-relay.py'\n"
         "tr -d '\\r' < '%(wrapper)s' > '%(nspawn)s'\n"
         "chmod +x '%(nspawn)s'\n"
         "tr -d '\\r' < '%(extras_src)s' > '%(extras_dst)s'\n"
@@ -6030,15 +6058,15 @@ def wsl_push_strata_runtime_files(wsl, distro, extras):
         "tr -d '\\r' < '%(launcher)s' > '%(rootfs)s%(launcher_in)s'\n"
         "chmod +x '%(rootfs)s%(launcher_in)s'\n"
     ) % {
-        "rev_relay": wsl_wslpath(rev_relay_path),
-        "wrapper": wsl_wslpath(wrapper_path),
+        "rev_relay": wsl_wslpath_quoted(rev_relay_path),
+        "wrapper": wsl_wslpath_quoted(wrapper_path),
         "nspawn": WSL_STRATA_NSPAWN_SCRIPT,
-        "extras_src": wsl_wslpath(extras_path),
+        "extras_src": wsl_wslpath_quoted(extras_path),
         "extras_dst": WSL_STRATA_EXTRAS_PATH,
         "relay_dir": WSL_RELAY_DIR,
         "rootfs": WSL_ROOTFS,
         "script_dir": WSL_SCRIPT_DIR,
-        "launcher": wsl_wslpath(strata_launcher_path),
+        "launcher": wsl_wslpath_quoted(strata_launcher_path),
         "launcher_in": WSL_STRATA_LAUNCHER_PATH,
     }
 
@@ -6058,7 +6086,7 @@ def wsl_start_strata_relay(wsl, distro, port):
     proc = subprocess.run([
         wsl, "-d", distro, "-u", "root", "--",
         "systemd-run", "--collect", "--unit", WSL_STRATA_RELAY_UNIT,
-        "python3", "/tmp/strata-wsl-strata-relay.py", WSL_RELAY_DIR, str(port),
+        "python3", "%s/strata-wsl-strata-relay.py" % WSL_SCRIPT_DIR, WSL_RELAY_DIR, str(port),
     ], capture_output=True, text=True, errors="replace")
 
     if proc.returncode:
@@ -6083,7 +6111,7 @@ def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, serve
         "cp -f '%(eng)s/'* '%(rootfs)s/strata-engine-bin/' 2>/dev/null || true\n"
         "chmod +x '%(rootfs)s/strata-engine-bin/strata' 2>/dev/null || true\n"
         "[ -f '%(rootfs)s/strata-engine-bin/strata-vision' ] && chmod +x '%(rootfs)s/strata-engine-bin/strata-vision' || true\n"
-    ) % {"rootfs": WSL_ROOTFS, "eng": wsl_wslpath(engine_dir)}
+    ) % {"rootfs": WSL_ROOTFS, "eng": wsl_wslpath_quoted(engine_dir)}
     proc = wsl_run_script(wsl, distro, stage_engine_script, "stage-strata-engine")
     if proc.returncode:
         fail("could not stage the Linux Strata engine into the WSL sandbox (%s)."
@@ -6322,7 +6350,8 @@ def main():
 
             if stop_wsl:
                 subprocess.run([stop_wsl] + (["-d", stop_distro] if stop_distro else []) +
-                               ["-u", "root", "--", "systemctl", "stop", WSL_RELAY_UNIT],
+                               ["-u", "root", "--", "systemctl", "stop",
+                                WSL_RELAY_UNIT, WSL_STRATA_RELAY_UNIT, WSL_STRATA_UNIT],
                                capture_output=True, text=True, errors="replace")
 
             sys.exit(0)
@@ -6913,8 +6942,9 @@ def main():
                     "DataDir": data_dir,
                 })
 
-                if (old_root and old_root.lower().startswith(APP_DIR.lower())
-                        and old_root != new_root):
+                if (old_root and _is_under_dir(old_root, APP_DIR)
+                        and _norm_host_path(old_root) != _norm_host_path(APP_DIR)
+                        and _norm_host_path(old_root) != _norm_host_path(new_root)):
                     try:
                         shutil.rmtree(old_root)
                         write_ok("removed prior Strata version: %s" % old_root)
