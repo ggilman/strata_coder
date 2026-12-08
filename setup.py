@@ -920,10 +920,23 @@ def run_setup_gui(sc, overrides=None):
 
         roots = []
 
-        if state_json.get("StrataRoot"):
+        if isinstance(state_json.get("StrataRoot"), str) and state_json["StrataRoot"]:
             roots.append(state_json["StrataRoot"])
 
-        roots.extend(strata_settings.get("installs", []))
+        installs = strata_settings.get("installs")
+        if isinstance(installs, list):
+            for entry in installs:
+                if isinstance(entry, str) and entry:
+                    roots.append(entry)
+                elif isinstance(entry, dict) and isinstance(entry.get("root"), str) and entry["root"]:
+                    roots.append(entry["root"])
+        elif isinstance(installs, dict):
+            for val in installs.values():
+                if isinstance(val, str) and val:
+                    roots.append(val)
+                elif isinstance(val, dict) and isinstance(val.get("root"), str) and val["root"]:
+                    roots.append(val["root"])
+
         roots.extend(sc.glob.glob(os.path.join(sc.APP_DIR, "strata*")))
 
         searched = set()
@@ -933,7 +946,7 @@ def run_setup_gui(sc, overrides=None):
         data_dir = os.path.normpath(os.path.expanduser(raw_data_dir)) if raw_data_dir else ""
 
         for root_dir in roots:
-            if not root_dir or not os.path.isdir(root_dir) or root_dir in searched:
+            if not isinstance(root_dir, str) or not root_dir or not os.path.isdir(root_dir) or root_dir in searched:
                 continue
 
             searched.add(root_dir)

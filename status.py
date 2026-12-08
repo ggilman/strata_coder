@@ -128,10 +128,21 @@ def load_cli():
 # Server discovery and polling shared by both panels
 # ----------------------------------------------------------------------------------------------------
 
+def _valid_port(port):
+    return 1 <= port <= 65535
+
+
+def _clean_text(value):
+    if value is None:
+        return ""
+    text = str(value)
+    return "".join(ch for ch in text if ch >= " " and not ("\x7f" <= ch <= "\x9f"))
+
+
 def resolve_server(sc, server_port):
     default_port = getattr(sc, "DEFAULT_PORT", 8080)
     server_port = _int(server_port, default_port)
-    if server_port <= 0:
+    if not _valid_port(server_port):
         server_port = default_port
 
     health = sc.strata_health(server_port)
@@ -148,7 +159,7 @@ def resolve_server(sc, server_port):
             candidate_port = _int(sc.server_port(process), 0)
         except Exception:
             continue
-        if candidate_port <= 0 or candidate_port == server_port:
+        if not _valid_port(candidate_port) or candidate_port == server_port:
             continue
         candidate_health = sc.strata_health(candidate_port)
         if candidate_health:
@@ -161,7 +172,7 @@ def resolve_server(sc, server_port):
             iso_ports = []
         for candidate_port in iso_ports:
             candidate_port = _int(candidate_port, 0)
-            if candidate_port <= 0 or candidate_port == server_port:
+            if not _valid_port(candidate_port) or candidate_port == server_port:
                 continue
             candidate_health = sc.strata_health(candidate_port)
             if candidate_health:
@@ -170,7 +181,7 @@ def resolve_server(sc, server_port):
     if processes:
         try:
             first_port = _int(sc.server_port(processes[0]), server_port)
-            if first_port > 0:
+            if _valid_port(first_port):
                 server_port = first_port
         except Exception:
             pass
@@ -244,7 +255,7 @@ def get_status_display(status_info, v1_status, totals, glyphs=None):
         border256 = 241
         live_color = "DarkGray"
 
-    phase = status_info.get("phase")
+    phase = _clean_text(status_info.get("phase")).strip()
     phase_text = ("  phase: %s" % phase) if phase else ""
 
     body_lines = ["status:   %s%s" % (live_text, phase_text)]
@@ -336,7 +347,7 @@ def get_status_display(status_info, v1_status, totals, glyphs=None):
         mtp_pct = clamp_pct(100.0 * _num(timing.get("draft_n_accepted"), 0.0) / draft_n)
         mtp_text = "  MTP accept %.0f%%" % mtp_pct
 
-    engine_name = v1_status.get("engine") or "unknown"
+    engine_name = _clean_text(v1_status.get("engine")).strip() or "unknown"
     body_lines.append("uptime:   %s  engine %s%s"
                       % (up_text, engine_name, mtp_text))
 
@@ -344,7 +355,7 @@ def get_status_display(status_info, v1_status, totals, glyphs=None):
         "body_lines": body_lines,
         "live_color": live_color,
         "border256": border256,
-        "model_text": v1_status.get("model") or "model",
+        "model_text": _clean_text(v1_status.get("model")).strip() or "model",
         "context_bar": context_bar,
         "gpu_bar": gpu_bar,
         "vram_bar": vram_bar,
@@ -472,7 +483,7 @@ def show_status_window(sc, server_port):
 
     default_port = getattr(sc, "DEFAULT_PORT", 8080)
     server_port = _int(server_port, default_port)
-    if server_port <= 0:
+    if not _valid_port(server_port):
         server_port = default_port
     base = "http://127.0.0.1:%d" % server_port
 
