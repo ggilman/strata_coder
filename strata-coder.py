@@ -375,7 +375,19 @@ TRANSCRIPT_PATH = None
 SETUP_LOCK = None
 
 
+def _console_safe(text):
+    """drop control characters (ANSI/OSC escapes in particular) from text that did not
+    originate here - server log tails, downloaded setup output, external tool errors -
+    so it cannot drive the terminal it is printed into"""
+    kept = []
+    for ch in str(text):
+        if ch in ("\n", "\t") or (ch >= " " and not ("\x7f" <= ch <= "\x9f")):
+            kept.append(ch)
+    return "".join(kept)
+
+
 def _emit(color, text=""):
+    text = _console_safe(text)
     if color and COLOR_ON:
         sys.stdout.write(color + text + RESET + "\n")
     else:
