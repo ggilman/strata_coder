@@ -15,15 +15,18 @@ side-by-side** in one folder — `strata-coder.py` inserts its own folder on
 | `setup.py` | setup menu / GUI (loads the entry via importlib, calls `sc.<name>`) |
 | `status.py` | status panel / GUI (same importlib trick) |
 | `sc_cli.py` | prompts, menus, `scode` alias install, companion loaders, detached-GUI glue |
+| `sc_compliance.py` | model hashes in `state.json` (record, check at start), metadata-only request log, prompt-retention warning |
 | `sc_offline.py` | offline bundle: stage release assets, pack the self-reconstructing bundle |
 | `sc_install.py` | ripgrep/Strata install, drift check, setup & model-tuning invocations |
 | `sc_sandbox.py` | OpenCode/Strata isolation: docker/podman, WSL nspawn, relays, teardown, proxy sinkhole |
 | `sc_system.py` | machine probing (CPU/RAM/disk/GPU), variant policy, GGUF metadata, install discovery |
-| `sc_server.py` | strata server: health/models/chat, port & process discovery, wait-ready |
-| `sc_util.py` | JSON/files, downloads + sha256 verification, archive extraction, GitHub releases |
+| `sc_server.py` | strata server: health/models/chat, port & process discovery, wait-ready, API key |
+| `sc_util.py` | JSON/files, downloads + sha256 verification, pins.json checks, no-network switch, archive extraction, GitHub releases |
 | `sc_console.py` | output (write_*, boxes, transcript log), lock files, terminal mouse reset |
 | `sc_paths.py` | filesystem layout constants (`APP_DIR`, `STATE_PATH`, ...) |
 | `sc_data.py` | pure data: `VARIANTS`, installers' embedded scripts (Dockerfile, WSL relay, reconstruct text) |
+| `integrity.py` | stdlib-only helpers: model hashes, API key file, pins lookups, request-log entries (loaded by path) |
+| `pins.json` | lock table: SHA-256 of every download, Strata source tree digest, base-image digests |
 
 ## Module Relationships
 
@@ -32,12 +35,16 @@ flowchart LR
     CLI["strata-coder.py<br/>(entry, main CLI)"]
     SETUP["setup.py<br/>(setup menu / GUI)"]
     STATUS["status.py<br/>(status panel / GUI)"]
+    INTEG["integrity.py<br/>(model hashes, API key,<br/>pins, request log; stdlib only)"]
+    PINS[("pins.json<br/>(download lock table)")]
 
     CLI -- "load_setup()<br/>importlib.util" --> SETUP
     CLI -- "load_status()<br/>importlib.util" --> STATUS
     SETUP -- "load_cli()<br/>sc.* compat surface" --> CLI
     STATUS -- "load_cli()<br/>sc.* compat surface" --> CLI
     CLI --- SC["sc_*.py companions"]
+    SC -- "load_integrity()<br/>importlib.util" --> INTEG
+    SC -- "load_pins()" --> PINS
 
     subgraph EXT["External processes"]
         SERVER["strata server<br/>(local HTTP)"]
@@ -56,6 +63,7 @@ flowchart TD
     OFF["sc_offline.py"]
     INS["sc_install.py"]
     C["sc_cli.py"]
+    CM["sc_compliance.py"]
     S["sc_sandbox.py"]
     SY["sc_system.py"]
     SR["sc_server.py"]
@@ -67,6 +75,10 @@ flowchart TD
     E --> OFF
     E --> INS
     E --> C
+    E --> CM
+    CM --> C
+    CM --> SR
+    CM --> U
     OFF --> INS
     OFF --> C
     OFF --> S

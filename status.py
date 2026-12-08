@@ -198,8 +198,14 @@ def resolve_server(sc, server_port):
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
+# the server's API key when it requires one (/v1/* and /metrics), set by run_status from strata-coder.py
+API_KEY = None
+
+
 def _fetch_json_dict(url, timeout=5):
     request = urllib.request.Request(url)
+    if API_KEY:
+        request.add_header("Authorization", "Bearer " + API_KEY)
     with _NO_PROXY_OPENER.open(request, timeout=timeout) as response:
         payload = json.load(response)
     return payload if isinstance(payload, dict) else {}
@@ -873,6 +879,11 @@ CHILD_ENV = "STRATA_STATUS_GUI_CHILD"
 
 
 def run_status(sc, server_port, no_gui=False):
+    global API_KEY
+
+    if hasattr(sc, "client_api_key"):
+        API_KEY = sc.client_api_key()
+
     if no_gui or not sc.is_available():
         show_status_panel(sc, server_port)
         return

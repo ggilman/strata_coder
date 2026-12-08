@@ -237,8 +237,8 @@ Options:
                              opening OpenCode the run ends with a small
                              window that holds the server - its Close
                              button stops the server and ends the process.
-   -StartOpencode             Force Start OpenCode on for this run, even when
-                             setup.json has it unchecked.
+                             Saved for later runs, like the menu's box.
+   -StartOpencode             Turn Start OpenCode back on (saved).
    -MakeOffline               Build an offline installer bundle: a GUI window
                              (console menu with -NoGui) chooses which pieces to
                              pack - Strata, OpenCode, ripgrep and any models
@@ -257,8 +257,48 @@ Options:
                              in place in this console (-NoGui forces it).
   -Tune [thorough|quick]     Tune the chosen model with Strata's auto-tuner
                              (defaults to thorough) even if already configured.
-  -Update                    Update Strata, OpenCode, and ripgrep to
-                             newest releases.
+  -Update                    Update Strata, OpenCode, and ripgrep to the
+                             newest releases pinned in pins.json.
+  -Verify                    Hash every model file again before the server
+                             starts (otherwise only files whose size or
+                             modified time changed are hashed) and stop on
+                             any mismatch with the SHA-256 in state.json.
+  -ApiKey on|off             Require an API key on the server's /v1 API
+                             (saved; off by default). The key is generated
+                             into <app dir>\\api-key, readable by this user
+                             only, and reaches the server through
+                             STRATA_API_KEY. A server that listens beyond
+                             this PC always requires it.
+  -NoNetwork on|off          The high-side switch (saved): no GitHub,
+                             update feed, Hugging Face or container
+                             registry calls at all. Everything must already
+                             be on the PC or come from an offline bundle;
+                             STRATA_ALLOW_UNPINNED=1 is refused.
+                             STRATA_CODER_NO_NETWORK=1 turns it on too.
+  -ModelSource <url|folder>  Where Strata's setup takes model weights
+                             (saved): an https:// mirror of Hugging Face
+                             (HF_ENDPOINT; reachable even with -NoNetwork)
+                             or a folder of approved GGUF files
+                             (--gguf-dir). "none" goes back to Hugging Face.
+  -RequestLog on|off         The metadata-only request log (saved; on by
+                             default): logs\\requests.jsonl gets each
+                             finished request's time, model, client,
+                             token counts, duration and status - never a
+                             prompt or an answer.
+  -KeepConversationSpill on|off
+                             Keep the engine's parked conversations
+                             (<model folder>\\conversation-spill, derived
+                             from prompts) between sessions (saved; off by
+                             default: emptied when the server starts/stops).
+  -PinHash <path>            Print the values pins.json needs: a file's
+                             SHA-256, and for an archive or folder the
+                             digest of its files (the Strata source pin).
+  -SandboxBind <address>     With OpenCode in a Docker/Podman container and
+                             Strata on the host, listen on this address
+                             (saved) instead of 0.0.0.0, e.g. the container
+                             bridge's gateway, so the port is not on the
+                             LAN. "default" goes back to 0.0.0.0. Either
+                             way the API key is required.
   -Alias                     Add the scode shortcut. Pick the shell with
                              -AliasShell: auto (default), cmd, powershell,
                              bash, or zsh.
@@ -448,6 +488,8 @@ def session_hold_gui():
 
     if sc_sandbox.stop_strata_servers(port) == 0:
         sc_console.write_skip("no Strata server process was found")
+
+    sc_util.clear_conversation_spill((sc_util.read_json(sc_paths.STATE_PATH) or {}).get("DataDir"))
 def _interactive_available():
     try:
         return sys.stdin.isatty() and sys.stdout.isatty()
@@ -870,6 +912,11 @@ def prompt_setup_params(spec, state):
         "strataIsolation": selected_strata_isolation,
         "startOpencode": selected_start_opencode,
     }
+
+    # settings the setup questions do not ask about survive a new setup
+    for key in sc_paths.PRESERVED_SETUP_KEYS:
+        if isinstance(saved, dict) and key in saved and key not in config:
+            config[key] = saved[key]
 
     os.makedirs(sc_paths.APP_DIR, exist_ok=True)
     sc_util.write_text_file(sc_paths.SETUP_PATH, json.dumps(config, indent=2))

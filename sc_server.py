@@ -8,8 +8,63 @@ import socket
 import subprocess
 import time
 import urllib
+import sc_console
 import sc_data
+import sc_paths
+import sc_util
 from sc_paths import IS_WINDOWS
+
+def api_key_file(saved=None):
+    """Where the server's API key lives: the file setup.json's api_key_file names, else <app dir>/api-key."""
+    saved = sc_util.read_json(sc_paths.SETUP_PATH) if saved is None else saved
+    path = (saved or {}).get("api_key_file") if isinstance(saved, dict) else None
+    return path if isinstance(path, str) and path.strip() else sc_paths.API_KEY_PATH
+
+
+def client_api_key():
+    """The key scode's own requests send: $STRATA_API_KEY, else the key file, else None (no key)."""
+    from_env = (os.environ.get("STRATA_API_KEY") or "").strip()
+
+    if from_env and from_env.lower() != "none":
+        return from_env
+
+    return sc_util.load_integrity().read_key_file(api_key_file())
+
+
+def add_api_key(request):
+    key = client_api_key()
+    request.add_header("Authorization", "Bearer " + (key or "local"))
+    return request
+
+
+def api_key_required(saved):
+    return bool((saved or {}).get("requireApiKey")) if isinstance(saved, dict) else False
+
+
+def prepare_api_key(saved, must=False, why=""):
+    """The key the server will require, generated owner-only on first use, or None when the key is off.
+    setup.json records the key file's path (api_key_file), never the key."""
+    if not (must or api_key_required(saved)):
+        return None
+
+    path = api_key_file(saved)
+
+    try:
+        key, created = sc_util.load_integrity().ensure_api_key(path)
+    except OSError as exc:
+        sc_console.fail("could not create the API key file %s (%s)." % (path, exc))
+
+    if created:
+        sc_console.write_ok("API key created: %s (readable by this user only)" % path)
+
+    if why:
+        sc_console.write_info("the server requires the API key: %s" % why)
+
+    if (sc_util.read_json(sc_paths.SETUP_PATH) or {}).get("api_key_file") != path:
+        sc_util.update_setup({"api_key_file": path})
+
+    return key
+
 
 def strata_health(server_port):
     try:
@@ -23,7 +78,7 @@ def strata_health(server_port):
     return None
 def strata_models(server_port):
     try:
-        request = urllib.request.Request("http://127.0.0.1:%d/v1/models" % server_port)
+        request = add_api_key(urllib.request.Request("http://127.0.0.1:%d/v1/models" % server_port))
         with urllib.request.urlopen(request, timeout=10) as response:
             body = json.load(response)
         if not isinstance(body, dict):
@@ -53,7 +108,7 @@ def strata_chat_completion(server_port, model_id):
             "http://127.0.0.1:%d/v1/chat/completions" % server_port,
             data=body, method="POST")
         request.add_header("Content-Type", "application/json")
-        request.add_header("Authorization", "Bearer local")
+        add_api_key(request)
         with urllib.request.urlopen(request, timeout=180) as response:
             return True, None, json.load(response)
     except Exception as exc:

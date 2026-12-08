@@ -61,7 +61,7 @@ from sc_data import (
 )
 from sc_paths import (  # noqa: E402
     IS_WINDOWS, PROJECT_DIR, APP_DIR, STRATA_SETTINGS_PATH, OPENCODE_DIR, OPENCODE_EXE, OPENCODE_CFG, STATE_PATH, SETUP_PATH, DOWNLOAD_DIR, LOG_DIR, UNPACK_DIR, RG_DIR, RG_EXE, SANDBOX_DIR, WSL_DIR, RG_ASSET_FILTER, SCRIPT_PATH, MENU_PATH,
-    STATUS_PATH,
+    STATUS_PATH, REQUEST_LOG_PATH,
 )
 from sc_util import (  # noqa: E402
     read_json,
@@ -92,6 +92,12 @@ from sc_util import (  # noqa: E402
     install_tool_from_release,
     show_log_tail,
     SAFE_VERSION_RE,
+    load_integrity,
+    update_setup,
+    network_disabled,
+    require_network,
+    show_pin_hash,
+    clear_conversation_spill,
 )
 
 from sc_server import (  # noqa: E402
@@ -106,6 +112,18 @@ from sc_server import (  # noqa: E402
     _process_exists_win,
     server_port,
     wait_strata_ready,
+    api_key_file,
+    client_api_key,
+    add_api_key,
+    prepare_api_key,
+)
+
+from sc_compliance import (  # noqa: E402
+    record_model_hashes,
+    verify_model_at_start,
+    start_request_log,
+    run_request_log_worker,
+    warn_prompt_retention,
 )
 
 from sc_system import (  # noqa: E402
@@ -261,6 +279,7 @@ from sc_install import (  # noqa: E402
     get_setup_args,
     invoke_model_tuning,
     invoke_model_setup,
+    model_source,
 )
 
 from sc_offline import (  # noqa: E402
@@ -935,6 +954,16 @@ def parse_args():
     parser.add_argument("-Tune", dest="tune", nargs="?", const="thorough",
                         choices=["quick", "thorough"])
     parser.add_argument("-Update", dest="update", action="store_true")
+    parser.add_argument("-Verify", dest="verify", action="store_true")
+    parser.add_argument("-ApiKey", dest="api_key", choices=["on", "off"])
+    parser.add_argument("-SandboxBind", dest="sandbox_bind")
+    parser.add_argument("-PinHash", dest="pin_hash")
+    parser.add_argument("-NoNetwork", dest="no_network", choices=["on", "off"])
+    parser.add_argument("-RequestLog", dest="request_log", choices=["on", "off"])
+    parser.add_argument("-KeepConversationSpill", dest="keep_spill", choices=["on", "off"])
+    parser.add_argument("-RequestLogWorker", dest="request_log_worker", type=int)
+    parser.add_argument("-RequestLogClient", dest="request_log_client", default="127.0.0.1")
+    parser.add_argument("-ModelSource", dest="model_source")
     parser.add_argument("-Stop", dest="stop", action="store_true")
     parser.add_argument("-Status", dest="status", action="store_true")
     parser.add_argument("-Setup", dest="setup", action="store_true")
@@ -1015,6 +1044,10 @@ def main():
 
     args = parse_args()
 
+    if args.request_log_worker:
+        run_request_log_worker(args.request_log_worker, args.request_log_client)
+        sys.exit(0)
+
     state = {
         "family": args.family or "",
         "model": args.model or "",
@@ -1084,11 +1117,17 @@ def main():
             install_scode_alias(shell)
             sys.exit(0)
 
+        if args.pin_hash:
+            show_pin_hash(args.pin_hash)
+            sys.exit(0)
+
         if args.stop:
             write_step("Stopping the Strata server")
 
             if stop_strata_servers() == 0:
                 write_skip("no Strata server process was found")
+
+            clear_conversation_spill((read_json(STATE_PATH) or {}).get("DataDir"))
 
             # best effort: a WSL relay left behind by an interrupted sandbox session
             stop_wsl = wsl_exe()
@@ -1208,6 +1247,75 @@ def main():
         # --------------------------------------------------------------------------------------------
 
         saved_setup = read_json(SETUP_PATH)
+
+        if args.api_key:
+            saved_setup = update_setup({"requireApiKey": args.api_key == "on"})
+
+            if args.api_key == "on":
+                prepare_api_key(saved_setup)
+                write_ok("API key on: the server requires it from the next start (Wingman and scode read "
+                         "it from %s)" % api_key_file(saved_setup))
+            else:
+                write_ok("API key off: the server answers loopback requests without a key "
+                         "(still required when it listens beyond this PC)")
+
+        if state["opencode_specified"] and not state["setup"] and not state["check_only"]:
+            # -NoOpencode / -StartOpencode stay in effect for later runs, as the setup menu's box does
+            saved_setup = update_setup({"startOpencode": not state["no_opencode"]})
+
+        if args.request_log:
+            saved_setup = update_setup({"requestLog": None if args.request_log == "on" else False})
+            write_ok("request log %s: %s" % (args.request_log, REQUEST_LOG_PATH))
+
+        if args.keep_spill:
+            saved_setup = update_setup({"keepConversationSpill": True if args.keep_spill == "on" else None})
+            write_ok("parked conversations are %s when the server starts and stops"
+                     % ("kept" if args.keep_spill == "on" else "removed"))
+
+        if args.no_network:
+            saved_setup = update_setup({"noNetwork": True if args.no_network == "on" else None})
+            write_ok("no-network switch %s: %s" % (
+                args.no_network,
+                "no GitHub, feed, Hugging Face or container-registry calls; everything must already be "
+                "here or come from an offline bundle" if args.no_network == "on"
+                else "downloads are allowed again (still only pinned ones)"))
+
+        if args.model_source is not None:
+            value = args.model_source.strip()
+
+            if value.lower() in ("", "none", "default"):
+                saved_setup = update_setup({"modelSource": None})
+                write_ok("model source: Hugging Face (Strata's default)")
+            else:
+                if not re.match(r"^https?://", value, re.IGNORECASE):
+                    value = os.path.abspath(os.path.expanduser(value))
+                    if not os.path.isdir(value):
+                        fail("-ModelSource: no such folder: %s" % value,
+                             "Give a folder of approved GGUF files or an https:// mirror URL.")
+                saved_setup = update_setup({"modelSource": value})
+                write_ok("model source: %s" % value)
+
+        if network_disabled() and (os.environ.get("STRATA_ALLOW_UNPINNED") or "").strip() == "1":
+            fail("STRATA_ALLOW_UNPINNED=1 is refused while the no-network switch is on.",
+                 "Unset STRATA_ALLOW_UNPINNED, or turn the switch off with: scode -NoNetwork off")
+
+        if network_disabled() and state["update"]:
+            fail("-Update needs network access, and the no-network switch is on.",
+                 "Bring updates in with an offline bundle (-MakeOffline on a networked PC).")
+
+        if args.sandbox_bind is not None:
+            address = args.sandbox_bind.strip()
+
+            if address and address.lower() not in ("default", "none"):
+                try:
+                    socket.inet_aton(address)
+                except OSError:
+                    fail("-SandboxBind needs an IPv4 address, e.g. the Docker bridge's 172.17.0.1.")
+
+            saved_setup = update_setup({"sandboxBind": address if address.lower() not in ("", "default", "none")
+                                        else None})
+            write_ok("with OpenCode in a container, the server listens on %s"
+                     % (saved_setup.get("sandboxBind") or "0.0.0.0 (the default)"))
 
         if state["setup"] and not state["check_only"]:
             if run_setup_menu(state):
@@ -1538,8 +1646,26 @@ def main():
                 if first_shard and count_matching(os.path.dirname(first_shard), any_shard_filter) >= 2:
                     gguf_dir = os.path.dirname(first_shard)
 
+            source = model_source()
+
+            if source and source[0] == "folder":
+                # the site's approved weights win over any copy found elsewhere; Strata checks each file's
+                # size and SHA-256 against its pins when it takes them (--gguf-dir)
+                folder = source[1]
+                candidates = [folder, os.path.join(folder, variant["model"])]
+                gguf_dir = next((c for c in candidates
+                                 if count_matching(c, shard_filter) >= 1
+                                 and count_matching(c, any_shard_filter) >= 2), None)
+
+                if not gguf_dir:
+                    fail("the model source folder %s has no %s shards." % (folder, variant["model"]),
+                         "Put the model's GGUF files there, or choose another source with -ModelSource.")
+
             if gguf_dir:
                 write_ok("model files already downloaded: %s" % gguf_dir)
+            elif network_disabled() and not (source and source[0] == "url"):
+                fail("the model %s is not on this PC and the no-network switch is on." % variant["model"],
+                     "Bring the GGUF files in (offline bundle or -ModelSource <folder>), or turn the switch off.")
 
         need_gb = 0
 
@@ -1689,6 +1815,8 @@ def main():
                     "DataDir": data_dir,
                 })
 
+                record_model_hashes(strata_root, tag)
+
                 if (old_root and _is_under_dir(old_root, APP_DIR)
                         and _norm_host_path(old_root) != _norm_host_path(APP_DIR)
                         and _norm_host_path(old_root) != _norm_host_path(new_root)):
@@ -1773,6 +1901,8 @@ def main():
                 "DataDir": data_dir,
             })
 
+            record_model_hashes(strata_root, tag)
+
             write_ok("model %s is configured" % tag)
         elif state["tune"]:
             write_step("Tuning %s (%s)" % (variant["title"], state["tune"]))
@@ -1809,8 +1939,9 @@ def main():
             release = open_code_release or get_latest_release("anomalyco/opencode")
 
             if not release:
-                fail("could not contact GitHub for the OpenCode release.",
-                     "Check network access and run the script again.")
+                fail("no pinned OpenCode release could be fetched from GitHub.",
+                     "Check that pins.json pins an OpenCode version (opencode.versions) and that this PC "
+                     "has network access, then run the script again.")
 
             if spec["avx2"] is False:
                 asset_name = "opencode-windows-x64-baseline.zip" if IS_WINDOWS \
@@ -2009,6 +2140,13 @@ def main():
 
         server_log = os.path.join(LOG_DIR, "server.log")
 
+        server_bind_host = None
+        server_started_now = not server_running
+
+        if not server_running or args.verify:
+            write_step("Checking the model files against their recorded SHA-256")
+            verify_model_at_start(strata_root, tag, force=args.verify)
+
         if not server_running:
             write_step("Starting the Strata server" + (
                 " in the %s sandbox" % strata_sandbox_backend["label"] if strata_sandbox_backend
@@ -2025,6 +2163,9 @@ def main():
             if not os.path.isfile(strata_config_path):
                 fail("Strata model configuration was not found: %s" % strata_config_path)
 
+            warn_prompt_retention(strata_config)
+            clear_conversation_spill(data_dir)
+
             os.makedirs(LOG_DIR, exist_ok=True)
 
             if os.path.isfile(server_log):
@@ -2033,6 +2174,22 @@ def main():
                 except OSError:
                     pass
 
+            # OpenCode in a container with Strata on the host: the server must listen where the container can
+            # reach it. The site's address when set (-SandboxBind), else the sandbox bridge's gateway on plain
+            # Linux Docker, else 0.0.0.0. The key is optional on loopback but always required beyond it
+            bind_host = None
+
+            if sandbox_backend and not (strata_sandbox_backend or strata_wsl_handle):
+                bind_host = str((read_json(SETUP_PATH) or {}).get("sandboxBind") or "").strip() or \
+                    sandbox_host_bind_args(sandbox_backend, sandbox_tool)[-1]
+
+            server_bind_host = bind_host
+            binds_beyond_loopback = bool(bind_host) and bind_host not in ("127.0.0.1", "localhost", "::1")
+            server_key = prepare_api_key(
+                read_json(SETUP_PATH), must=binds_beyond_loopback,
+                why="it listens on %s so the OpenCode container can reach it" % bind_host
+                if binds_beyond_loopback else "")
+
             if strata_sandbox_backend:
                 write_info("Strata runs in container '%s' on internal network '%s' "
                            "(host relay '%s' forwards 127.0.0.1:%d)"
@@ -2040,33 +2197,34 @@ def main():
                               STRATA_SANDBOX_HOST_RELAY, port))
                 server_process = start_strata_container_server(
                     strata_container_backend, strata_sandbox_tag,
-                    strata_root, tag, strata_config, port, server_log
+                    strata_root, tag, strata_config, port, server_log, server_key
                 )
             elif strata_wsl_handle:
                 write_info("Strata runs in a systemd-nspawn container in WSL distro '%s' "
                            "with --private-network (reverse relay forwards 127.0.0.1:%d)"
                            % (strata_wsl_handle["distro"], port))
                 server_process = start_strata_wsl_server(
-                    strata_wsl_handle, strata_root, tag, strata_config, port, server_log
+                    strata_wsl_handle, strata_root, tag, strata_config, port, server_log, server_key
                 )
             else:
                 env = dict(os.environ)
                 env["PYTHONUNBUFFERED"] = "1"
                 env["PYTHONIOENCODING"] = "utf-8"
+                env["HF_HUB_DISABLE_TELEMETRY"] = "1"
 
-                host_bind_args = (
-                    sandbox_host_bind_args(sandbox_backend, sandbox_tool) if sandbox_backend else []
-                )
+                if server_key:
+                    # the environment, never the command line: other users can read command lines
+                    env["STRATA_API_KEY"] = server_key
 
-                if sandbox_backend:
+                if bind_host:
                     env["STRATA_ALLOWED_HOSTS"] = "%s,host.docker.internal" % SANDBOX_RELAY
+                    write_info("the server will listen on %s so the container can reach it; "
+                               "every /v1 request must carry the API key" % bind_host)
 
-                    if host_bind_args[-1] == "0.0.0.0":
-                        write_info("the server will listen on 0.0.0.0 so the container can reach it; "
-                                   "the machine's firewall must block other devices")
-                    else:
-                        write_info("the server will listen on %s (the sandbox bridge) so the "
-                                   "container can reach it" % host_bind_args[-1])
+                    if bind_host == "0.0.0.0":
+                        write_info("the machine's firewall must block other devices; to keep the port off the "
+                                   "network entirely, set the container bridge's address: "
+                                   "scode -SandboxBind <address> (see README, API key)")
 
                 popen_kwargs = {}
                 if IS_WINDOWS:
@@ -2088,7 +2246,7 @@ def main():
                     server_process = subprocess.Popen(
                         [python, os.path.join(strata_root, "serve", "server.py"),
                          "--engine", "strata", "--config", strata_config_path, "--port", str(port)] +
-                        host_bind_args,
+                        (["--host", bind_host] if bind_host else []),
                         cwd=strata_root,
                         stdin=subprocess.DEVNULL,
                         stdout=log_handle,
@@ -2147,6 +2305,15 @@ def main():
                  % (_clean_server_text(health.get("model")), port,
                     _clean_server_text(health.get("max_context"))))
 
+        # a loopback server's clients are all 127.0.0.1; the server does not report a wider client's address
+        if server_started_now:
+            log_client = ("127.0.0.1" if not server_bind_host or server_bind_host == "127.0.0.1"
+                          else "unknown (listening on %s)" % server_bind_host)
+        else:
+            log_client = "unknown (server started earlier)"
+
+        start_request_log(port, log_client)
+
         # --------------------------------------------------------------------------------------------
         # Verify Strata API and build OpenCode config
         # --------------------------------------------------------------------------------------------
@@ -2175,6 +2342,12 @@ def main():
 
         write_info("Strata health model: %s" % _clean_server_text(health.get("model")))
         write_info("OpenAI API model ID: %s" % model_id)
+
+        recorded_state = read_json(STATE_PATH) or {}
+
+        if recorded_state.get("shards") and recorded_state.get("model_id") != model_id:
+            recorded_state["model_id"] = model_id
+            write_text_file(STATE_PATH, json.dumps(recorded_state, indent=2))
 
         ok, error, _reply = strata_chat_completion(port, model_id)
 
@@ -2230,7 +2403,19 @@ def main():
         if isolation != "none":
             open_code_config["permission"] = offline_permission_block()
 
+        # OpenCode gets the key in OPENCODE_CONFIG_CONTENT (the environment); the config file on disk names the
+        # key file instead ({file:...}), so the key itself is only ever in the owner-only key file
+        open_code_key = client_api_key()
+        open_code_file_config = open_code_config
+
+        if open_code_key:
+            open_code_config = json.loads(json.dumps(open_code_config))
+            open_code_config["provider"]["strata"]["options"]["apiKey"] = open_code_key
+            open_code_file_config["provider"]["strata"]["options"]["apiKey"] = \
+                "{file:%s}" % api_key_file().replace("\\", "/")
+
         open_code_json = json.dumps(open_code_config, indent=2)
+        open_code_file_json = json.dumps(open_code_file_config, indent=2)
 
         if opencode_off:
             write_skip("OpenCode config not written (Start OpenCode is off)")
@@ -2243,8 +2428,8 @@ def main():
                 except OSError:
                     pass
 
-            if old_open_code_json.strip() != open_code_json.strip():
-                write_text_file(OPENCODE_CFG, open_code_json)
+            if old_open_code_json.strip() != open_code_file_json.strip():
+                write_text_file(OPENCODE_CFG, open_code_file_json)
                 write_ok("OpenCode config written: " + OPENCODE_CFG)
             else:
                 write_skip("OpenCode config is already current")
@@ -2377,6 +2562,8 @@ def main():
 
         if stop_strata_servers(port) == 0:
             write_skip("no Strata server process was found")
+
+        clear_conversation_spill(data_dir)
     except SystemExit:
         close_session_resources()
         raise

@@ -211,9 +211,16 @@ otherwise; the copied settings are fixed up to point at the new paths.
 
 A hidden --base PATH option (for tests only) places everything under PATH
 instead of the real locations.
+
+Before anything is placed, every file in the zip and every model file is
+checked against the SHA-256 the manifest records, and the script stops on any
+mismatch. A model file the manifest does not list (dropped in by hand) stops
+it too, unless --allow-unlisted-models is given; Strata's setup checks such
+files against its own pinned hashes when it configures them.
 """
 
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -226,6 +233,133 @@ WINDOWS = os.name == "nt"
 
 def note(text):
     print(text)
+
+
+def file_sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_zip(zf, manifest):
+    """Every file in the zip must be listed in the manifest with its size and SHA-256, and match."""
+    listed = manifest.get("files")
+
+    if not isinstance(listed, list):
+        raise SystemExit("this bundle records no file hashes, so it cannot be checked: build it again "
+                         "with the current strata-coder (-MakeOffline)")
+
+    expected = {}
+
+    for entry in listed:
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            expected[entry["path"]] = entry
+
+    problems = []
+    seen = set()
+
+    for info in zf.infolist():
+        name = info.filename
+
+        if name == "manifest.json" or name.endswith("/"):
+            continue
+
+        entry = expected.get(name)
+
+        if entry is None:
+            problems.append("%s: in the zip but not in the manifest" % name)
+            continue
+
+        seen.add(name)
+        digest = hashlib.sha256()
+        size = 0
+
+        with zf.open(info) as source:
+            for chunk in iter(lambda: source.read(8 * 1024 * 1024), b""):
+                digest.update(chunk)
+                size += len(chunk)
+
+        if size != entry.get("size") or digest.hexdigest() != str(entry.get("sha256", "")).lower():
+            problems.append("%s: SHA-256 %s, the manifest says %s" % (name, digest.hexdigest(), entry.get("sha256")))
+
+    for name in expected:
+        if name not in seen:
+            problems.append("%s: in the manifest but missing from the zip" % name)
+
+    if problems:
+        for line in problems[:20]:
+            note("  " + line)
+        raise SystemExit("the bundle zip does not match its manifest (%d problem(s)); nothing was placed"
+                         % len(problems))
+
+    note("checked %d file(s) in the zip against their SHA-256" % len(seen))
+
+
+def verify_models(here, manifest, allow_unlisted):
+    """Every file in the bundle's models folder must match the manifest's SHA-256."""
+    listed = manifest.get("model_files")
+    listed = listed if isinstance(listed, list) else []
+    expected = {}
+
+    for entry in listed:
+        if isinstance(entry, dict) and isinstance(entry.get("path"), str):
+            expected[os.path.normcase(os.path.normpath(os.path.join(here, entry["path"])))] = entry
+
+    models_dir = os.path.join(here, "models")
+    problems = []
+    unlisted = []
+    checked = 0
+
+    for current, _dirs, files in os.walk(models_dir):
+        for name in files:
+            path = os.path.join(current, name)
+            entry = expected.pop(os.path.normcase(os.path.normpath(path)), None)
+
+            if entry is None:
+                unlisted.append(path)
+                continue
+
+            note("checking %s" % os.path.relpath(path, here))
+            sha = file_sha256(path)
+            checked += 1
+
+            if os.path.getsize(path) != entry.get("size") or sha != str(entry.get("sha256", "")).lower():
+                problems.append("%s: SHA-256 %s, the manifest says %s" % (path, sha, entry.get("sha256")))
+
+    for path in expected:
+        problems.append("%s: in the manifest but missing" % path)
+
+    if unlisted and not allow_unlisted:
+        for path in unlisted[:20]:
+            problems.append("%s: not in the manifest (pass --allow-unlisted-models to place it anyway)" % path)
+    elif unlisted:
+        for path in unlisted:
+            note("warning: %s is not in the manifest and was not checked" % path)
+
+    if problems:
+        for line in problems[:20]:
+            note("  " + line)
+        raise SystemExit("the bundle's model files do not match the manifest (%d problem(s)); nothing more "
+                         "was placed" % len(problems))
+
+    note("checked %d model file(s) against their SHA-256" % checked)
+
+
+def check_zip_digest(here, zip_path):
+    sha = file_sha256(zip_path)
+    note("offline-bundle.zip SHA-256: %s" % sha)
+    note("compare it with the value recorded when the bundle was built")
+    recorded_file = zip_path + ".sha256"
+
+    if os.path.isfile(recorded_file):
+        with open(recorded_file, "r", encoding="utf-8") as handle:
+            recorded = handle.read().split()[:1]
+
+        if recorded and recorded[0].lower() != sha:
+            raise SystemExit("offline-bundle.zip does not match offline-bundle.zip.sha256 (%s); nothing was "
+                             "placed" % recorded[0])
 
 
 def merge_tree(src, dst):
@@ -256,8 +390,13 @@ def roots(base):
         roaming = base
         home = base
 
+    app_dir = os.path.join(app_root, "strata-coder")
+
+    if not base and (os.environ.get("STRATA_CODER_HOME") or "").strip():
+        app_dir = os.path.abspath(os.path.expanduser(os.environ["STRATA_CODER_HOME"].strip()))
+
     return {
-        "app": os.path.join(app_root, "strata-coder"),
+        "app": app_dir,
         "scripts": os.path.join(home, "Documents", "strata_coder"),
         "models": os.path.join(home, "ai-models", "models"),
         "strata_settings": os.path.join(roaming, "Strata" if WINDOWS else "strata",
@@ -734,10 +873,18 @@ def report(where, manifest, placed, new_root):
 
 def main():
     base = None
+    allow_unlisted = False
     args = sys.argv[1:]
 
-    if len(args) >= 2 and args[0] == "--base":
-        base = args[1]
+    while args:
+        if args[0] == "--base" and len(args) >= 2:
+            base = args[1]
+            args = args[2:]
+        elif args[0] == "--allow-unlisted-models":
+            allow_unlisted = True
+            args = args[1:]
+        else:
+            raise SystemExit("unknown option: %s" % args[0])
 
     here = os.path.dirname(os.path.abspath(__file__))
     zip_path = os.path.join(here, "offline-bundle.zip")
@@ -745,15 +892,19 @@ def main():
     if not os.path.isfile(zip_path):
         raise SystemExit("no offline-bundle.zip next to this script: %s" % zip_path)
 
-    where = roots(base)
-    os.makedirs(where["app"], exist_ok=True)
-    os.makedirs(where["scripts"], exist_ok=True)
+    check_zip_digest(here, zip_path)
 
     try:
         with zipfile.ZipFile(zip_path) as zf:
             manifest = json.loads(zf.read("manifest.json").decode("utf-8"))
             if not isinstance(manifest, dict):
                 raise ValueError("manifest.json is not a JSON object")
+            verify_zip(zf, manifest)
+            verify_models(here, manifest, allow_unlisted)
+
+            where = roots(base)
+            os.makedirs(where["app"], exist_ok=True)
+            os.makedirs(where["scripts"], exist_ok=True)
             reconstitute(zf, where, manifest)
     except (zipfile.BadZipFile, KeyError, ValueError) as exc:
         raise SystemExit("invalid or damaged offline-bundle.zip (%s)" % exc)
@@ -952,7 +1103,7 @@ WSL_PROBE_SH = '''#!/bin/sh
 socat TCP-LISTEN:"$1",fork,reuseaddr UNIX-CONNECT:/run/strata-coder-wsl/relay.sock &
 SPID=$!
 sleep 1
-python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$1/v1/models', timeout=10).read(64)"
+python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$1/health', timeout=10).read(64)"
 RC=$?
 kill $SPID 2>/dev/null
 exit $RC

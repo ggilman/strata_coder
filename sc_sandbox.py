@@ -455,7 +455,7 @@ def stage_sandbox_binaries(version, avx2):
         shutil.rmtree(os.path.join(sc_paths.SANDBOX_DIR, "unpack-rg"), ignore_errors=True)
 
     sc_util.write_text_file(stamp_path, stamp_value + "\n")
-    sc_util.write_text_file(os.path.join(build, "Dockerfile"), sc_data.SANDBOX_DOCKERFILE)
+    sc_util.write_text_file(os.path.join(build, "Dockerfile"), sc_util.pinned_dockerfile(sc_data.SANDBOX_DOCKERFILE))
 
     return build
 def try_load_cached_image(tool, tag, tar_filename, ref_prefix=None):
@@ -513,6 +513,7 @@ def ensure_sandbox_image(backend, tool, avx2):
                 sc_console.write_skip("using existing sandbox image (%s)" % found)
                 return found
 
+    sc_util.require_network("building the sandbox image %s (base image and Debian packages)" % tag)
     sc_console.write_info("staging the linux OpenCode and ripgrep binaries for the sandbox image")
 
     try:
@@ -546,6 +547,8 @@ def start_sandbox_relay(backend, tool, port):
     rc, _lines = sc_util.run_native(tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
     if rc != 0:
         try_load_cached_image(tool, sc_data.SANDBOX_RELAY_IMAGE, "sandbox-relay.tar")
+
+    sc_util.ensure_pinned_image(tool, sc_data.SANDBOX_RELAY_IMAGE)
 
     rc, lines = sc_util.run_native(tool, [
         "run", "-d", "--rm", "--name", sc_data.SANDBOX_RELAY] + host_gateway_arguments(backend) +
@@ -596,11 +599,12 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
     base_url = "http://host.docker.internal"
     probe_port = port
 
+    # the probes ask /health, which needs no API key, so no key goes onto a probe's command line
     if sandbox_models_reachable(backend, tool, tag,
-                                "http://%s:%d/v1/models" % (sc_data.STRATA_SANDBOX_CONTAINER, port)):
+                                "http://%s:%d/health" % (sc_data.STRATA_SANDBOX_CONTAINER, port)):
         base_url = "http://%s" % sc_data.STRATA_SANDBOX_CONTAINER
         probe_port = port
-    elif not sandbox_models_reachable(backend, tool, tag, "http://host.docker.internal:%d/v1/models" % port):
+    elif not sandbox_models_reachable(backend, tool, tag, "http://host.docker.internal:%d/health" % port):
         sc_console.write_info("the internal network resolves no outside names (normal); "
                    "routing the model connection through the socat relay")
 
@@ -615,7 +619,7 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
         probe_port = sc_data.SANDBOX_RELAY_PORT
 
         if not sandbox_models_reachable(backend, tool, tag,
-                                        "http://%s:%d/v1/models" % (sc_data.SANDBOX_RELAY, sc_data.SANDBOX_RELAY_PORT)):
+                                        "http://%s:%d/health" % (sc_data.SANDBOX_RELAY, sc_data.SANDBOX_RELAY_PORT)):
             sc_util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_RELAY])
             sc_console.fail("the Strata server refused the sandboxed connection through the relay.",
                  "A server started before the sandbox was turned on listens only on 127.0.0.1 and lacks the "
@@ -634,7 +638,9 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
         "--cap-drop", "ALL",
         "-v", "%s:%s" % (sc_paths.PROJECT_DIR, mount),
         "-w", mount,
-        "-e", "OPENCODE_CONFIG_CONTENT=" + sandbox_json,
+        # copied from this process's environment ("-e NAME"): the config carries the API key when one is on,
+        # and a docker/podman command line is readable by every user
+        "-e", "OPENCODE_CONFIG_CONTENT",
         "-e", "HTTP_PROXY=" + OFFLINE_PROXY_URL,
         "-e", "HTTPS_PROXY=" + OFFLINE_PROXY_URL,
         "-e", "http_proxy=" + OFFLINE_PROXY_URL,
@@ -661,7 +667,7 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
     sc_console.write_info("project folder mounted at %s (read-write)" % mount)
 
     try:
-        subprocess.run(arguments)
+        subprocess.run(arguments, env=dict(os.environ, OPENCODE_CONFIG_CONTENT=sandbox_json))
     finally:
         sc_console.reset_terminal_mouse()
 
@@ -767,9 +773,10 @@ def wsl_is_mirrored(wsl, distro):
 def ensure_wsl_packages(wsl, distro):
     script = ("missing=''; for p in %s; do dpkg -s \"$p\" >/dev/null 2>&1 || missing=\"$missing $p\"; done; "
               "if [ -n \"$missing\" ]; then export DEBIAN_FRONTEND=noninteractive; "
-              "apt-get update -qq || true; apt-get install -y -qq $missing || true; fi; "
+              "%s fi; "
               "for p in $missing; do dpkg -s \"$p\" >/dev/null 2>&1 || { echo \"still missing: $p\"; exit 1; }; done"
-              % " ".join(WSL_HOST_PACKAGES))
+              % (" ".join(WSL_HOST_PACKAGES),
+                 "" if sc_util.network_disabled() else "apt-get update -qq || true; apt-get install -y -qq $missing || true;"))
     proc = wsl_run_script(wsl, distro, script, "packages")
 
     if proc.returncode:
@@ -822,6 +829,7 @@ def ensure_wsl_rootfs(wsl, distro, avx2):
     ) % {"rootfs": sc_data.WSL_ROOTFS, "stamp": stamp, "suite": sc_data.WSL_DEBIAN_SUITE, "mirror": sc_data.WSL_DEBIAN_MIRROR,
          "packages": packages, "user": sc_data.WSL_SANDBOX_USER, "stage": stage, "home": sc_data.WSL_HOME}
 
+    sc_util.require_network("building the WSL sandbox rootfs (Debian packages)")
     sc_console.write_info("building the WSL sandbox rootfs in %s "
                "(the first build downloads the debian base and the toolchain, so it can take a few minutes)"
                % sc_data.WSL_ROOTFS)
@@ -989,9 +997,11 @@ def ensure_strata_sandbox_image(backend, tool, strata_version):
         prune_old_strata_sandbox_images(tool, loaded_tag)
         return loaded_tag
 
+    sc_util.require_network("building the Strata sandbox image %s (base image and Debian packages)" % tag)
+
     build = os.path.join(sc_paths.SANDBOX_DIR, "strata-build")
     os.makedirs(build, exist_ok=True)
-    sc_util.write_text_file(os.path.join(build, "Dockerfile"), sc_data.STRATA_SANDBOX_DOCKERFILE)
+    sc_util.write_text_file(os.path.join(build, "Dockerfile"), sc_util.pinned_dockerfile(sc_data.STRATA_SANDBOX_DOCKERFILE))
 
     sc_console.write_info("building the Strata sandbox image %s "
                "(the first build downloads the debian base and Python runtime packages)" % tag)
@@ -1037,6 +1047,7 @@ def ensure_linux_strata_engine(strata_root):
     if not os.path.isfile(python):
         sc_console.fail("Strata Python environment was not found: %s" % python)
 
+    sc_util.require_network("fetching the Linux Strata engine from Strata's feed")
     sc_console.write_info("fetching the Linux x86_64 Strata engine for container isolation from the signed feed")
 
     fetch_script = (
@@ -1204,6 +1215,12 @@ def prepare_isolated_strata_config(strata_root, tag, strata_config, engine_dir, 
 def start_strata_host_relay(tool, port):
     sc_util.run_native(tool, ["rm", "-f", sc_data.STRATA_SANDBOX_HOST_RELAY])
 
+    rc, _lines = sc_util.run_native(tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
+    if rc != 0:
+        try_load_cached_image(tool, sc_data.SANDBOX_RELAY_IMAGE, "sandbox-relay.tar")
+
+    sc_util.ensure_pinned_image(tool, sc_data.SANDBOX_RELAY_IMAGE)
+
     rc, _lines = sc_util.run_native(tool, [
         "run", "-d", "--rm", "--name", sc_data.STRATA_SANDBOX_HOST_RELAY,
         "-p", "127.0.0.1:%d:%d" % (port, port),
@@ -1222,7 +1239,8 @@ def start_strata_host_relay(tool, port):
         return False
 
     return True
-def start_strata_container_server(backend_name, image_tag, strata_root, tag, strata_config, port, server_log):
+def start_strata_container_server(backend_name, image_tag, strata_root, tag, strata_config, port, server_log,
+                                  api_key=None):
     backend = CONTAINER_BACKENDS[backend_name]
     tool, detail = container_ready(backend)
 
@@ -1249,6 +1267,13 @@ def start_strata_container_server(backend_name, image_tag, strata_root, tag, str
         "--shm-size", "16g",
         "-e", "STRATA_ALLOWED_HOSTS=" + allowed_hosts,
     ]
+
+    container_env = dict(os.environ)
+
+    if api_key:
+        # "-e NAME" with no value copies it from this process's environment: the key stays off the command line
+        container_env["STRATA_API_KEY"] = api_key
+        arguments += ["-e", "STRATA_API_KEY"]
 
     for host_path, container_path, read_only in mounts:
         spec = "%s:%s%s" % (host_path, container_path, ":ro" if read_only else "")
@@ -1286,6 +1311,7 @@ def start_strata_container_server(backend_name, image_tag, strata_root, tag, str
             stdin=subprocess.DEVNULL,
             stdout=log_handle,
             stderr=subprocess.STDOUT,
+            env=container_env,
             **popen_kwargs
         )
     finally:
@@ -1321,6 +1347,7 @@ def ensure_wsl_strata_rootfs(wsl, distro, avx2):
         sc_console.write_skip("WSL Strata Python runtime packages are already installed in the rootfs")
         return
 
+    sc_util.require_network("installing Strata's Python packages in the WSL sandbox rootfs")
     sc_console.write_info("installing Python runtime packages for Strata inside the WSL sandbox rootfs")
     install_script = (
         "set -e\n"
@@ -1419,7 +1446,7 @@ def wsl_start_strata_relay(wsl, distro, port):
     if proc.returncode:
         sc_console.fail("the WSL Strata reverse relay could not be started (%s)." % (wsl_tail(proc) or "unknown error"),
              "Check that port %d is free inside WSL (%s) and run the script again." % (port, distro))
-def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, server_log):
+def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, server_log, api_key=None):
     wsl, distro = handle["wsl"], handle["distro"]
 
     stop_strata_wsl()
@@ -1447,7 +1474,19 @@ def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, serve
     rewritten_cfg = sc_util.read_json(rewritten_path) or {}
     rewritten_cfg["exe"] = "/strata-engine-bin/strata"
     rewritten_cfg["lib_dirs"] = ["/strata-engine-bin", "/usr/lib/wsl/lib"]
+
+    if api_key:
+        # the server reads "api_key" from its config; wsl.exe and nspawn command lines never carry it
+        rewritten_cfg["api_key"] = api_key
+    else:
+        rewritten_cfg.pop("api_key", None)
+
     sc_util.write_text_file(rewritten_path, json.dumps(rewritten_cfg, indent=2))
+
+    if api_key:
+        ok, detail = sc_util.load_integrity().restrict_to_owner(rewritten_path)
+        if not ok:
+            sc_console.write_warn("could not limit %s to this user (%s)" % (rewritten_path, detail))
 
     extras = [
         "--setenv=LD_LIBRARY_PATH=/strata-engine-bin:/usr/lib/wsl/lib",

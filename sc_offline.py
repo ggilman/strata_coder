@@ -4,6 +4,7 @@
 import fnmatch
 import json
 import os
+import hashlib
 import shutil
 import subprocess
 import time
@@ -105,6 +106,73 @@ def make_offline_bundle(state):
         selection = ask_offline_selection(state["dest"])
 
     build_offline_bundle(selection)
+def bundle_model_hashes(models_out, model_reports, models_choice, found_models):
+    """{path, size, sha256} for every file in the bundle's models folder, path relative to the bundle folder.
+    The hash is the source file's (state.json's record when its size and time still match), so a copy that
+    went wrong is caught when reconstruct.py checks it."""
+    integrity = sc_util.load_integrity()
+    recorded = integrity.recorded_shards(sc_util.read_json(sc_paths.STATE_PATH) or {})
+    sources = {}
+
+    for report in model_reports:
+        entry = models_choice.get(report["name"])
+        src = entry.get("path") if isinstance(entry, dict) and entry.get("path") else report.get("path")
+        if src:
+            sources[report["name"]] = src
+
+    out = []
+
+    if not os.path.isdir(models_out):
+        return out
+
+    for current, dirs, files in os.walk(models_out):
+        dirs.sort()
+
+        for name in sorted(files):
+            copy = os.path.join(current, name)
+            rel = os.path.relpath(copy, models_out)
+            parts = rel.split(os.sep)
+            source = None
+
+            if len(parts) > 1 and parts[0] in sources:
+                candidate = os.path.join(sources[parts[0]], *parts[1:])
+                if os.path.isfile(candidate) and os.path.getsize(candidate) == os.path.getsize(copy):
+                    source = candidate
+
+            source = source or copy
+            stat = os.stat(source)
+            before = recorded.get(os.path.normcase(os.path.abspath(source)))
+
+            if before and before.get("size") == stat.st_size and integrity._same_mtime(before.get("mtime"),
+                                                                                         stat.st_mtime):
+                sha = before["sha256"].lower()
+            else:
+                sha = integrity.file_sha256(source)
+
+            out.append({"path": "models/" + rel.replace(os.sep, "/"), "size": stat.st_size, "sha256": sha})
+
+    return out
+
+
+def bundle_wingman_manifest(model_files, state_json):
+    """strata-manifest.json (Wingman's format) for the configured model when every one of its recorded shards
+    is in the bundle with the recorded hash, else None."""
+    integrity = sc_util.load_integrity()
+    shards = list(integrity.recorded_shards(state_json).values())
+    model_id = state_json.get("model_id")
+    digest = state_json.get("sha256")
+
+    if not shards or not model_id or not isinstance(digest, str):
+        return None
+
+    bundled = {(os.path.basename(entry["path"]).lower(), entry["sha256"]) for entry in model_files}
+
+    if not all((os.path.basename(s["path"]).lower(), s["sha256"].lower()) in bundled for s in shards):
+        return None
+
+    return integrity.wingman_manifest(model_id, digest.lower())
+
+
 def build_offline_bundle(selection):
     """Stage the checked pieces, write one offline-bundle.zip (everything but the
     models), the loose models folder (kept even when empty), reconstruct.py and
@@ -227,7 +295,7 @@ def build_offline_bundle(selection):
             sc_sandbox.stage_sandbox_binaries(ver_for_sandbox, False)
             strata_build_dir = os.path.join(sc_paths.SANDBOX_DIR, "strata-build")
             os.makedirs(strata_build_dir, exist_ok=True)
-            sc_util.write_text_file(os.path.join(strata_build_dir, "Dockerfile"), sc_data.STRATA_SANDBOX_DOCKERFILE)
+            sc_util.write_text_file(os.path.join(strata_build_dir, "Dockerfile"), sc_util.pinned_dockerfile(sc_data.STRATA_SANDBOX_DOCKERFILE))
             sandbox_staged = True
             sc_console.write_ok("staged Linux OpenCode, ripgrep and Dockerfiles in %s" % sc_paths.SANDBOX_DIR)
         except SystemExit:
@@ -278,11 +346,13 @@ def build_offline_bundle(selection):
                 except Exception as exc:
                     sc_console.write_warn("could not build Strata sandbox image (%s)" % exc)
 
-            rc, _lines = sc_util.run_native(active_tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
-            if rc != 0:
-                sc_console.write_info("pulling %s for the offline bundle" % sc_data.SANDBOX_RELAY_IMAGE)
-                sc_util.run_native(active_tool, ["pull", sc_data.SANDBOX_RELAY_IMAGE])
-            rc, _lines = sc_util.run_native(active_tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
+            try:
+                sc_util.ensure_pinned_image(active_tool, sc_data.SANDBOX_RELAY_IMAGE)
+                rc, _lines = sc_util.run_native(active_tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
+            except SystemExit:
+                sc_console.write_warn("the relay image %s is not packed: it is not pinned or could not be pulled"
+                           % sc_data.SANDBOX_RELAY_IMAGE)
+                rc = 1
             if rc == 0:
                 images_to_export.append(("sandbox-relay.tar", sc_data.SANDBOX_RELAY_IMAGE))
             else:
@@ -410,7 +480,7 @@ def build_offline_bundle(selection):
                              if n.startswith("sc_") and n.endswith(".py"))
     except OSError:
         pass
-    companions += ["setup.py", "status.py", "README.md", "CODE_STRUCTURE.md"]
+    companions += ["setup.py", "status.py", "integrity.py", "pins.json", "README.md", "CODE_STRUCTURE.md"]
 
     for name in companions:
         src = os.path.join(scripts_dir, name)
@@ -424,8 +494,13 @@ def build_offline_bundle(selection):
     if rg_source:
         file_entries.append(("ripgrep/" + os.path.basename(rg_source), rg_source))
 
-    if os.path.isfile(sc_paths.SETUP_PATH):
-        file_entries.append(("settings/setup.json", sc_paths.SETUP_PATH))
+    # setup.json goes in without the API key settings (written with writestr below): the offline machine
+    # makes its own key when -ApiKey on is kept ("requireApiKey" stays)
+    bundle_setup = sc_util.read_json(sc_paths.SETUP_PATH) if os.path.isfile(sc_paths.SETUP_PATH) else None
+
+    if isinstance(bundle_setup, dict):
+        for secret_key in ("api_key", "apiKey", "api_key_file"):
+            bundle_setup.pop(secret_key, None)
 
     if os.path.isfile(sc_paths.STRATA_SETTINGS_PATH):
         file_entries.append(("settings/strata-settings.json", sc_paths.STRATA_SETTINGS_PATH))
@@ -461,10 +536,29 @@ def build_offline_bundle(selection):
         },
     }
 
+    # every file gets {path, size, sha256} in the manifest; reconstruct.py checks each before placing it
+    integrity = sc_util.load_integrity()
+    zip_hashes = []
+
+    def put_file(handle, src, arcname):
+        zip_hashes.append({"path": arcname, "size": os.path.getsize(src), "sha256": integrity.file_sha256(src)})
+        handle.write(src, arcname)
+
+    def put_bytes(handle, arcname, data):
+        zip_hashes.append({"path": arcname, "size": len(data), "sha256": hashlib.sha256(data).hexdigest()})
+        handle.writestr(arcname, data)
+
+    sc_console.write_step("Hashing the bundle's model files")
+    manifest["model_files"] = bundle_model_hashes(models_out, model_reports, models_choice, found_models)
+    sc_console.write_ok("%d model file(s) hashed" % len(manifest["model_files"]))
+
     try:
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as handle:
             for arcname, src in file_entries:
-                handle.write(src, arcname)
+                put_file(handle, src, arcname)
+
+            if isinstance(bundle_setup, dict):
+                put_bytes(handle, "settings/setup.json", json.dumps(bundle_setup, indent=2).encode("utf-8"))
 
             if strata_source:
                 arc_root = "strata/" + os.path.basename(strata_source)
@@ -474,7 +568,7 @@ def build_offline_bundle(selection):
                     arc = arc_root if rel == "." else arc_root + "/" + rel.replace(os.sep, "/")
 
                     for name in files:
-                        handle.write(os.path.join(current, name), arc + "/" + name)
+                        put_file(handle, os.path.join(current, name), arc + "/" + name)
 
             if sandbox_staged and os.path.isdir(sc_paths.SANDBOX_DIR):
                 for current, _dirs, files in os.walk(sc_paths.SANDBOX_DIR):
@@ -485,11 +579,27 @@ def build_offline_bundle(selection):
                     arc = "sandbox" if rel == "." else "sandbox/" + rel.replace(os.sep, "/")
 
                     for name in files:
-                        handle.write(os.path.join(current, name), arc + "/" + name)
+                        put_file(handle, os.path.join(current, name), arc + "/" + name)
 
+            manifest["files"] = zip_hashes
             handle.writestr("manifest.json", json.dumps(manifest, indent=2))
     except Exception as exc:
         sc_console.fail("the bundle zip could not be written (%s)" % exc)
+
+    zip_sha = integrity.file_sha256(zip_path)
+    sc_util.write_text_file(os.path.join(dest, BUNDLE_ZIP_NAME + ".sha256"), "%s  %s\n" % (zip_sha, BUNDLE_ZIP_NAME))
+    sc_console.write_ok("bundle zip SHA-256: %s (also in %s.sha256; compare it on the offline machine)"
+             % (zip_sha, BUNDLE_ZIP_NAME))
+
+    wingman = bundle_wingman_manifest(manifest["model_files"], state_json)
+
+    if wingman:
+        sc_util.write_text_file(os.path.join(dest, "strata-manifest.json"), json.dumps(wingman, indent=2))
+        sc_console.write_ok("strata-manifest.json written for Wingman (copy it into Wingman's config folder or point "
+                 "STRATA_MANIFEST at it)")
+    else:
+        sc_console.write_warn("no strata-manifest.json for Wingman: the configured model's files are not in the bundle "
+                   "or have no recorded hash")
 
     for stage in staged_downloads:
         shutil.rmtree(stage, ignore_errors=True)
@@ -518,6 +628,16 @@ def build_offline_bundle(selection):
         "  2. it prints where the strata_coder scripts landed (Documents\\strata_coder);",
         "     from your project folder run that script path to start the server",
         "     (add the scode shortcut with -Alias if you like)",
+        "",
+        "Integrity:",
+        "  - offline-bundle.zip.sha256 holds the zip's SHA-256; reconstruct.py prints",
+        "    the SHA-256 it finds - compare it with the value recorded when the",
+        "    bundle was built (keep that value apart from the media)",
+        "  - every file in the zip and every model file has a SHA-256 in the",
+        "    manifest; reconstruct.py checks all of them and stops on any mismatch",
+        "    before it places anything",
+        "  - strata-manifest.json (when present) is the model hash list in Wingman's",
+        "    format: copy it into Wingman's config folder or point STRATA_MANIFEST at it",
         "",
         "Notes:",
         "  - the zip was written on the source PC; the Strata engine inside it was",

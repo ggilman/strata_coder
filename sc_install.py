@@ -125,7 +125,19 @@ def install_strata_code(version):
     if os.path.isfile(os.path.join(destination, "setup.py")):
         return destination
 
+    if sc_util.network_disabled():
+        sc_console.fail("Strata %s is not installed and the no-network switch is on." % version,
+             "Install it from an offline bundle (reconstruct.py), or turn the switch off: scode -NoNetwork off")
+
     zip_path = os.path.join(sc_paths.DOWNLOAD_DIR, "strata-%s.zip" % version)
+    integrity = sc_util.load_integrity()
+    pinned_tree = integrity.pinned_hash(sc_util.load_pins(), "strata", version, "tree")
+
+    if not pinned_tree and not sc_util.unpinned_allowed():
+        sc_console.fail("Strata %s is not pinned in pins.json (strata.versions.%s.tree), so it is not downloaded."
+             % (version, version),
+             "This zip is the root of trust for Strata's own model hashes. Download it on a trusted PC, run "
+             "scode -PinHash <zip>, check it, and add the tree digest to pins.json.")
 
     try:
         sc_util.download_file(
@@ -158,6 +170,22 @@ def install_strata_code(version):
         sc_console.fail("the Strata %s archive does not contain expected setup files." % version,
              "Run the script again. If it repeats, verify the Strata release.")
 
+    tree = integrity.tree_digest(inner)
+
+    if pinned_tree and tree != pinned_tree:
+        shutil.rmtree(sc_paths.UNPACK_DIR, ignore_errors=True)
+        if os.path.isfile(zip_path):
+            os.remove(zip_path)
+        sc_console.fail("the Strata %s source does not match its pinned digest (pinned %s, downloaded %s); it was removed."
+             % (version, pinned_tree, tree),
+             "Do not use this download. Check the release before changing pins.json.")
+
+    if pinned_tree:
+        sc_console.write_ok("Strata %s source matches its pinned digest" % version)
+    else:
+        sc_console.write_warn("Strata %s is not pinned in pins.json (STRATA_ALLOW_UNPINNED=1): tree digest %s"
+                   % (version, tree))
+
     shutil.rmtree(destination, ignore_errors=True)
 
     shutil.move(inner, destination)
@@ -167,6 +195,53 @@ def install_strata_code(version):
         os.remove(zip_path)
 
     return destination
+def model_source(saved=None):
+    """-ModelSource: ("url", "https://...") for a site mirror of Hugging Face (Strata reads HF_ENDPOINT),
+    ("folder", path) for a folder of approved GGUF files (Strata's --gguf-dir), or None."""
+    saved = sc_util.read_json(sc_paths.SETUP_PATH) if saved is None else saved
+    value = str((saved or {}).get("modelSource") or "").strip() if isinstance(saved, dict) else ""
+
+    if not value:
+        return None
+
+    if re.match(r"^https?://", value, re.IGNORECASE):
+        return ("url", value.rstrip("/"))
+
+    return ("folder", os.path.abspath(os.path.expanduser(value)))
+
+
+def strata_setup_env():
+    """The environment Strata's setup and tuner run in. With -ModelSource <url>, HF_ENDPOINT points at the
+    site's mirror. With the no-network switch on, every proxy variable points at a dead local port (only
+    loopback and the mirror stay reachable), Hugging Face is offline, and STRATA_ALLOW_UNPINNED is dropped."""
+    env = sc_sandbox.without_sinkhole_proxy(os.environ)
+    source = model_source()
+    # Never report usage to Hugging Face, online or not.
+    env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+
+    if source and source[0] == "url":
+        env["HF_ENDPOINT"] = source[1]
+
+    if sc_util.network_disabled():
+        no_proxy = sc_sandbox.OFFLINE_NO_PROXY
+
+        if source and source[0] == "url":
+            host = re.sub(r"^https?://", "", source[1], flags=re.IGNORECASE).split("/", 1)[0].split(":", 1)[0]
+            no_proxy += "," + host
+        else:
+            env["HF_HUB_OFFLINE"] = "1"
+
+        for name in sc_sandbox.SINKHOLE_PROXY_NAMES:
+            env[name] = sc_sandbox.OFFLINE_PROXY_URL
+            env[name.lower()] = sc_sandbox.OFFLINE_PROXY_URL
+
+        env["NO_PROXY"] = no_proxy
+        env["no_proxy"] = no_proxy
+        env.pop("STRATA_ALLOW_UNPINNED", None)
+
+    return env
+
+
 def invoke_strata_setup(root, arguments):
     if sc_paths.IS_WINDOWS:
         command = ["cmd.exe", "/d", "/c", os.path.join(root, "START-HERE.bat")] + arguments
@@ -177,8 +252,8 @@ def invoke_strata_setup(root, arguments):
         popen_kwargs = dict(start_new_session=True)
 
     # the offline dead proxy must not block the engine and model downloads;
-    # isolation resumes when OpenCode starts after this step
-    popen_kwargs["env"] = sc_sandbox.without_sinkhole_proxy(os.environ)
+    # isolation resumes when OpenCode starts after this step (unless -NoNetwork is on: strata_setup_env)
+    popen_kwargs["env"] = strata_setup_env()
 
     process = subprocess.Popen(
         command,
@@ -257,7 +332,7 @@ def invoke_model_tuning(root, config_path, mode):
     if not os.path.isfile(python) or not os.path.isfile(os.path.join(root, "strata.py")):
         return False
 
-    env = sc_sandbox.without_sinkhole_proxy(os.environ)
+    env = strata_setup_env()
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
 
