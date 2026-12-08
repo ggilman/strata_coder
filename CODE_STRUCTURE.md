@@ -2,85 +2,111 @@
 
 View with VS Code built-in Markdown preview (`Ctrl+Shift+V`). No extensions required.
 
+## Files
+
+`strata-coder.py` is the entry point; the `sc_*.py` companions are plain modules
+it imports (and re-exports for the companion loaders). Every script **must stay
+side-by-side** in one folder — `strata-coder.py` inserts its own folder on
+`sys.path`, the offline bundle zips all of them, and `reconstruct.py` restores them.
+
+| File | Role |
+|------|------|
+| `strata-coder.py` | entry: `main()`, `parse_args()`, `run_setup_menu()`, dispatch glue |
+| `setup.py` | setup menu / GUI (loads the entry via importlib, calls `sc.<name>`) |
+| `status.py` | status panel / GUI (same importlib trick) |
+| `sc_cli.py` | prompts, menus, `scode` alias install, companion loaders, detached-GUI glue |
+| `sc_offline.py` | offline bundle: stage release assets, pack the self-reconstructing bundle |
+| `sc_install.py` | ripgrep/Strata install, drift check, setup & model-tuning invocations |
+| `sc_sandbox.py` | OpenCode/Strata isolation: docker/podman, WSL nspawn, relays, teardown, proxy sinkhole |
+| `sc_system.py` | machine probing (CPU/RAM/disk/GPU), variant policy, GGUF metadata, install discovery |
+| `sc_server.py` | strata server: health/models/chat, port & process discovery, wait-ready |
+| `sc_util.py` | JSON/files, downloads + sha256 verification, archive extraction, GitHub releases |
+| `sc_console.py` | output (write_*, boxes, transcript log), lock files, terminal mouse reset |
+| `sc_paths.py` | filesystem layout constants (`APP_DIR`, `STATE_PATH`, ...) |
+| `sc_data.py` | pure data: `VARIANTS`, installers' embedded scripts (Dockerfile, WSL relay, reconstruct text) |
+
 ## Module Relationships
 
 ```mermaid
 flowchart LR
-    CLI["strata-coder.py<br/>(main CLI, entry point)"]
+    CLI["strata-coder.py<br/>(entry, main CLI)"]
     SETUP["setup.py<br/>(setup menu / GUI)"]
     STATUS["status.py<br/>(status panel / GUI)"]
 
     CLI -- "load_setup()<br/>importlib.util" --> SETUP
     CLI -- "load_status()<br/>importlib.util" --> STATUS
-    SETUP -- "load_cli()<br/>importlib.util" --> CLI
-    STATUS -- "load_cli()<br/>importlib.util" --> CLI
+    SETUP -- "load_cli()<br/>sc.* compat surface" --> CLI
+    STATUS -- "load_cli()<br/>sc.* compat surface" --> CLI
+    CLI --- SC["sc_*.py companions"]
 
     subgraph EXT["External processes"]
         SERVER["strata server<br/>(local HTTP)"]
         OC["opencode sandbox<br/>(WSL / container)"]
     end
-    CLI -- "health / models / chat<br/>HTTP + sockets" --> SERVER
-    CLI -- "run_opencode_wsl<br/>run_opencode_sandbox" --> OC
+    SC -- "health / models / chat<br/>HTTP + sockets" --> SERVER
+    SC -- "run_opencode_wsl<br/>run_opencode_sandbox" --> OC
 ```
 
-## Inside strata-coder.py (main module)
+## sc_*.py layering (imports point downward only)
 
 ```mermaid
 flowchart TD
-    MAIN["main() / parse_args()<br/>CLI dispatch"]
+    E["strata-coder.py<br/>main(), parse_args(), run_setup_menu()"]
 
-    subgraph UX["UI & prompts"]
-        WRITE["write_step/ok/info/skip/warn, fail()"]
-        BOX["build_box(), _wrap(), box_glyphs()<br/>(ASCII box rendering)"]
-        PROMPT["prompt_choice/text/port/yes_no()<br/>_interactive_choice()"]
-    end
+    OFF["sc_offline.py"]
+    INS["sc_install.py"]
+    C["sc_cli.py"]
+    S["sc_sandbox.py"]
+    SY["sc_system.py"]
+    SR["sc_server.py"]
+    U["sc_util.py"]
+    CO["sc_console.py"]
+    P["sc_paths.py"]
+    D["sc_data.py"]
 
-    subgraph STATE["State & system"]
-        SAVE["save_state(), lock_file()<br/>read_json/write_text_file"]
-        SPEC["get_system_spec(), _ram_gb()<br/>grade_variant(), pick_best_variant()"]
-    end
-
-    subgraph DL["Downloads & install"]
-        DL1["download_file(), extract_archive()<br/>get_downloaded_file()"]
-        GH["get_latest_release()<br/>install_tool_from_release()<br/>install_ripgrep()"]
-        GGUF["read_gguf_meta(), get_gguf_arch()<br/>get_kv_cache_gb()<br/>(GGUF model metadata)"]
-    end
-
-    subgraph SRV["strata server control"]
-        HC["strata_health/models/ready()<br/>strata_chat_completion()"]
-        PROC["port_in_use(), strata_server_processes()<br/>stop_strata_servers(), wait_strata_ready()"]
-    end
-
-    subgraph SBX["Sandbox / isolation"]
-        WSL["WSL helpers<br/>(via status.py-style relay,<br/>ensure_wsl_rootfs, wsl_start_relay)"]
-        POD["ensure_sandbox_image()<br/>stage_sandbox_binaries()<br/>start_sandbox_relay()<br/>run_opencode_sandbox()"]
-    end
-
-    subgraph COMP["Companions (importlib)"]
-        LS["load_setup(), load_status(),<br/>run_setup_menu()"]
-    end
-
-    MAIN --> UX
-    MAIN --> STATE
-    MAIN --> DL
-    MAIN --> SRV
-    MAIN --> SBX
-    MAIN --> LS
-    DL --> GGUF
-    SRV --> PROC
-    SBX --> SRV
+    E --> OFF
+    E --> INS
+    E --> C
+    OFF --> INS
+    OFF --> C
+    OFF --> S
+    INS --> C
+    INS --> S
+    C --> S
+    C --> SY
+    S --> SY
+    S --> SR
+    SY --> U
+    SY --> CO
+    SR --> U
+    INS --> SY
+    OFF --> SY
+    U --> CO
+    SR --> CO
+    C --> CO
+    CO --> P
+    CO --> D
+    U --> P
+    U --> D
+    SY --> D
+    S --> D
 ```
 
-## setup.py / status.py (companion modules)
+- `sc_paths`/`sc_data`/`sc_console` are leaves (no `sc_*` imports beyond those).
+- `sc_cli` also loads `setup.py`/`status.py` by path (`load_companion()`), so the
+  GUI entry trio (`load_setup`, `load_status`, `_COMPANION_MODS`) lives there.
+- `setup.py`/`status.py` never import `sc_*` directly: they load `strata-coder.py`
+  via `importlib.util` and consume its re-exported `sc.<name>` surface. That
+  surface is the compatibility contract — keep re-exporting moved names.
+
+## setup.py / status.py internals
 
 ```mermaid
 flowchart TD
     subgraph SETUP["setup.py"]
         SMAIN["main() / run_setup_gui()<br/>menu, choices, apply_setup()"]
         SINFO["variant_label(), grade_legend(),<br/>isolation_options(), context_options()"]
-        SGUI["spawn_detached_gui()"]
         SMAIN --> SINFO
-        SMAIN --> SGUI
     end
 
     subgraph STATUS["status.py"]
@@ -93,6 +119,6 @@ flowchart TD
 
     CLI["strata-coder.py"] -- "load_setup()" --> SETUP
     CLI -- "load_status()" --> STATUS
-    SETUP -- "load_cli() for state, spec,<br/>download & server helpers" --> CLI
-    STATUS -- "load_cli() for server<br/>discovery & health" --> CLI
+    SETUP -- "load_cli(): state, spec,<br/>download & server helpers" --> CLI
+    STATUS -- "load_cli(): server<br/>discovery & health" --> CLI
 ```
