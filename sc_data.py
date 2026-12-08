@@ -1134,7 +1134,7 @@ cd "$2" || exit 1
 socat TCP-LISTEN:"$1",fork,reuseaddr UNIX-CONNECT:/run/strata-coder-wsl/relay.sock &
 SPID=$!
 sleep 1
-runuser -u sandbox -- env HOME=/home/sandbox opencode
+runuser -u sandbox -- env HOME=/home/sandbox opencode --standalone
 RC=$?
 kill $SPID 2>/dev/null
 exit $RC

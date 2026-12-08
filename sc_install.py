@@ -20,7 +20,7 @@ import sc_util
 
 def install_ripgrep(release):
     release = sc_util.install_tool_from_release(
-        "BurntSushi/ripgrep", release, sc_data.RG_ASSET_FILTER,
+        "BurntSushi/ripgrep", release, sc_paths.RG_ASSET_FILTER,
         "rg.exe" if sc_paths.IS_WINDOWS else "rg", sc_paths.RG_EXE, "ripgrep",
         "OpenCode content search will be slower")
 

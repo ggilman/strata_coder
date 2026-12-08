@@ -1832,6 +1832,25 @@ def main():
         else:
             write_skip("model already configured")
 
+            if server_running:
+                target_cfg = read_json(os.path.join(strata_root, "strata-%s.json" % tag)) or {}
+                expected_model = str(target_cfg.get("model_name") or "").strip()
+                running_health = health or strata_health(port)
+                running_model = _clean_server_text((running_health or {}).get("model")).strip()
+
+                if expected_model and running_model and running_model != expected_model:
+                    write_info("stopping the running server (%s) so %s can start"
+                               % (running_model, expected_model))
+                    stop_strata_servers(port)
+                    server_running = False
+
+            if (state_json or {}).get("Model") != tag or (state_json or {}).get("StrataRoot") != strata_root:
+                save_state({
+                    "StrataRoot": strata_root,
+                    "Model": tag,
+                    "DataDir": data_dir,
+                })
+
         # --------------------------------------------------------------------------------------------
         # OpenCode installation
         # --------------------------------------------------------------------------------------------
@@ -2335,6 +2354,7 @@ def main():
                    else "Opening OpenCode in " + PROJECT_DIR)
 
         os.environ["OPENCODE_CONFIG"] = OPENCODE_CFG
+        os.environ["OPENCODE_CONFIG_DIR"] = APP_DIR
 
         if os.path.isfile(RG_EXE):
             path_entries = os.environ.get("PATH", "").split(os.pathsep)
@@ -2369,15 +2389,20 @@ def main():
 
         try:
             debug_proc = subprocess.run(
-                [OPENCODE_EXE, "debug", "config"],
+                [OPENCODE_EXE, "--standalone", "debug", "config"],
                 capture_output=True, text=True, errors="replace", cwd=PROJECT_DIR)
             debug_text = (debug_proc.stdout or "") + (debug_proc.stderr or "")
             write_text_file(debug_config_path, debug_text)
 
+            model_matched = (
+                "strata/%s" % model_id in debug_text
+                or ('"providerID": "strata"' in debug_text and '"%s"' % model_id in debug_text)
+            )
+
             if '"strata"' not in debug_text:
                 write_warn("OpenCode resolved configuration did not show the Strata provider.")
                 write_warn("resolved config log: " + debug_config_path)
-            elif "strata/%s" % model_id not in debug_text:
+            elif not model_matched:
                 write_warn("OpenCode resolved configuration did not show strata/%s." % model_id)
                 write_warn("resolved config log: " + debug_config_path)
             else:
@@ -2401,10 +2426,11 @@ def main():
             elif wsl_handle:
                 run_opencode_wsl(wsl_handle, port, open_code_json)
             else:
-                subprocess.run([OPENCODE_EXE, PROJECT_DIR], cwd=PROJECT_DIR)
+                subprocess.run([OPENCODE_EXE, "--standalone", PROJECT_DIR], cwd=PROJECT_DIR)
         finally:
             reset_terminal_mouse()
             os.environ.pop("OPENCODE_CONFIG_CONTENT", None)
+            os.environ.pop("OPENCODE_CONFIG_DIR", None)
             os.environ.pop("OPENCODE_CONFIG", None)
             clear_offline_proxy_sinkhole(offline_proxy_saved)
 

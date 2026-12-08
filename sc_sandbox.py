@@ -634,6 +634,7 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
         "--cap-drop", "ALL",
         "-v", "%s:%s" % (sc_paths.PROJECT_DIR, mount),
         "-w", mount,
+        "-e", "OPENCODE_CONFIG_DIR=/tmp/strata-opencode-config",
         "-e", "OPENCODE_CONFIG_CONTENT=" + sandbox_json,
         "-e", "HTTP_PROXY=" + OFFLINE_PROXY_URL,
         "-e", "HTTPS_PROXY=" + OFFLINE_PROXY_URL,
@@ -656,7 +657,7 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
                           "--entrypoint", "chown", tag, "-R", uid_gid, "/home/sandbox"])
         arguments += ["--user", uid_gid, "-v", "%s:/home/sandbox" % home_volume]
 
-    arguments += [tag]
+    arguments += [tag, "--standalone"]
 
     sc_console.write_info("project folder mounted at %s (read-write)" % mount)
 
@@ -945,7 +946,8 @@ def run_opencode_wsl(handle, port, open_code_json):
         extras = ["--bind=%s:%s" % (wsl_wslpath(sc_paths.PROJECT_DIR), mount),
                   "--bind=%s:/home/sandbox" % sc_data.WSL_HOME]
 
-        for name, value in (("OPENCODE_CONFIG_CONTENT", sandbox_json),
+        for name, value in (("OPENCODE_CONFIG_DIR", "/tmp/strata-opencode-config"),
+                            ("OPENCODE_CONFIG_CONTENT", sandbox_json),
                             ("HTTP_PROXY", OFFLINE_PROXY_URL), ("HTTPS_PROXY", OFFLINE_PROXY_URL),
                             ("http_proxy", OFFLINE_PROXY_URL), ("https_proxy", OFFLINE_PROXY_URL),
                             ("NO_PROXY", no_proxy), ("no_proxy", no_proxy)):
