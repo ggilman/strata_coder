@@ -18,6 +18,7 @@ import base64
 import ctypes
 import fnmatch
 import glob
+import hashlib
 import importlib.util
 import io
 import json
@@ -33,6 +34,7 @@ import sys
 import tarfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -99,10 +101,13 @@ WSL_SCRIPT_DIR = "/usr/local/lib/strata-wsl"
 WSL_LAUNCHER_PATH = WSL_SCRIPT_DIR + "/launch.sh"
 WSL_STRATA_LAUNCHER_PATH = WSL_SCRIPT_DIR + "/launch-strata.sh"
 WSL_PROBE_PATH = WSL_SCRIPT_DIR + "/probe.sh"
-WSL_NSPAWN_SCRIPT = "/tmp/strata-wsl-nspawn.sh"
-WSL_EXTRAS_PATH = "/tmp/strata-wsl-extras"
-WSL_STRATA_NSPAWN_SCRIPT = "/tmp/strata-wsl-strata-nspawn.sh"
-WSL_STRATA_EXTRAS_PATH = "/tmp/strata-wsl-strata-extras"
+# the nspawn wrappers and their base64 mount-option files live in the root-owned
+# script dir, never in world-writable /tmp: they are written and read back by root,
+# so a plain user of a shared WSL distro must not be able to tamper with them
+WSL_NSPAWN_SCRIPT = WSL_SCRIPT_DIR + "/nspawn.sh"
+WSL_EXTRAS_PATH = WSL_SCRIPT_DIR + "/extras.txt"
+WSL_STRATA_NSPAWN_SCRIPT = WSL_SCRIPT_DIR + "/strata-nspawn.sh"
+WSL_STRATA_EXTRAS_PATH = WSL_SCRIPT_DIR + "/strata-extras.txt"
 WSL_DEBIAN_SUITE = "bookworm"
 WSL_DEBIAN_MIRROR = "http://deb.debian.org/debian"
 WSL_DISTRO_ENV = "STRATA_WSL_DISTRO"
@@ -436,6 +441,14 @@ def write_text_file(path, text):
         handle.write(text)
 
 
+def _clean_server_text(value):
+    """strip control characters (ANSI escapes in particular) from text a server returned
+    before it reaches the terminal"""
+    if value is None:
+        return ""
+    return "".join(ch for ch in str(value) if ch >= " " and not ("\x7f" <= ch <= "\x9f"))
+
+
 def update_profile_block(path, begin, end, block, strip_pattern=None):
     parent = os.path.dirname(path)
     if parent:
@@ -738,7 +751,37 @@ def http_head_size(url):
         return int(value) if value and value.strip().isdigit() else None
 
 
-def download_file(url, out_file):
+def sha256_of(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def asset_digest_sha256(asset):
+    match = re.search(r"sha256[-:\s]*([0-9a-fA-F]{64})", str((asset or {}).get("digest") or ""))
+    return match.group(1).lower() if match else None
+
+
+def _verify_sha256(out_file, expected_sha256, url):
+    if not expected_sha256:
+        return
+
+    try:
+        actual = sha256_of(out_file)
+    except OSError as exc:
+        raise RuntimeError("could not verify the downloaded file %s (%s)" % (url, exc))
+
+    if actual != expected_sha256:
+        try:
+            os.remove(out_file)
+        except OSError:
+            pass
+        raise RuntimeError("the download of %s failed its sha256 check; it was removed" % url)
+
+
+def download_file(url, out_file, expected_sha256=None):
     parent = os.path.dirname(out_file)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -746,13 +789,26 @@ def download_file(url, out_file):
     local_size = 0
     if os.path.isfile(out_file):
         local_size = os.path.getsize(out_file)
-        try:
-            remote_size = http_head_size(url)
-            if remote_size and local_size > 0 and remote_size == local_size:
-                write_info("the file is already fully downloaded")
-                return
-        except Exception:
-            pass
+
+        if expected_sha256:
+            try:
+                if sha256_of(out_file) == expected_sha256:
+                    write_info("the file is already fully downloaded")
+                    return
+            except OSError:
+                pass
+
+            write_warn("the existing partial file does not match the expected sha256; re-downloading")
+            os.remove(out_file)
+            local_size = 0
+        else:
+            try:
+                remote_size = http_head_size(url)
+                if remote_size and local_size > 0 and remote_size == local_size:
+                    write_info("the file is already fully downloaded")
+                    return
+            except Exception:
+                pass
 
     curl = shutil.which("curl.exe" if IS_WINDOWS else "curl") or shutil.which("curl")
 
@@ -765,10 +821,12 @@ def download_file(url, out_file):
         http_code = (proc.stdout or "").strip()
 
         if proc.returncode == 0:
+            _verify_sha256(out_file, expected_sha256, url)
             return
 
         if proc.returncode == 22 and http_code[-3:] == "416" and local_size > 0:
             write_info("the server reports the file is already fully downloaded")
+            _verify_sha256(out_file, expected_sha256, url)
             return
 
         write_warn("curl failed with exit code %d; retrying with the built-in downloader" % proc.returncode)
@@ -790,6 +848,8 @@ def download_file(url, out_file):
         if os.path.isfile(out_file):
             os.remove(out_file)
         raise RuntimeError("could not download %s (%s)" % (url, exc))
+
+    _verify_sha256(out_file, expected_sha256, url)
 
 
 def _is_within_directory(base_dir, target_path):
@@ -826,8 +886,8 @@ def extract_archive(archive, destination):
                 tf.extractall(destination)
 
 
-def get_downloaded_file(url, zip_path, stage, file_filter):
-    download_file(url, zip_path)
+def get_downloaded_file(url, zip_path, stage, file_filter, expected_sha256=None):
+    download_file(url, zip_path, expected_sha256)
 
     shutil.rmtree(stage, ignore_errors=True)
 
@@ -870,6 +930,31 @@ def get_latest_release(repository):
         return None
 
 
+def get_release_by_tag(repository, tag):
+    try:
+        request = urllib.request.Request(
+            "https://api.github.com/repos/%s/releases/tags/%s" % (repository, urllib.parse.quote(tag, safe="")))
+        request.add_header("User-Agent", "strata-coder")
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return json.load(response)
+    except Exception:
+        return None
+
+
+SAFE_VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+
+
+def is_safe_version(version):
+    """True when the value can be used safely in folder names, download URLs and image tags."""
+    return bool(SAFE_VERSION_RE.match(str(version or "")))
+
+
+def sanitize_version_tag(value):
+    """Strips everything GitHub image tags and download URLs cannot carry from a version."""
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "", str(value or "")).strip(".")
+    return cleaned[:64]
+
+
 def install_tool_from_release(repo, release, asset_filter, exe_name, dest_exe, stage_name, fail_hint):
     if not release:
         release = get_latest_release(repo)
@@ -892,7 +977,8 @@ def install_tool_from_release(repo, release, asset_filter, exe_name, dest_exe, s
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
     try:
-        staged_exe = get_downloaded_file(asset["browser_download_url"], zip_path, stage, exe_name)
+        staged_exe = get_downloaded_file(asset["browser_download_url"], zip_path, stage, exe_name,
+                                         asset_digest_sha256(asset))
     except Exception as exc:
         write_warn("could not prepare %s (%s); %s" % (repo, exc, fail_hint))
         return None
@@ -1022,12 +1108,35 @@ def strata_server_processes():
             except OSError:
                 continue
 
-    return [
-        p for p in processes
-        if p["command"]
-        and re.search(r"server\.py", p["command"])
-        and re.search(r"--engine\s+\"?strata", p["command"])
-    ]
+    return [p for p in processes if _looks_like_strata_server(p["command"])]
+
+
+def _looks_like_strata_server(command):
+    return (bool(command)
+            and bool(re.search(r"server\.py", command))
+            and bool(re.search(r"--engine\s+\"?strata", command)))
+
+
+def _process_command(pid):
+    """the current command line of a pid, or None when it is gone (guards against a pid
+    that died and was reused between enumeration and the kill attempt)"""
+    if IS_WINDOWS:
+        try:
+            proc = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                 "(Get-CimInstance Win32_Process -Filter \"ProcessId = %d\") | "
+                 "ForEach-Object { $_.CommandLine }" % pid],
+                capture_output=True, text=True, errors="replace",
+            )
+            return (proc.stdout or "").strip() or None
+        except Exception:
+            return None
+
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as handle:
+            return handle.read().replace(b"\0", b" ").decode("utf-8", "replace").strip() or None
+    except OSError:
+        return None
 
 
 def server_port(process):
@@ -1049,6 +1158,8 @@ def stop_strata_servers(on_port=0):
         if IS_WINDOWS:
             if not _process_exists_win(pid):
                 continue
+            if not _looks_like_strata_server(_process_command(pid)):
+                continue
 
             found += 1
             rc, _ = run_native("taskkill.exe", ["/T", "/F", "/PID", str(pid)])
@@ -1061,6 +1172,8 @@ def stop_strata_servers(on_port=0):
             try:
                 os.kill(pid, 0)
             except OSError:
+                continue
+            if not _looks_like_strata_server(_process_command(pid)):
                 continue
 
             found += 1
@@ -1376,6 +1489,10 @@ def _bash_block():
     return "\n".join(lines)
 
 
+def _ps_quote(value):
+    return "'" + str(value).replace("'", "''") + "'"
+
+
 def _strip_legacy_block(path, begin, end):
     if not os.path.isfile(path):
         return
@@ -1425,7 +1542,7 @@ def install_scode_alias(shell):
         end = "# <<< strata-coder scode <<<"
         block = "\n".join([
             begin,
-            'function scode { & "%s" "%s" @args }' % (sys.executable, SCRIPT_PATH),
+            "function scode { & %s %s @args }" % (_ps_quote(sys.executable), _ps_quote(SCRIPT_PATH)),
             end,
         ])
 
@@ -1436,6 +1553,11 @@ def install_scode_alias(shell):
         user_profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
         macro_dir = os.path.join(user_profile, "bin")
         macro_file = os.path.join(macro_dir, "cmd_macros.doskey")
+
+        if '"' in sys.executable or '"' in SCRIPT_PATH or '"' in macro_file:
+            write_warn("the scode shortcut for cmd was skipped: a path contains a \" character, "
+                       "which DOSKEY macros cannot hold")
+            return
 
         os.makedirs(macro_dir, exist_ok=True)
 
@@ -2083,7 +2205,8 @@ def stage_release_asset(repo, asset_name, exe_name, stage_name):
     os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
     try:
-        staged = get_downloaded_file(asset["browser_download_url"], zip_path, stage, exe_name)
+        staged = get_downloaded_file(asset["browser_download_url"], zip_path, stage, exe_name,
+                                     asset_digest_sha256(asset))
     except Exception as exc:
         write_warn("could not stage %s (%s)" % (exe_name, exc))
         staged = None
@@ -2695,6 +2818,16 @@ def _within_dir(base_dir, target_path):
         return os.path.commonpath([base_real, target_real]) == base_real
     except ValueError:
         return False
+
+
+def path_is_under(path, parent):
+    path = os.path.normcase(os.path.abspath(path))
+    parent = os.path.normcase(os.path.abspath(parent))
+
+    if not parent.endswith(os.sep):
+        parent += os.sep
+
+    return path.startswith(parent)
 
 
 def reconstitute(zf, where, manifest):
@@ -3957,6 +4090,8 @@ def delete_strata_engine(root, data_dir):
                     norm_parent = os.path.normcase(os.path.dirname(path))
                     if "engine" not in norm_parent and "linux" not in norm_parent:
                         continue
+                if not IS_WINDOWS and not os.access(path, os.X_OK):
+                    continue
                 targets.append(path)
 
     for path in targets:
@@ -4310,6 +4445,10 @@ def get_strata_version(root, state):
 
 
 def install_strata_code(version):
+    if not is_safe_version(version):
+        fail("the Strata release tag '%s' is not a usable version string." % version,
+             "Report this to the Strata maintainer; refusing to unpack it.")
+
     destination = os.path.join(APP_DIR, "strata-%s" % version)
 
     if os.path.isfile(os.path.join(destination, "setup.py")):
@@ -4435,7 +4574,7 @@ def get_setup_args(variant, directory, server_port, context_tokens, kv_quant, gg
         "--yes",
     ]
 
-    if context_tokens:
+    if context_tokens and get_int_setting(context_tokens, 0) > 0:
         arguments += ["--context", str(context_tokens)]
 
     if kv_quant:
@@ -4733,6 +4872,24 @@ def host_gateway_arguments(backend):
     return []
 
 
+def sandbox_host_bind_args(backend, tool):
+    """the --host argument for a host-side Strata server that a sandboxed OpenCode must reach.
+    On plain Linux Docker the server binds only to the sandbox bridge's gateway (which is what
+    host.docker.internal resolves to inside the container), so the unauthenticated API never
+    sits on every LAN interface; every other engine keeps 0.0.0.0."""
+    if IS_WINDOWS or backend.get("exe") != "docker":
+        return ["--host", "0.0.0.0"]
+
+    rc, lines = run_native(tool, ["network", "inspect", "-f",
+                                  "{{range .IPAM.Config}}{{.Gateway}}{{end}}", SANDBOX_NETWORK])
+    gateway = (lines[0] or "").strip() if rc == 0 and lines else ""
+
+    if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", gateway):
+        return ["--host", gateway]
+
+    return ["--host", "0.0.0.0"]
+
+
 def sandbox_network_is_internal(tool):
     proc = subprocess.run([tool, "network", "inspect", SANDBOX_NETWORK],
                           capture_output=True, text=True, errors="replace")
@@ -4776,24 +4933,26 @@ def ensure_sandbox_network(tool):
 
 
 def sandbox_image_tag(version):
-    return "%s:%s-%s" % (SANDBOX_IMAGE, version or "latest", SANDBOX_IMAGE_REVISION)
+    return "%s:%s-%s" % (SANDBOX_IMAGE, sanitize_version_tag(version) or "latest",
+                         SANDBOX_IMAGE_REVISION)
 
 
 def sandbox_opencode_version():
     state_json = read_json(STATE_PATH)
 
     if isinstance(state_json, dict) and state_json.get("OpenCodeVersion"):
-        return str(state_json["OpenCodeVersion"])
+        return sanitize_version_tag(state_json["OpenCodeVersion"])
 
     release = get_latest_release("anomalyco/opencode")
 
-    return release["tag_name"] if release else ""
+    return sanitize_version_tag(release["tag_name"]) if release else ""
 
 
 def stage_sandbox_binaries(version, avx2):
     build = os.path.join(SANDBOX_DIR, "build")
     os.makedirs(build, exist_ok=True)
 
+    version = sanitize_version_tag(version)
     stamp_value = "%s %s" % (version, "" if avx2 is None else str(bool(avx2)))
     stamp_path = os.path.join(SANDBOX_DIR, "build-version")
     try:
@@ -4811,8 +4970,18 @@ def stage_sandbox_binaries(version, avx2):
         asset = "opencode-linux-x64-baseline.tar.gz" if avx2 is False \
             else "opencode-linux-x64.tar.gz"
         url = "https://github.com/anomalyco/opencode/releases/download/%s/%s" % (version, asset)
+        expected_sha = None
+        tag_release = get_release_by_tag("anomalyco/opencode", version) if is_safe_version(version) else None
+        tag_asset = next((a for a in (tag_release or {}).get("assets", [])
+                          if a.get("name") == asset), None)
+
+        if tag_asset:
+            url = tag_asset["browser_download_url"]
+            expected_sha = asset_digest_sha256(tag_asset)
+
         staged = get_downloaded_file(url, os.path.join(DOWNLOAD_DIR, asset),
-                                     os.path.join(SANDBOX_DIR, "unpack-opencode"), "opencode")
+                                     os.path.join(SANDBOX_DIR, "unpack-opencode"), "opencode",
+                                     expected_sha)
         shutil.move(staged, os.path.join(build, "opencode"))
         shutil.rmtree(os.path.join(SANDBOX_DIR, "unpack-opencode"), ignore_errors=True)
 
@@ -4828,7 +4997,8 @@ def stage_sandbox_binaries(version, avx2):
 
         staged = get_downloaded_file(asset["browser_download_url"],
                                      os.path.join(DOWNLOAD_DIR, asset["name"]),
-                                     os.path.join(SANDBOX_DIR, "unpack-rg"), "rg")
+                                     os.path.join(SANDBOX_DIR, "unpack-rg"), "rg",
+                                     asset_digest_sha256(asset))
         shutil.move(staged, os.path.join(build, "rg"))
         shutil.rmtree(os.path.join(SANDBOX_DIR, "unpack-rg"), ignore_errors=True)
 
@@ -5022,6 +5192,8 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
         tool, "run", "--rm", "-it", "--name", SANDBOX_CONTAINER,
         "--network", SANDBOX_NETWORK,
         "--hostname", "strata-sandbox",
+        "--security-opt", "no-new-privileges",
+        "--cap-drop", "ALL",
         "-v", "%s:%s" % (PROJECT_DIR, mount),
         "-w", mount,
         "-e", "OPENCODE_CONFIG_CONTENT=" + sandbox_json,
@@ -5133,6 +5305,7 @@ except OSError:
     pass
 
 server = Server(SOCK_PATH, Handler)
+os.chmod(SOCK_PATH, 0o600)
 server.serve_forever()
 '''
 
@@ -5386,9 +5559,10 @@ def wsl_push_runtime_files(wsl, distro):
     script = (
         "set -e\n"
         "mkdir -p '%(script_dir)s'\n"
+        "chmod 700 '%(script_dir)s'\n"
         "tr -d '\\r' < '%(relay)s' > '%(script_dir)s/strata-wsl-relay.py'\n"
         "tr -d '\\r' < '%(wrapper)s' > '%(nspawn)s'\n"
-        "chmod +x '%(nspawn)s'\n"
+        "chmod 700 '%(nspawn)s'\n"
         "rm -f '%(extras)s'\n"
         "mkdir -p '%(relay_dir)s'\n"
         "mkdir -p '%(rootfs)s%(script_dir)s'\n"
@@ -5459,8 +5633,8 @@ def wsl_write_extras(wsl, distro, extras):
     path = os.path.join(WSL_DIR, "extras.txt")
     body = "".join("%s\n" % base64.b64encode(item.encode("utf-8")).decode("ascii") for item in extras)
     write_text_file(path, body)
-    script = "mkdir -p '%s'\ntr -d '\\r' < '%s' > '%s'\n" % (
-        WSL_SCRIPT_DIR, wsl_wslpath_quoted(path), WSL_EXTRAS_PATH
+    script = "mkdir -p '%s'\nchmod 700 '%s'\ntr -d '\\r' < '%s' > '%s'\nchmod 600 '%s'\n" % (
+        WSL_SCRIPT_DIR, WSL_SCRIPT_DIR, wsl_wslpath_quoted(path), WSL_EXTRAS_PATH, WSL_EXTRAS_PATH
     )
     proc = wsl_run_script(wsl, distro, script, "extras")
 
@@ -5602,7 +5776,7 @@ WSL_STRATA_LAUNCHER_SH = (
     "PORT=\"$1\"\n"
     "CFG=\"$2\"\n"
     "rm -f /run/strata-coder-wsl/strata.sock\n"
-    "socat UNIX-LISTEN:/run/strata-coder-wsl/strata.sock,fork,reuseaddr,unlink-early,mode=666 "
+    "socat UNIX-LISTEN:/run/strata-coder-wsl/strata.sock,fork,reuseaddr,unlink-early,mode=600 "
     "TCP-CONNECT:127.0.0.1:\"$PORT\" &\n"
     "cd /strata\n"
     "exec python3 /strata/serve/server.py --engine strata --config \"$CFG\" --port \"$PORT\" --host 127.0.0.1\n"
@@ -5610,7 +5784,8 @@ WSL_STRATA_LAUNCHER_SH = (
 
 
 def strata_sandbox_image_tag(strata_version):
-    return "%s:%s-%s" % (STRATA_SANDBOX_IMAGE, strata_version or "latest", STRATA_SANDBOX_IMAGE_REVISION)
+    return "%s:%s-%s" % (STRATA_SANDBOX_IMAGE, sanitize_version_tag(strata_version) or "latest",
+                         STRATA_SANDBOX_IMAGE_REVISION)
 
 
 def prune_old_strata_sandbox_images(tool, keep_tag):
@@ -6049,10 +6224,12 @@ def wsl_push_strata_runtime_files(wsl, distro, extras):
     script = (
         "set -e\n"
         "mkdir -p '%(script_dir)s'\n"
+        "chmod 700 '%(script_dir)s'\n"
         "tr -d '\\r' < '%(rev_relay)s' > '%(script_dir)s/strata-wsl-strata-relay.py'\n"
         "tr -d '\\r' < '%(wrapper)s' > '%(nspawn)s'\n"
-        "chmod +x '%(nspawn)s'\n"
+        "chmod 700 '%(nspawn)s'\n"
         "tr -d '\\r' < '%(extras_src)s' > '%(extras_dst)s'\n"
+        "chmod 600 '%(extras_dst)s'\n"
         "mkdir -p '%(relay_dir)s'\n"
         "mkdir -p '%(rootfs)s%(script_dir)s'\n"
         "tr -d '\\r' < '%(launcher)s' > '%(rootfs)s%(launcher_in)s'\n"
@@ -6203,6 +6380,9 @@ def parse_args():
 
     if args.port is not None and not PORT_MIN <= args.port <= PORT_MAX:
         parser.error("-Port must be between %d and %d" % (PORT_MIN, PORT_MAX))
+
+    if args.context is not None and args.context < 0:
+        parser.error("-Context must be 0 (Strata's recommendation) or a positive token count")
 
     if args.no_opencode and args.start_opencode:
         parser.error("-StartOpencode and -NoOpencode contradict each other")
@@ -6649,6 +6829,9 @@ def main():
 
             if not latest_release:
                 write_warn("skipping the Strata update check; continuing with the installed version")
+            elif not is_safe_version(latest_release.get("tag_name")):
+                write_warn("skipping the Strata update check; the release tag '%s' is not a safe "
+                           "version string" % latest_release.get("tag_name"))
             elif latest_release.get("tag_name") != strata_version:
                 strata_target = latest_release["tag_name"]
                 write_info("Strata update available: %s -> %s" % (strata_version, strata_target))
@@ -6716,7 +6899,8 @@ def main():
 
         if health:
             server_running = True
-            write_ok("a Strata server is running on port %d (%s)" % (port, health.get("model")))
+            write_ok("a Strata server is running on port %d (%s)"
+                     % (port, _clean_server_text(health.get("model"))))
         else:
             processes = strata_server_processes()
             existing_server = processes[0] if processes else None
@@ -6914,7 +7098,7 @@ def main():
             if is_update:
                 if server_running:
                     write_info("stopping the running server so the updated version can take over")
-                    stop_strata_servers()
+                    stop_strata_servers(port)
                     server_running = False
 
                 # a runner version update re-baselines the same way a fresh install
@@ -6983,7 +7167,7 @@ def main():
 
                 if server_running:
                     write_info("stopping the running server so the new settings take effect")
-                    stop_strata_servers()
+                    stop_strata_servers(port)
                     server_running = False
             else:
                 write_step("Setting up %s" % variant["title"])
@@ -7032,7 +7216,7 @@ def main():
 
             if server_running:
                 write_info("stopping the running server so tuning can use the GPU")
-                stop_strata_servers()
+                stop_strata_servers(port)
                 server_running = False
                 stopped_for_tune = True
 
@@ -7084,7 +7268,8 @@ def main():
             try:
                 staged_exe = get_downloaded_file(
                     asset["browser_download_url"], zip_path, stage,
-                    "opencode.exe" if IS_WINDOWS else "opencode")
+                    "opencode.exe" if IS_WINDOWS else "opencode",
+                    asset_digest_sha256(asset))
             except Exception as exc:
                 fail("the OpenCode archive could not be prepared (%s); it was removed." % exc,
                      "Run the script again to download a fresh copy.")
@@ -7306,10 +7491,19 @@ def main():
                 env["PYTHONUNBUFFERED"] = "1"
                 env["PYTHONIOENCODING"] = "utf-8"
 
+                host_bind_args = (
+                    sandbox_host_bind_args(sandbox_backend, sandbox_tool) if sandbox_backend else []
+                )
+
                 if sandbox_backend:
                     env["STRATA_ALLOWED_HOSTS"] = "%s,host.docker.internal" % SANDBOX_RELAY
-                    write_info("the server will listen on 0.0.0.0 so the container can reach it; "
-                               "Windows Firewall blocks other devices by default")
+
+                    if host_bind_args[-1] == "0.0.0.0":
+                        write_info("the server will listen on 0.0.0.0 so the container can reach it; "
+                                   "the machine's firewall must block other devices")
+                    else:
+                        write_info("the server will listen on %s (the sandbox bridge) so the "
+                                   "container can reach it" % host_bind_args[-1])
 
                 popen_kwargs = {}
                 if IS_WINDOWS:
@@ -7331,7 +7525,7 @@ def main():
                     server_process = subprocess.Popen(
                         [python, os.path.join(strata_root, "serve", "server.py"),
                          "--engine", "strata", "--config", strata_config_path, "--port", str(port)] +
-                        (["--host", "0.0.0.0"] if sandbox_backend else []),
+                        host_bind_args,
                         cwd=strata_root,
                         stdin=subprocess.DEVNULL,
                         stdout=log_handle,
@@ -7387,7 +7581,8 @@ def main():
             fail("the Strata server stopped answering on port %d." % port, "See %s" % server_log)
 
         write_ok("Strata is serving %s on http://127.0.0.1:%d (context %s)"
-                 % (health.get("model"), port, health.get("max_context")))
+                 % (_clean_server_text(health.get("model")), port,
+                    _clean_server_text(health.get("max_context"))))
 
         # --------------------------------------------------------------------------------------------
         # Verify Strata API and build OpenCode config
@@ -7413,9 +7608,9 @@ def main():
                  % health.get("model"),
                  "Available model IDs: %s" % available_ids)
 
-        model_id = str(model_info["id"]).strip()
+        model_id = _clean_server_text(model_info["id"]).strip()
 
-        write_info("Strata health model: %s" % health.get("model"))
+        write_info("Strata health model: %s" % _clean_server_text(health.get("model")))
         write_info("OpenAI API model ID: %s" % model_id)
 
         ok, error, _reply = strata_chat_completion(port, model_id)
