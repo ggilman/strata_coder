@@ -489,11 +489,17 @@ def variant_info_text(sc, variant, grade, note, ram_gb, is_best, fastest, peers,
 
 def load_cli():
     if not os.path.exists(CLI_PATH):
-        raise SystemExit("strata-coder.py must sit next to this script: %s" % CLI_PATH)
+        raise SystemExit("strata-coder.py must sit next to this script: %s" % HERE)
+    if not any(n.startswith("sc_") and n.endswith(".py") for n in os.listdir(HERE)):
+        raise SystemExit("the sc_*.py companion modules must sit next to this script: %s" % HERE)
 
     spec = importlib.util.spec_from_file_location("strata_coder_cli", CLI_PATH)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except ImportError as exc:
+        raise SystemExit("strata-coder.py could not import its companion modules "
+                         "(%s); they must sit next to this script: %s" % (exc, HERE))
     return module
 
 

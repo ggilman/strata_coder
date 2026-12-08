@@ -1,0 +1,1531 @@
+# OpenCode and Strata isolation: docker/podman containers, WSL systemd-nspawn
+# sandboxes, relays, teardown, and the offline proxy sinkhole for strata-coder
+
+import base64
+import fnmatch
+import glob
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import time
+import sys
+if sys.platform == "win32":
+    import winreg
+import sc_console
+import sc_util
+import sc_server
+import sc_system
+import sc_paths
+import sc_data
+
+def stop_strata_servers(on_port=0):
+    processes = sc_server.strata_server_processes()
+
+    if on_port > 0:
+        processes = [p for p in processes if sc_server.server_port(p) == on_port]
+
+    found = 0
+
+    for process in processes:
+        pid = process["pid"]
+
+        if sc_paths.IS_WINDOWS:
+            if not sc_server._process_exists_win(pid):
+                continue
+            if not sc_server._looks_like_strata_server(sc_server._process_command(pid)):
+                continue
+
+            found += 1
+            rc, _ = sc_util.run_native("taskkill.exe", ["/T", "/F", "/PID", str(pid)])
+
+            if rc == 0:
+                sc_console.write_ok("stopped the Strata server (PID %d)" % pid)
+            elif rc != 128:
+                sc_console.write_warn("could not stop the Strata server (PID %d); taskkill exit code %d" % (pid, rc))
+        else:
+            try:
+                os.kill(pid, 0)
+            except OSError:
+                continue
+            if not sc_server._looks_like_strata_server(sc_server._process_command(pid)):
+                continue
+
+            found += 1
+
+            try:
+                os.kill(pid, signal.SIGTERM)
+                for _ in range(50):
+                    try:
+                        os.kill(pid, 0)
+                    except OSError:
+                        break
+                    time.sleep(0.1)
+                else:
+                    os.kill(pid, signal.SIGKILL)
+                sc_console.write_ok("stopped the Strata server (PID %d)" % pid)
+            except OSError as exc:
+                sc_console.write_warn("could not stop the Strata server (PID %d); %s" % (pid, exc))
+
+    found += stop_strata_containers(on_port)
+    found += stop_strata_wsl(on_port)
+
+    return found
+def stop_strata_containers(on_port=0):
+    found = 0
+
+    for backend in CONTAINER_BACKENDS.values():
+        tool = shutil.which(backend["exe"])
+
+        if not tool:
+            continue
+
+        if on_port > 0:
+            rc_port, port_lines = sc_util.run_native(
+                tool, ["inspect", "-f", "{{range .Args}}{{.}} {{end}}", sc_data.STRATA_SANDBOX_CONTAINER])
+            if rc_port == 0 and port_lines:
+                joined = " ".join(port_lines)
+                m = re.search(r"--port\s+(\d+)", joined)
+                if m and int(m.group(1)) != on_port:
+                    continue
+            else:
+                rc_rel, rel_lines = sc_util.run_native(
+                    tool, ["inspect", "-f", "{{range .Args}}{{.}} {{end}}", sc_data.STRATA_SANDBOX_HOST_RELAY])
+                if rc_rel == 0 and rel_lines:
+                    joined = " ".join(rel_lines)
+                    m = re.search(r"tcp-listen:(\d+)", joined)
+                    if m and int(m.group(1)) != on_port:
+                        continue
+
+        removed_any = False
+
+        for name in (sc_data.STRATA_SANDBOX_CONTAINER, sc_data.STRATA_SANDBOX_HOST_RELAY):
+            rc, ids = sc_util.run_native(tool, ["ps", "-aq", "--filter", "name=^%s$" % name])
+
+            if rc == 0 and ids:
+                rc_rm, _ = sc_util.run_native(tool, ["rm", "-f", name])
+
+                if rc_rm == 0:
+                    removed_any = True
+
+        if removed_any:
+            found += 1
+            sc_console.write_ok("stopped the Strata %s container (%s)" % (backend["label"], sc_data.STRATA_SANDBOX_CONTAINER))
+
+    return found
+def stop_strata_wsl(on_port=0):
+    if not sc_paths.IS_WINDOWS:
+        return 0
+
+    wsl = wsl_exe()
+
+    if not wsl:
+        return 0
+
+    distro = (os.environ.get(sc_data.WSL_DISTRO_ENV) or "").strip()
+    distro_args = ["-d", distro] if distro else []
+    found = 0
+
+    try:
+        was_active = False
+        for unit in (sc_data.WSL_STRATA_UNIT, sc_data.WSL_STRATA_RELAY_UNIT):
+            proc = subprocess.run(
+                [wsl] + distro_args + ["-u", "root", "--", "systemctl", "is-active", unit],
+                capture_output=True, text=True, errors="replace",
+            )
+            if (proc.stdout or "").strip() == "active":
+                was_active = True
+
+        if was_active and on_port > 0:
+            proc_cat = subprocess.run(
+                [wsl] + distro_args + ["-u", "root", "--", "systemctl", "show", "-p", "ExecStart", sc_data.WSL_STRATA_UNIT],
+                capture_output=True, text=True, errors="replace",
+            )
+            m = re.search(r"--port\s+(\d+)", proc_cat.stdout or "")
+            if not m:
+                proc_rel = subprocess.run(
+                    [wsl] + distro_args + ["-u", "root", "--", "systemctl", "show", "-p", "ExecStart", sc_data.WSL_STRATA_RELAY_UNIT],
+                    capture_output=True, text=True, errors="replace",
+                )
+                m = re.search(r"\s(\d+)\s*;", proc_rel.stdout or "") or re.search(r"strata-relay\.py\s+(\d+)", proc_rel.stdout or "")
+            if m and int(m.group(1)) != on_port:
+                return 0
+
+        for unit in (sc_data.WSL_STRATA_UNIT, sc_data.WSL_STRATA_RELAY_UNIT):
+            subprocess.run(
+                [wsl] + distro_args + ["-u", "root", "--", "systemctl", "stop", unit],
+                capture_output=True, text=True, errors="replace",
+            )
+
+        subprocess.run(
+            [wsl] + distro_args + ["-u", "root", "--", "machinectl", "terminate", sc_data.WSL_STRATA_MACHINE],
+            capture_output=True, text=True, errors="replace",
+        )
+
+        if was_active:
+            found += 1
+            sc_console.write_ok("stopped the WSL Strata container (%s)" % sc_data.WSL_STRATA_UNIT)
+    except Exception:
+        pass
+
+    return found
+def isolated_strata_ports():
+    ports = []
+
+    for backend in CONTAINER_BACKENDS.values():
+        tool = shutil.which(backend["exe"])
+        if not tool:
+            continue
+
+        rc, ids = sc_util.run_native(tool, ["ps", "-q", "--filter", "name=^%s$" % sc_data.STRATA_SANDBOX_CONTAINER])
+        if rc == 0 and ids:
+            rc_port, port_lines = sc_util.run_native(
+                tool, ["inspect", "-f", "{{range .Args}}{{.}} {{end}}", sc_data.STRATA_SANDBOX_CONTAINER])
+            if rc_port == 0 and port_lines:
+                m = re.search(r"--port\s+(\d+)", " ".join(port_lines))
+                if m:
+                    p = int(m.group(1))
+                    if p not in ports:
+                        ports.append(p)
+                    continue
+
+        rc_rel, rel_ids = sc_util.run_native(tool, ["ps", "-q", "--filter", "name=^%s$" % sc_data.STRATA_SANDBOX_HOST_RELAY])
+        if rc_rel == 0 and rel_ids:
+            rc_insp, rel_lines = sc_util.run_native(
+                tool, ["inspect", "-f", "{{range .Args}}{{.}} {{end}}", sc_data.STRATA_SANDBOX_HOST_RELAY])
+            if rc_insp == 0 and rel_lines:
+                m = re.search(r"tcp-listen:(\d+)", " ".join(rel_lines))
+                if m:
+                    p = int(m.group(1))
+                    if p not in ports:
+                        ports.append(p)
+
+    if sc_paths.IS_WINDOWS:
+        wsl = wsl_exe()
+        if wsl:
+            distro = (os.environ.get(sc_data.WSL_DISTRO_ENV) or "").strip()
+            distro_args = ["-d", distro] if distro else []
+            try:
+                proc = subprocess.run(
+                    [wsl] + distro_args + ["-u", "root", "--", "systemctl", "is-active", sc_data.WSL_STRATA_UNIT],
+                    capture_output=True, text=True, errors="replace",
+                )
+                if (proc.stdout or "").strip() == "active":
+                    proc_cat = subprocess.run(
+                        [wsl] + distro_args + ["-u", "root", "--", "systemctl", "show", "-p", "ExecStart", sc_data.WSL_STRATA_UNIT],
+                        capture_output=True, text=True, errors="replace",
+                    )
+                    m = re.search(r"--port\s+(\d+)", proc_cat.stdout or "")
+                    if not m:
+                        proc_rel = subprocess.run(
+                            [wsl] + distro_args + ["-u", "root", "--", "systemctl", "show", "-p", "ExecStart", sc_data.WSL_STRATA_RELAY_UNIT],
+                            capture_output=True, text=True, errors="replace",
+                        )
+                        m = (re.search(r"\s(\d+)\s*;", proc_rel.stdout or "")
+                             or re.search(r"strata-relay\.py\s+(\d+)", proc_rel.stdout or ""))
+                    if m:
+                        p = int(m.group(1))
+                        if p not in ports:
+                            ports.append(p)
+            except Exception:
+                pass
+
+    return ports
+OFFLINE_PROXY_URL = "http://127.0.0.1:9"
+OFFLINE_NO_PROXY = "127.0.0.1,localhost"
+SINKHOLE_PROXY_NAMES = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY")
+def without_sinkhole_proxy(env):
+    # Strata's own setup downloads the engine and the model, so isolation must
+    # never reach it, not even through an inherited environment (e.g. scode
+    # started from inside an isolated OpenCode session). Only the dead-proxy
+    # sinkhole values are dropped; a real corporate proxy stays in place.
+    return {key: value for key, value in env.items()
+            if not (key.upper() in SINKHOLE_PROXY_NAMES and value == OFFLINE_PROXY_URL)}
+def offline_permission_block():
+    bash_rules = {"*": "allow"}
+
+    for command in sc_data.OFFLINE_DENY_COMMANDS:
+        bash_rules[command] = "deny"
+        bash_rules[command + " *"] = "deny"
+
+    return {"webfetch": "deny", "websearch": "deny", "bash": bash_rules}
+def set_offline_proxy_sinkhole():
+    saved = {}
+
+    for group in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY"):
+        value = OFFLINE_NO_PROXY if group == "NO_PROXY" else OFFLINE_PROXY_URL
+
+        existing = {}
+        for key in list(os.environ):
+            if key.upper() == group:
+                existing[key] = os.environ[key]
+                del os.environ[key]
+
+        saved[group] = existing
+        os.environ[group] = value
+        os.environ[group.lower()] = value
+
+    return saved
+def clear_offline_proxy_sinkhole(saved):
+    for group, existing in saved.items():
+        for key in list(os.environ):
+            if key.upper() == group.upper():
+                del os.environ[key]
+        for key, value in existing.items():
+            os.environ[key] = value
+CONTAINER_BACKENDS = {
+    "docker": {"exe": "docker", "label": "Docker", "host_gateway": not sc_paths.IS_WINDOWS,
+               "hint": "Start Docker Desktop (it is installed by an administrator) and run the script again"},
+    "podman": {"exe": "podman", "label": "Podman", "host_gateway": True,
+               "hint": "start Podman first: on Windows run 'podman machine start'; "
+                       "on Linux start the podman service"},
+}
+def container_ready(backend):
+    tool = shutil.which(backend["exe"])
+
+    if not tool:
+        return None, "the %s command was not found" % backend["exe"]
+
+    try:
+        proc = subprocess.run([tool, "info", "--format", "{{.ServerVersion}}"],
+                              capture_output=True, text=True, errors="replace")
+    except Exception as exc:
+        return None, str(exc)
+
+    if proc.returncode:
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        return None, detail[0] if detail else "the %s service is not running" % backend["exe"]
+
+    try:
+        os_proc = subprocess.run([tool, "info", "--format", "{{.OSType}}"],
+                                 capture_output=True, text=True, errors="replace")
+    except Exception:
+        os_proc = None
+
+    os_type = ((os_proc.stdout if os_proc else "") or "").strip().lower()
+
+    if os_type and os_type != "linux":
+        return None, ("%s is running in Windows container mode, but the sandbox image is "
+                      "linux-based; switch %s to Linux containers"
+                      % (backend["exe"], backend["label"]))
+
+    return tool, (proc.stdout or "").strip()
+def fail_no_container(backend, detail):
+    sc_console.fail("the %s isolation is on but %s is not usable: %s"
+         % (backend["label"], backend["label"], detail),
+         "%s, or turn isolation off with: scode -Setup -Isolation none" % backend["hint"])
+SANDBOX_RESERVED_MOUNTS = {
+    "bin", "boot", "dev", "etc", "home", "lib", "lib64", "media", "mnt", "opt",
+    "proc", "root", "run", "sbin", "srv", "sys", "tmp", "usr", "var",
+}
+def sandbox_mount_path(project_dir):
+    name = os.path.basename((project_dir or "").rstrip("\\/"))
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip(".-")
+
+    if not name:
+        return "/workspace"
+
+    return "/projects/%s" % name if name.lower() in SANDBOX_RESERVED_MOUNTS else "/%s" % name
+def host_gateway_arguments(backend):
+    """engines without a built-in host.docker.internal inside containers get the host-gateway
+    mapping (podman everywhere; docker only on plain Linux engines, Docker Desktop is native)."""
+    if backend.get("host_gateway"):
+        return ["--add-host", "host.docker.internal:host-gateway"]
+    return []
+def sandbox_host_bind_args(backend, tool):
+    """the --host argument for a host-side Strata server that a sandboxed OpenCode must reach.
+    On plain Linux Docker the server binds only to the sandbox bridge's gateway (which is what
+    host.docker.internal resolves to inside the container), so the unauthenticated API never
+    sits on every LAN interface; every other engine keeps 0.0.0.0."""
+    if sc_paths.IS_WINDOWS or backend.get("exe") != "docker":
+        return ["--host", "0.0.0.0"]
+
+    rc, lines = sc_util.run_native(tool, ["network", "inspect", "-f",
+                                  "{{range .IPAM.Config}}{{.Gateway}}{{end}}", sc_data.SANDBOX_NETWORK])
+    gateway = (lines[0] or "").strip() if rc == 0 and lines else ""
+
+    if re.fullmatch(r"(\d{1,3}\.){3}\d{1,3}", gateway):
+        return ["--host", gateway]
+
+    return ["--host", "0.0.0.0"]
+def sandbox_network_is_internal(tool):
+    proc = subprocess.run([tool, "network", "inspect", sc_data.SANDBOX_NETWORK],
+                          capture_output=True, text=True, errors="replace")
+
+    if proc.returncode:
+        return False
+
+    try:
+        info = json.loads(proc.stdout or "[]")
+    except ValueError:
+        return False
+
+    if isinstance(info, dict):
+        info = [info]
+
+    return bool(info) and bool(info[0].get("internal"))
+def ensure_sandbox_network(tool):
+    if sandbox_network_is_internal(tool):
+        return
+
+    rc, _lines = sc_util.run_native(tool, ["network", "inspect", sc_data.SANDBOX_NETWORK])
+
+    if rc == 0:
+        rc, container_ids = sc_util.run_native(tool, ["ps", "-aq", "--filter", "network=%s" % sc_data.SANDBOX_NETWORK])
+
+        if container_ids:
+            sc_util.run_native(tool, ["rm", "-f"] + container_ids)
+
+        sc_util.run_native(tool, ["network", "rm", sc_data.SANDBOX_NETWORK])
+
+    proc = subprocess.run([tool, "network", "create", "--internal", sc_data.SANDBOX_NETWORK],
+                          capture_output=True, text=True, errors="replace")
+
+    if proc.returncode and not sandbox_network_is_internal(tool):
+        detail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        sc_console.fail("could not create the internal sandbox network (%s)." % (detail[0] if detail else "unknown error"),
+             "Run '%s network create --internal %s' manually and try again."
+             % (os.path.basename(tool), sc_data.SANDBOX_NETWORK))
+def sandbox_image_tag(version):
+    return "%s:%s-%s" % (sc_data.SANDBOX_IMAGE, sc_util.sanitize_version_tag(version) or "latest",
+                         sc_data.SANDBOX_IMAGE_REVISION)
+def sandbox_opencode_version():
+    state_json = sc_util.read_json(sc_paths.STATE_PATH)
+
+    if isinstance(state_json, dict) and state_json.get("OpenCodeVersion"):
+        return sc_util.sanitize_version_tag(state_json["OpenCodeVersion"])
+
+    release = sc_util.get_latest_release("anomalyco/opencode")
+
+    return sc_util.sanitize_version_tag(release["tag_name"]) if release else ""
+def stage_sandbox_binaries(version, avx2):
+    build = os.path.join(sc_paths.SANDBOX_DIR, "build")
+    os.makedirs(build, exist_ok=True)
+
+    version = sc_util.sanitize_version_tag(version)
+    stamp_value = "%s %s" % (version, "" if avx2 is None else str(bool(avx2)))
+    stamp_path = os.path.join(sc_paths.SANDBOX_DIR, "build-version")
+    try:
+        with open(stamp_path, encoding="utf-8") as handle:
+            stale = handle.read().strip() != stamp_value
+    except OSError:
+        stale = True
+
+    if stale and version and os.path.isfile(os.path.join(build, "opencode")):
+        os.remove(os.path.join(build, "opencode"))
+
+    if not os.path.isfile(os.path.join(build, "opencode")):
+        if not version:
+            raise RuntimeError("could not determine the OpenCode release version")
+        asset = "opencode-linux-x64-baseline.tar.gz" if avx2 is False \
+            else "opencode-linux-x64.tar.gz"
+        url = "https://github.com/anomalyco/opencode/releases/download/%s/%s" % (version, asset)
+        expected_sha = None
+        tag_release = sc_util.get_release_by_tag("anomalyco/opencode", version) if sc_util.is_safe_version(version) else None
+        tag_asset = next((a for a in (tag_release or {}).get("assets", [])
+                          if a.get("name") == asset), None)
+
+        if tag_asset:
+            url = tag_asset["browser_download_url"]
+            expected_sha = sc_util.asset_digest_sha256(tag_asset)
+
+        staged = sc_util.get_downloaded_file(url, os.path.join(sc_paths.DOWNLOAD_DIR, asset),
+                                     os.path.join(sc_paths.SANDBOX_DIR, "unpack-opencode"), "opencode",
+                                     expected_sha)
+        shutil.move(staged, os.path.join(build, "opencode"))
+        shutil.rmtree(os.path.join(sc_paths.SANDBOX_DIR, "unpack-opencode"), ignore_errors=True)
+
+    if not os.path.isfile(os.path.join(build, "rg")):
+        release = sc_util.get_latest_release("BurntSushi/ripgrep")
+        asset = next((a for a in (release or {}).get("assets", [])
+                      if fnmatch.fnmatch(a.get("name", ""), "ripgrep-*-x86_64-unknown-linux-musl.tar.gz")),
+                     None)
+
+        if not asset:
+            sc_console.fail("the ripgrep release does not contain a linux-musl build.",
+                 "Check network access and run the script again.")
+
+        staged = sc_util.get_downloaded_file(asset["browser_download_url"],
+                                     os.path.join(sc_paths.DOWNLOAD_DIR, asset["name"]),
+                                     os.path.join(sc_paths.SANDBOX_DIR, "unpack-rg"), "rg",
+                                     sc_util.asset_digest_sha256(asset))
+        shutil.move(staged, os.path.join(build, "rg"))
+        shutil.rmtree(os.path.join(sc_paths.SANDBOX_DIR, "unpack-rg"), ignore_errors=True)
+
+    sc_util.write_text_file(stamp_path, stamp_value + "\n")
+    sc_util.write_text_file(os.path.join(build, "Dockerfile"), sc_util.pinned_dockerfile(sc_data.SANDBOX_DOCKERFILE))
+
+    return build
+def try_load_cached_image(tool, tag, tar_filename, ref_prefix=None):
+    tar_path = os.path.join(sc_paths.SANDBOX_DIR, "images", tar_filename)
+    if not os.path.isfile(tar_path):
+        return None
+
+    sc_console.write_info("loading pre-built container image from %s" % tar_filename)
+    proc = subprocess.run([tool, "load", "-i", tar_path],
+                          capture_output=True, text=True, errors="replace")
+    if proc.returncode != 0:
+        return None
+
+    rc, _lines = sc_util.run_native(tool, ["image", "inspect", tag])
+    if rc == 0:
+        return tag
+
+    if ref_prefix:
+        rc, tags = sc_util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % ref_prefix,
+                                     "--format", "{{.Repository}}:{{.Tag}}"])
+        for found in tags:
+            if found and "<none>" not in found:
+                return found
+
+    return None
+def prune_old_sandbox_images(tool, keep_tag):
+    rc, tags = sc_util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % sc_data.SANDBOX_IMAGE,
+                                 "--format", "{{.Repository}}:{{.Tag}}"])
+
+    for old_tag in tags:
+        if old_tag and old_tag != keep_tag:
+            sc_util.run_native(tool, ["rmi", old_tag])
+def ensure_sandbox_image(backend, tool, avx2):
+    version = sandbox_opencode_version()
+    tag = sandbox_image_tag(version)
+
+    rc, _lines = sc_util.run_native(tool, ["image", "inspect", tag])
+
+    if rc == 0:
+        sc_console.write_skip("sandbox image is already built (%s)" % tag)
+        prune_old_sandbox_images(tool, tag)
+        return tag
+
+    loaded_tag = try_load_cached_image(tool, tag, "opencode-sandbox.tar", ref_prefix=sc_data.SANDBOX_IMAGE)
+    if loaded_tag:
+        sc_console.write_ok("loaded pre-built sandbox image (%s)" % loaded_tag)
+        prune_old_sandbox_images(tool, loaded_tag)
+        return loaded_tag
+
+    if not version:
+        rc, tags = sc_util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % sc_data.SANDBOX_IMAGE,
+                                     "--format", "{{.Repository}}:{{.Tag}}"])
+        for found in tags:
+            if found and "<none>" not in found:
+                sc_console.write_skip("using existing sandbox image (%s)" % found)
+                return found
+
+    sc_util.require_network("building the sandbox image %s (base image and Debian packages)" % tag)
+    sc_console.write_info("staging the linux OpenCode and ripgrep binaries for the sandbox image")
+
+    try:
+        build = stage_sandbox_binaries(version, avx2)
+    except Exception as exc:
+        sc_console.fail("the sandbox image inputs could not be prepared (%s)." % exc,
+             "Check network access and run the script again.")
+
+    sc_console.write_info("building the sandbox image %s "
+               "(the first build downloads the debian base and the toolchain, so it can take a few minutes)" % tag)
+    proc = subprocess.run([tool, "build", "-t", tag, build],
+                          capture_output=True, text=True, errors="replace")
+
+    if proc.returncode:
+        tail = ((proc.stderr or "") + (proc.stdout or "")).strip().splitlines()[-4:]
+        sc_console.fail("the sandbox image build failed (%s)." % " | ".join(tail),
+             "Check that %s is running and try again." % backend["hint"].split(";")[0].lower())
+
+    prune_old_sandbox_images(tool, tag)
+
+    return tag
+def sandbox_models_reachable(backend, tool, tag, url):
+    rc, _lines = sc_util.run_native(tool, [
+        "run", "--rm", "--network", sc_data.SANDBOX_NETWORK] + host_gateway_arguments(backend) +
+        ["--entrypoint", "wget", tag, "-q", "-O", "-", url])
+
+    return rc == 0
+def start_sandbox_relay(backend, tool, port):
+    sc_util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_RELAY])
+
+    rc, _lines = sc_util.run_native(tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
+    if rc != 0:
+        try_load_cached_image(tool, sc_data.SANDBOX_RELAY_IMAGE, "sandbox-relay.tar")
+
+    sc_util.ensure_pinned_image(tool, sc_data.SANDBOX_RELAY_IMAGE)
+
+    rc, lines = sc_util.run_native(tool, [
+        "run", "-d", "--rm", "--name", sc_data.SANDBOX_RELAY] + host_gateway_arguments(backend) +
+        [sc_data.SANDBOX_RELAY_IMAGE,
+         "tcp-listen:%d,fork,reuseaddr" % sc_data.SANDBOX_RELAY_PORT,
+         "tcp-connect:host.docker.internal:%d" % port])
+
+    if rc != 0:
+        return False
+
+    rc, _lines = sc_util.run_native(tool, ["network", "connect", sc_data.SANDBOX_NETWORK, sc_data.SANDBOX_RELAY])
+
+    if rc != 0:
+        sc_util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_RELAY])
+        return False
+
+    return True
+def sandbox_config_content(open_code_json, base_url, port):
+    config = json.loads(open_code_json)
+
+    try:
+        config["provider"]["strata"]["options"]["baseURL"] = "%s:%d/v1" % (base_url, port)
+    except (KeyError, TypeError):
+        pass
+
+    return json.dumps(config, indent=2)
+def run_opencode_sandbox(isolation, tag, port, open_code_json):
+    backend = CONTAINER_BACKENDS[isolation]
+    tool, detail = container_ready(backend)
+
+    if not tool:
+        fail_no_container(backend, detail)
+
+    rc, running = sc_util.run_native(tool, ["ps", "-q", "--filter", "name=^%s$" % sc_data.SANDBOX_CONTAINER])
+
+    if running:
+        sc_console.fail("another sandboxed OpenCode is already running in container '%s'." % sc_data.SANDBOX_CONTAINER,
+             "Close that session's window first; sandboxed OpenCode instances share one container name.")
+
+    sc_util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_CONTAINER])
+
+    if sc_paths.IS_WINDOWS and sc_paths.PROJECT_DIR.startswith("\\\\"):
+        sc_console.fail("the %s sandbox cannot mount the current folder: %s" % (backend["label"], sc_paths.PROJECT_DIR),
+             "%s cannot bind-mount network shares; cd to a local drive folder and run again."
+             % backend["label"])
+
+    relay_started = False
+    base_url = "http://host.docker.internal"
+    probe_port = port
+
+    # the probes ask /health, which needs no API key, so no key goes onto a probe's command line
+    if sandbox_models_reachable(backend, tool, tag,
+                                "http://%s:%d/health" % (sc_data.STRATA_SANDBOX_CONTAINER, port)):
+        base_url = "http://%s" % sc_data.STRATA_SANDBOX_CONTAINER
+        probe_port = port
+    elif not sandbox_models_reachable(backend, tool, tag, "http://host.docker.internal:%d/health" % port):
+        sc_console.write_info("the internal network resolves no outside names (normal); "
+                   "routing the model connection through the socat relay")
+
+        if not start_sandbox_relay(backend, tool, port):
+            sc_console.fail("the sandbox relay container could not be started.",
+                 "Check that %s can pull %s and run the script again, "
+                 "or turn isolation off with: scode -Setup -Isolation none"
+                 % (backend["exe"], sc_data.SANDBOX_RELAY_IMAGE))
+
+        relay_started = True
+        base_url = "http://%s" % sc_data.SANDBOX_RELAY
+        probe_port = sc_data.SANDBOX_RELAY_PORT
+
+        if not sandbox_models_reachable(backend, tool, tag,
+                                        "http://%s:%d/health" % (sc_data.SANDBOX_RELAY, sc_data.SANDBOX_RELAY_PORT)):
+            sc_util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_RELAY])
+            sc_console.fail("the Strata server refused the sandboxed connection through the relay.",
+                 "A server started before the sandbox was turned on listens only on 127.0.0.1 and lacks the "
+                 "relay host allowance; run: scode -Stop, then run this script again.")
+
+    sandbox_json = sandbox_config_content(open_code_json, base_url, probe_port)
+
+    no_proxy = "127.0.0.1,localhost,host.docker.internal,%s,%s" % (sc_data.SANDBOX_RELAY, sc_data.STRATA_SANDBOX_CONTAINER)
+
+    mount = sandbox_mount_path(sc_paths.PROJECT_DIR)
+    arguments = [
+        tool, "run", "--rm", "-it", "--name", sc_data.SANDBOX_CONTAINER,
+        "--network", sc_data.SANDBOX_NETWORK,
+        "--hostname", "strata-sandbox",
+        "--security-opt", "no-new-privileges",
+        "--cap-drop", "ALL",
+        "-v", "%s:%s" % (sc_paths.PROJECT_DIR, mount),
+        "-w", mount,
+        # copied from this process's environment ("-e NAME"): the config carries the API key when one is on,
+        # and a docker/podman command line is readable by every user
+        "-e", "OPENCODE_CONFIG_CONTENT",
+        "-e", "HTTP_PROXY=" + OFFLINE_PROXY_URL,
+        "-e", "HTTPS_PROXY=" + OFFLINE_PROXY_URL,
+        "-e", "http_proxy=" + OFFLINE_PROXY_URL,
+        "-e", "https_proxy=" + OFFLINE_PROXY_URL,
+        "-e", "NO_PROXY=" + no_proxy,
+        "-e", "no_proxy=" + no_proxy,
+    ]
+
+    arguments += host_gateway_arguments(backend)
+
+    if sc_paths.IS_WINDOWS:
+        arguments += ["-v", "%s:/home/sandbox" % sc_data.SANDBOX_HOME_VOLUME]
+    else:
+        # on Linux the container must run as the host user or the mounted project
+        # files are not writable; each uid gets its own home volume for sessions
+        uid_gid = "%d:%d" % (os.getuid(), os.getgid())
+        home_volume = "%s-%d" % (sc_data.SANDBOX_HOME_VOLUME, os.getuid())
+        sc_util.run_native(tool, ["run", "--rm", "--user", "0:0", "-v", "%s:/home/sandbox" % home_volume,
+                          "--entrypoint", "chown", tag, "-R", uid_gid, "/home/sandbox"])
+        arguments += ["--user", uid_gid, "-v", "%s:/home/sandbox" % home_volume]
+
+    arguments += [tag]
+
+    sc_console.write_info("project folder mounted at %s (read-write)" % mount)
+
+    try:
+        subprocess.run(arguments, env=dict(os.environ, OPENCODE_CONFIG_CONTENT=sandbox_json))
+    finally:
+        sc_console.reset_terminal_mouse()
+
+        if relay_started:
+            sc_util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_RELAY])
+WSL_HOST_PACKAGES = ("systemd-container", "debootstrap", "python3")
+def wsl_exe():
+    return shutil.which("wsl") or shutil.which("wsl.exe")
+def wsl_wslpath(win_path):
+    drive, rest = os.path.splitdrive(os.path.abspath(win_path))
+    if not drive:
+        return rest.replace("\\", "/")
+    return "/mnt/%s%s" % (drive[0].lower(), rest.replace("\\", "/"))
+def wsl_sh_escape(value):
+    return str(value).replace("'", "'\"'\"'")
+def wsl_wslpath_quoted(win_path):
+    return wsl_sh_escape(wsl_wslpath(win_path))
+def wsl_admin_lines(wsl, args_list):
+    """wsl.exe management output (-l, --status) is UTF-16; command output inside a distro is UTF-8."""
+    proc = subprocess.run([wsl] + list(args_list), capture_output=True)
+    raw = proc.stdout or b""
+
+    try:
+        text = raw.decode("utf-16-le", errors="replace")
+    except Exception:
+        text = raw.decode("utf-8", errors="replace")
+
+    lines = [line.replace("\ufeff", "").strip() for line in text.splitlines()]
+    return proc.returncode, [line for line in lines if line]
+def wsl_run_script(wsl, distro, script, tag, as_root=True):
+    path = os.path.join(sc_paths.WSL_DIR, "%s.sh" % tag)
+    sc_util.write_text_file(path, script)
+    command = [wsl, "-d", distro] + (["-u", "root"] if as_root else []) + \
+              ["--", "bash", "-c", "tr -d '\\r' < '%s' | bash -s" % wsl_wslpath_quoted(path)]
+    return subprocess.run(command, capture_output=True, text=True, errors="replace")
+def wsl_tail(proc):
+    return " | ".join((((proc.stderr or "") + (proc.stdout or "")).strip().splitlines() or [""])[-3:])
+def wsl_ready():
+    """Locate a usable WSL 2 distro: the default one (or STRATA_WSL_DISTRO), running WSL 2 with
+    systemd as init. Returns a (handle, detail) pair like container_ready."""
+    wsl = wsl_exe()
+
+    if not wsl:
+        return None, "the wsl command was not found (install WSL on Windows with: wsl --install)"
+
+    rc, lines = wsl_admin_lines(wsl, ["-l", "-v"])
+
+    if rc or len(lines) < 2:
+        return None, "no WSL distribution is installed (install one with: wsl --install -d Ubuntu)"
+
+    distros = {}
+    default_name = ""
+
+    for line in lines[1:]:
+        parts = line.split()
+
+        if len(parts) < 3:
+            continue
+
+        name_parts = parts[:-2]
+
+        if name_parts and name_parts[0] == "*":
+            name_parts = name_parts[1:]
+            default_name = " ".join(name_parts)
+
+        if name_parts:
+            distros[" ".join(name_parts)] = parts[-1]
+
+    names = sorted(distros)
+
+    if not names:
+        return None, "no usable WSL distribution was found in: wsl -l -v"
+
+    pick = (os.environ.get(sc_data.WSL_DISTRO_ENV) or "").strip()
+
+    if pick and pick not in distros:
+        return None, ("the distro named by %s (%s) is not installed; installed: %s"
+                      % (sc_data.WSL_DISTRO_ENV, pick, ", ".join(names)))
+
+    distro = pick or default_name
+
+    if not distro:
+        return None, "could not tell which WSL distribution is the default (set %s to pick one)" % sc_data.WSL_DISTRO_ENV
+
+    if distros.get(distro) != "2":
+        return None, ("%s runs WSL 1; the sandbox needs WSL 2 (convert with: wsl --set-version \"%s\" 2)"
+                      % (distro, distro))
+
+    proc = subprocess.run([wsl, "-d", distro, "--", "ps", "-p", "1", "-o", "comm="],
+                          capture_output=True, text=True, errors="replace")
+
+    if (proc.stdout or "").strip() != "systemd":
+        return None, ("%s does not run systemd as init; the sandbox needs it (add systemd=true to "
+                      "/etc/wsl.conf inside %s, then run: wsl --shutdown)" % (distro, distro))
+
+    return {"wsl": wsl, "distro": distro}, "%s (WSL %s)" % (distro, distros.get(distro))
+def fail_no_wsl(detail):
+    sc_console.fail("the WSL isolation is on but WSL is not usable: %s" % detail,
+         "Fix that first (see above), or turn isolation off with: scode -Setup -Isolation none")
+def wsl_is_mirrored(wsl, distro):
+    proc = wsl_run_script(wsl, distro, "ip addr show lo | grep -q 10.255.255.254", "mirror", as_root=False)
+    return proc.returncode == 0
+def ensure_wsl_packages(wsl, distro):
+    script = ("missing=''; for p in %s; do dpkg -s \"$p\" >/dev/null 2>&1 || missing=\"$missing $p\"; done; "
+              "if [ -n \"$missing\" ]; then export DEBIAN_FRONTEND=noninteractive; "
+              "%s fi; "
+              "for p in $missing; do dpkg -s \"$p\" >/dev/null 2>&1 || { echo \"still missing: $p\"; exit 1; }; done"
+              % (" ".join(WSL_HOST_PACKAGES),
+                 "" if sc_util.network_disabled() else "apt-get update -qq || true; apt-get install -y -qq $missing || true;"))
+    proc = wsl_run_script(wsl, distro, script, "packages")
+
+    if proc.returncode:
+        sc_console.fail("the WSL sandbox tools (systemd-container, debootstrap, python3) are not installed "
+             "in %s and could not be installed (%s)." % (distro, wsl_tail(proc) or "unknown error"),
+             "Install them by hand inside %s with: sudo apt install systemd-container debootstrap python3 "
+             "and run the script again." % distro)
+def wsl_rootfs_stamp(wsl, distro):
+    proc = wsl_run_script(wsl, distro, "cat '%s/.strata-stamp' 2>/dev/null || true" % sc_data.WSL_ROOTFS, "stamp")
+    return (proc.stdout or "").strip()
+def ensure_wsl_rootfs(wsl, distro, avx2):
+    version = sandbox_opencode_version()
+    stamp = "%s-%s" % (version, sc_data.SANDBOX_IMAGE_REVISION)
+
+    if wsl_rootfs_stamp(wsl, distro) == stamp:
+        sc_console.write_skip("WSL sandbox rootfs is already built (opencode %s)" % version)
+        return
+
+    sc_console.write_info("staging the linux OpenCode and ripgrep binaries for the WSL sandbox")
+
+    try:
+        build = stage_sandbox_binaries(version, avx2)
+    except Exception as exc:
+        sc_console.fail("the WSL sandbox inputs could not be prepared (%s)." % exc,
+             "Check network access and run the script again.")
+
+    stage = wsl_wslpath_quoted(build)
+    packages = " ".join(["ca-certificates", "wget", "socat"] + sc_data.SANDBOX_APT_PACKAGES)
+
+    script = (
+        "set -e\n"
+        "if [ \"$(cat '%(rootfs)s/.strata-stamp' 2>/dev/null || true)\" != \"%(stamp)s\" ]; then\n"
+        "  rm -rf '%(rootfs)s'\n"
+        "fi\n"
+        "if [ ! -x '%(rootfs)s/bin/sh' ]; then\n"
+        "  debootstrap --variant=minbase --include=socat,ca-certificates %(suite)s '%(rootfs)s' %(mirror)s\n"
+        "fi\n"
+        "export DEBIAN_FRONTEND=noninteractive\n"
+        "chroot '%(rootfs)s' apt-get update -qq\n"
+        "chroot '%(rootfs)s' apt-get install -y -qq --no-install-recommends %(packages)s\n"
+        "id=$(chroot '%(rootfs)s' id -u %(user)s 2>/dev/null || echo '')\n"
+        "if [ -z \"$id\" ]; then chroot '%(rootfs)s' useradd -m %(user)s; fi\n"
+        "cp '%(stage)s/opencode' '%(rootfs)s/usr/local/bin/opencode'\n"
+        "cp '%(stage)s/rg' '%(rootfs)s/usr/local/bin/rg'\n"
+        "chmod +x '%(rootfs)s/usr/local/bin/opencode' '%(rootfs)s/usr/local/bin/rg'\n"
+        "mkdir -p '%(home)s'\n"
+        "uid=$(chroot '%(rootfs)s' id -u %(user)s)\n"
+        "chown -R \"$uid:$uid\" '%(home)s'\n"
+        "echo '%(stamp)s' > '%(rootfs)s/.strata-stamp'\n"
+    ) % {"rootfs": sc_data.WSL_ROOTFS, "stamp": stamp, "suite": sc_data.WSL_DEBIAN_SUITE, "mirror": sc_data.WSL_DEBIAN_MIRROR,
+         "packages": packages, "user": sc_data.WSL_SANDBOX_USER, "stage": stage, "home": sc_data.WSL_HOME}
+
+    sc_util.require_network("building the WSL sandbox rootfs (Debian packages)")
+    sc_console.write_info("building the WSL sandbox rootfs in %s "
+               "(the first build downloads the debian base and the toolchain, so it can take a few minutes)"
+               % sc_data.WSL_ROOTFS)
+    proc = wsl_run_script(wsl, distro, script, "rootfs")
+
+    if proc.returncode:
+        sc_console.fail("the WSL sandbox rootfs build failed (%s)." % (wsl_tail(proc) or "unknown error"),
+             "Check network access inside %s (try: wsl -d %s) and run the script again." % (distro, distro))
+
+    sc_console.write_ok("WSL sandbox rootfs built (opencode %s)" % version)
+def wsl_push_runtime_files(wsl, distro):
+    relay_path = os.path.join(sc_paths.WSL_DIR, "relay.py")
+    sc_util.write_text_file(relay_path, sc_data.WSL_RELAY_PY)
+    launcher_path = os.path.join(sc_paths.WSL_DIR, "launcher.sh")
+    sc_util.write_text_file(launcher_path, sc_data.WSL_LAUNCHER_SH)
+    probe_path = os.path.join(sc_paths.WSL_DIR, "probe.sh")
+    sc_util.write_text_file(probe_path, sc_data.WSL_PROBE_SH)
+    wrapper = sc_data.WSL_NSPAWN_WRAPPER % {"rootfs": sc_data.WSL_ROOTFS, "relay": sc_data.WSL_RELAY_DIR,
+                                    "extras": sc_data.WSL_EXTRAS_PATH}
+    wrapper_path = os.path.join(sc_paths.WSL_DIR, "nspawn-wrapper.sh")
+    sc_util.write_text_file(wrapper_path, wrapper)
+
+    script = (
+        "set -e\n"
+        "mkdir -p '%(script_dir)s'\n"
+        "chmod 700 '%(script_dir)s'\n"
+        "tr -d '\\r' < '%(relay)s' > '%(script_dir)s/strata-wsl-relay.py'\n"
+        "tr -d '\\r' < '%(wrapper)s' > '%(nspawn)s'\n"
+        "chmod 700 '%(nspawn)s'\n"
+        "rm -f '%(extras)s'\n"
+        "mkdir -p '%(relay_dir)s'\n"
+        "mkdir -p '%(rootfs)s%(script_dir)s'\n"
+        "tr -d '\\r' < '%(launcher)s' > '%(rootfs)s%(launcher_in)s'\n"
+        "tr -d '\\r' < '%(probe)s' > '%(rootfs)s%(probe_in)s'\n"
+        "chmod +x '%(rootfs)s%(launcher_in)s' '%(rootfs)s%(probe_in)s'\n"
+        "uid=$(chroot '%(rootfs)s' id -u %(user)s)\n"
+        "mkdir -p '%(home)s'\n"
+        "chown \"$uid:$uid\" '%(home)s'\n"
+    ) % {"relay": wsl_wslpath_quoted(relay_path), "wrapper": wsl_wslpath_quoted(wrapper_path),
+         "nspawn": sc_data.WSL_NSPAWN_SCRIPT, "relay_dir": sc_data.WSL_RELAY_DIR, "script_dir": sc_data.WSL_SCRIPT_DIR,
+         "extras": sc_data.WSL_EXTRAS_PATH,
+         "launcher": wsl_wslpath_quoted(launcher_path), "probe": wsl_wslpath_quoted(probe_path),
+         "launcher_in": sc_data.WSL_LAUNCHER_PATH, "probe_in": sc_data.WSL_PROBE_PATH,
+         "rootfs": sc_data.WSL_ROOTFS, "user": sc_data.WSL_SANDBOX_USER, "home": sc_data.WSL_HOME}
+
+    proc = wsl_run_script(wsl, distro, script, "runtime")
+
+    if proc.returncode:
+        sc_console.fail("the WSL sandbox runtime files could not be prepared (%s)." % (wsl_tail(proc) or "unknown error"))
+def wsl_stop_relay(wsl, distro):
+    subprocess.run([wsl, "-d", distro, "-u", "root", "--", "systemctl", "stop", sc_data.WSL_RELAY_UNIT],
+                   capture_output=True, text=True, errors="replace")
+def wsl_relay_active(wsl, distro):
+    proc = subprocess.run([wsl, "-d", distro, "-u", "root", "--",
+                           "systemctl", "is-active", sc_data.WSL_RELAY_UNIT],
+                          capture_output=True, text=True, errors="replace")
+    return (proc.stdout or "").strip() == "active"
+def wsl_start_relay(wsl, distro, port):
+    wsl_stop_relay(wsl, distro)
+    proc = subprocess.run([wsl, "-d", distro, "-u", "root", "--",
+                           "systemd-run", "--collect", "--unit", sc_data.WSL_RELAY_UNIT,
+                           "python3", "%s/strata-wsl-relay.py" % sc_data.WSL_SCRIPT_DIR, sc_data.WSL_RELAY_DIR, str(port)],
+                          capture_output=True, text=True, errors="replace")
+
+    if proc.returncode:
+        sc_console.fail("the WSL model relay could not be started (%s)." % (wsl_tail(proc) or "unknown error"),
+             "Check that python3 is installed inside %s and run the script again." % distro)
+
+    wait = wsl_run_script(wsl, distro,
+                          "for i in $(seq 1 20); do [ -S '%s/relay.sock' ] && exit 0; sleep 0.5; done; exit 1"
+                          % sc_data.WSL_RELAY_DIR, "relaywait")
+
+    if wait.returncode:
+        wsl_stop_relay(wsl, distro)
+        sc_console.fail("the WSL model relay started but never created its socket in %s." % sc_data.WSL_RELAY_DIR,
+             "Run 'journalctl -u %s' inside %s to see why it stopped, then try again."
+             % (sc_data.WSL_RELAY_UNIT, distro))
+def wsl_nspawn_base(wsl, distro):
+    return [wsl, "-d", distro, "-u", "root", "--", "bash", sc_data.WSL_NSPAWN_SCRIPT]
+def wsl_models_reachable(wsl, distro, port):
+    probe = wsl_nspawn_base(wsl, distro) + [sc_data.WSL_PROBE_PATH, str(port)]
+    proc = subprocess.run(probe, capture_output=True, text=True, errors="replace")
+    return proc.returncode == 0
+def wsl_write_extras(wsl, distro, extras):
+    path = os.path.join(sc_paths.WSL_DIR, "extras.txt")
+    body = "".join("%s\n" % base64.b64encode(item.encode("utf-8")).decode("ascii") for item in extras)
+    sc_util.write_text_file(path, body)
+    script = "mkdir -p '%s'\nchmod 700 '%s'\ntr -d '\\r' < '%s' > '%s'\nchmod 600 '%s'\n" % (
+        sc_data.WSL_SCRIPT_DIR, sc_data.WSL_SCRIPT_DIR, wsl_wslpath_quoted(path), sc_data.WSL_EXTRAS_PATH, sc_data.WSL_EXTRAS_PATH
+    )
+    proc = wsl_run_script(wsl, distro, script, "extras")
+
+    if proc.returncode:
+        sc_console.fail("the WSL sandbox mount options could not be prepared (%s)." % (wsl_tail(proc) or "unknown error"))
+def run_opencode_wsl(handle, port, open_code_json):
+    wsl, distro = handle["wsl"], handle["distro"]
+
+    if sc_paths.IS_WINDOWS and sc_paths.PROJECT_DIR.startswith("\\\\"):
+        sc_console.fail("the WSL sandbox cannot mount the current folder: %s" % sc_paths.PROJECT_DIR,
+             "WSL cannot bind-mount network shares; cd to a local drive folder and run again.")
+
+    wsl_push_runtime_files(wsl, distro)
+
+    if wsl_relay_active(wsl, distro):
+        sc_console.fail("another sandboxed OpenCode is already running through the WSL relay.",
+             "Close that session's window first; WSL-sandboxed OpenCode instances share one relay.")
+
+    wsl_start_relay(wsl, distro, port)
+
+    try:
+        if not wsl_models_reachable(wsl, distro, port):
+            sc_console.fail("the WSL sandbox could not reach the Strata endpoint through the relay.",
+                 "the WSL sandbox needs mirrored networking so WSL shares the Windows loopback: put "
+                 "[wsl2] and networkingMode=mirrored into %USERPROFILE%\\.wslconfig, run wsl --shutdown, "
+                 "and try again (with NAT-mode WSL the Hyper-V firewall blocks WSL-to-Windows connections)")
+
+        mount = sandbox_mount_path(sc_paths.PROJECT_DIR)
+        sandbox_json = sandbox_config_content(open_code_json, "http://127.0.0.1", port)
+
+        no_proxy = "127.0.0.1,localhost"
+        extras = ["--bind=%s:%s" % (wsl_wslpath(sc_paths.PROJECT_DIR), mount),
+                  "--bind=%s:/home/sandbox" % sc_data.WSL_HOME]
+
+        for name, value in (("OPENCODE_CONFIG_CONTENT", sandbox_json),
+                            ("HTTP_PROXY", OFFLINE_PROXY_URL), ("HTTPS_PROXY", OFFLINE_PROXY_URL),
+                            ("http_proxy", OFFLINE_PROXY_URL), ("https_proxy", OFFLINE_PROXY_URL),
+                            ("NO_PROXY", no_proxy), ("no_proxy", no_proxy)):
+            extras.append("--setenv=%s=%s" % (name, value))
+
+        wsl_write_extras(wsl, distro, extras)
+
+        arguments = wsl_nspawn_base(wsl, distro) + [sc_data.WSL_LAUNCHER_PATH, str(port), mount]
+
+        sc_console.write_info("project folder mounted at %s (read-write)" % mount)
+        rc = subprocess.run(arguments).returncode
+
+        if rc:
+            sc_console.write_warn("the WSL container exited with code %d" % rc)
+    finally:
+        sc_console.reset_terminal_mouse()
+        wsl_stop_relay(wsl, distro)
+def strata_sandbox_image_tag(strata_version):
+    return "%s:%s-%s" % (sc_data.STRATA_SANDBOX_IMAGE, sc_util.sanitize_version_tag(strata_version) or "latest",
+                         sc_data.STRATA_SANDBOX_IMAGE_REVISION)
+def prune_old_strata_sandbox_images(tool, keep_tag):
+    rc, tags = sc_util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % sc_data.STRATA_SANDBOX_IMAGE,
+                                 "--format", "{{.Repository}}:{{.Tag}}"])
+
+    for old_tag in tags:
+        if old_tag and old_tag != keep_tag:
+            sc_util.run_native(tool, ["rmi", old_tag])
+def ensure_strata_sandbox_image(backend, tool, strata_version):
+    tag = strata_sandbox_image_tag(strata_version)
+
+    rc, _lines = sc_util.run_native(tool, ["image", "inspect", tag])
+
+    if rc == 0:
+        sc_console.write_skip("Strata sandbox image is already built (%s)" % tag)
+        prune_old_strata_sandbox_images(tool, tag)
+        return tag
+
+    loaded_tag = try_load_cached_image(tool, tag, "strata-sandbox.tar", ref_prefix=sc_data.STRATA_SANDBOX_IMAGE)
+    if loaded_tag:
+        sc_console.write_ok("loaded pre-built Strata sandbox image (%s)" % loaded_tag)
+        prune_old_strata_sandbox_images(tool, loaded_tag)
+        return loaded_tag
+
+    sc_util.require_network("building the Strata sandbox image %s (base image and Debian packages)" % tag)
+
+    build = os.path.join(sc_paths.SANDBOX_DIR, "strata-build")
+    os.makedirs(build, exist_ok=True)
+    sc_util.write_text_file(os.path.join(build, "Dockerfile"), sc_util.pinned_dockerfile(sc_data.STRATA_SANDBOX_DOCKERFILE))
+
+    sc_console.write_info("building the Strata sandbox image %s "
+               "(the first build downloads the debian base and Python runtime packages)" % tag)
+    proc = subprocess.run([tool, "build", "-t", tag, build],
+                          capture_output=True, text=True, errors="replace")
+
+    if proc.returncode:
+        tail = ((proc.stderr or "") + (proc.stdout or "")).strip().splitlines()[-4:]
+        sc_console.fail("the Strata sandbox image build failed (%s)." % " | ".join(tail),
+             "Check that %s is running and try again." % backend["hint"].split(";")[0].lower())
+
+    prune_old_strata_sandbox_images(tool, tag)
+    return tag
+def find_linux_strata_engine_dir(strata_root):
+    if not sc_paths.IS_WINDOWS:
+        native_dir = os.path.join(strata_root, "engine")
+        if os.path.isfile(os.path.join(native_dir, "strata")):
+            return native_dir
+
+    linux_dir = os.path.join(strata_root, "engine-linux")
+    if os.path.isfile(os.path.join(linux_dir, "strata")):
+        return linux_dir
+
+    feed_engine_dir = os.path.join(strata_root, "engine-feed", "engine")
+    if os.path.isdir(feed_engine_dir):
+        candidates = sorted(
+            glob.glob(os.path.join(feed_engine_dir, "*-linux-x86_64-*")),
+            key=lambda p: os.path.getmtime(p),
+            reverse=True,
+        )
+        for cand in candidates:
+            if os.path.isfile(os.path.join(cand, "strata")):
+                return cand
+
+    return None
+def ensure_linux_strata_engine(strata_root):
+    existing = find_linux_strata_engine_dir(strata_root)
+    if existing:
+        sc_console.write_skip("Linux Strata engine is ready (%s)" % existing)
+        return existing
+
+    python = sc_system.venv_python(strata_root)
+    if not os.path.isfile(python):
+        sc_console.fail("Strata Python environment was not found: %s" % python)
+
+    sc_util.require_network("fetching the Linux Strata engine from Strata's feed")
+    sc_console.write_info("fetching the Linux x86_64 Strata engine for container isolation from the signed feed")
+
+    fetch_script = (
+        "import os, shutil, sys\n"
+        "from pathlib import Path\n"
+        "sys.path.insert(0, %r)\n"
+        "from strata_cli import update_cmd\n"
+        "from strata_control import engine_component as ec, feed as feedmod, signing, updater\n"
+        "root = Path(%r)\n"
+        "store = root / 'engine-feed'\n"
+        "store.mkdir(parents=True, exist_ok=True)\n"
+        "state = updater.State(store)\n"
+        "hw = dict(updater.detect_hardware(os.environ))\n"
+        "hw['platform'] = 'linux-x86_64'\n"
+        "hw['backend'] = 'cuda'\n"
+        "trusted = signing.load_trusted_keys()\n"
+        "source = os.environ.get(update_cmd.ENV_FEED) or state.data.get('feed_source') or update_cmd.DEFAULT_FEED\n"
+        "ctx = updater.Context(components=store, source=source, trusted=trusted, hardware=hw, environ=dict(os.environ))\n"
+        "feed = updater.open_feed(ctx, state)\n"
+        "pkg, reasons = feedmod.select_engine([p for p in feed.engine], hw)\n"
+        "if pkg is None:\n"
+        "    raise SystemExit('no linux-x86_64 engine in feed: ' + '; '.join(reasons))\n"
+        "dest = store / 'engine' / updater.folder_name(pkg)\n"
+        "if not (dest / 'strata').is_file():\n"
+        "    archive = updater._download(ctx, 'engine', pkg.url, pkg.size, pkg.sha256, pkg.label, feed)\n"
+        "    stage_root, comp = updater.stage_engine(ctx, feed, pkg, archive)\n"
+        "    dest.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    if dest.exists():\n"
+        "        shutil.rmtree(dest, ignore_errors=True)\n"
+        "    shutil.move(str(comp.root), str(dest))\n"
+        "    shutil.rmtree(stage_root, ignore_errors=True)\n"
+        "print(str(dest))\n"
+    ) % (strata_root, strata_root)
+
+    proc = subprocess.run([python, "-c", fetch_script],
+                          cwd=strata_root, capture_output=True, text=True, errors="replace")
+
+    if proc.returncode != 0:
+        detail = ((proc.stderr or "") + (proc.stdout or "")).strip().splitlines()[-3:]
+        sc_console.fail("could not acquire the Linux Strata engine for container isolation (%s)."
+             % (" | ".join(detail) if detail else "unknown error"),
+             "Check network access or switch Strata isolation to none with: scode -Setup -StrataIsolation none")
+
+    engine_dir = find_linux_strata_engine_dir(strata_root)
+    if not engine_dir:
+        sc_console.fail("the Linux Strata engine download completed, but the 'strata' binary was not found.")
+
+    sc_console.write_ok("Linux Strata engine ready: %s" % engine_dir)
+    return engine_dir
+def _norm_host_path(path_value):
+    return os.path.normcase(os.path.abspath(path_value))
+def _is_under_dir(child, parent):
+    norm_child = _norm_host_path(child)
+    norm_parent = _norm_host_path(parent)
+    if norm_child == norm_parent:
+        return True
+    prefix = norm_parent.rstrip("\\/") + os.sep
+    return norm_child.startswith(prefix)
+def _rel_posix_path(child, parent):
+    rel = os.path.relpath(os.path.abspath(child), os.path.abspath(parent))
+    return rel.replace("\\", "/")
+STRATA_CONFIG_PATH_FLAGS = frozenset((
+    "--native", "--pack", "--ple-gguf", "--native-dense-gguf",
+    "--embd-gguf", "--expert-profile", "--mtp", "--model", "--tokenizer",
+))
+def prepare_isolated_strata_config(strata_root, tag, strata_config, engine_dir, runtime_dir, log_in_container):
+    os.makedirs(runtime_dir, exist_ok=True)
+
+    cfg_cwd = strata_config.get("cwd") or strata_root
+    extra_dirs = []
+
+    def _resolve_candidate(candidate, is_known_path=False):
+        if not candidate or not isinstance(candidate, str):
+            return None
+        expanded = os.path.expanduser(candidate)
+        if os.path.isabs(expanded):
+            return os.path.abspath(expanded) if os.path.exists(expanded) else None
+        if not is_known_path:
+            return None
+        rel_resolved = os.path.abspath(os.path.join(cfg_cwd, expanded))
+        return rel_resolved if os.path.exists(rel_resolved) else None
+
+    def _register_dir(abs_cand):
+        if _is_under_dir(abs_cand, strata_root) or _is_under_dir(abs_cand, engine_dir):
+            return
+        mount_root = abs_cand if os.path.isdir(abs_cand) else os.path.dirname(abs_cand)
+        for existing_root in extra_dirs:
+            if _is_under_dir(mount_root, existing_root):
+                return
+        retained = [r for r in extra_dirs if not _is_under_dir(r, mount_root)]
+        extra_dirs[:] = retained + [mount_root]
+
+    def _map_path(candidate, is_known_path=False):
+        abs_cand = _resolve_candidate(candidate, is_known_path=is_known_path)
+        if not abs_cand:
+            return candidate
+        if _is_under_dir(abs_cand, strata_root):
+            rel = _rel_posix_path(abs_cand, strata_root)
+            return "/strata" if rel == "." else "/strata/" + rel
+        if _is_under_dir(abs_cand, engine_dir):
+            rel = _rel_posix_path(abs_cand, engine_dir)
+            return "/strata-engine" if rel == "." else "/strata-engine/" + rel
+
+        for idx, existing_root in enumerate(extra_dirs):
+            if _is_under_dir(abs_cand, existing_root):
+                rel = _rel_posix_path(abs_cand, existing_root)
+                base = "/strata-models-%d" % idx
+                return base if rel == "." else base + "/" + rel
+
+        _register_dir(abs_cand)
+        for idx, existing_root in enumerate(extra_dirs):
+            if _is_under_dir(abs_cand, existing_root):
+                rel = _rel_posix_path(abs_cand, existing_root)
+                base = "/strata-models-%d" % idx
+                return base if rel == "." else base + "/" + rel
+        return candidate
+
+    # First pass to find canonical parent directories for external paths
+    raw_args = list(strata_config.get("args") or [])
+    raw_tokenizer = strata_config.get("tokenizer")
+    if isinstance(raw_tokenizer, str) and raw_tokenizer:
+        cand = _resolve_candidate(raw_tokenizer, is_known_path=True)
+        if cand:
+            _register_dir(cand)
+
+    for idx, item in enumerate(raw_args):
+        if not isinstance(item, str):
+            continue
+        prev = str(raw_args[idx - 1]) if idx > 0 else ""
+        is_flag_val = prev in STRATA_CONFIG_PATH_FLAGS
+        cand = _resolve_candidate(item, is_known_path=is_flag_val)
+        if cand:
+            _register_dir(cand)
+
+    # Re-map with consolidated extra_dirs
+    rewritten = dict(strata_config)
+    rewritten["exe"] = "/strata-engine/strata"
+    rewritten["cwd"] = "/strata"
+    rewritten["lib_dirs"] = ["/strata-engine"]
+    rewritten["log"] = log_in_container
+
+    if isinstance(raw_tokenizer, str) and raw_tokenizer:
+        rewritten["tokenizer"] = _map_path(raw_tokenizer, is_known_path=True)
+
+    mapped_args = []
+    for idx, item in enumerate(raw_args):
+        prev = str(raw_args[idx - 1]) if idx > 0 else ""
+        is_flag_val = prev in STRATA_CONFIG_PATH_FLAGS
+        mapped_args.append(_map_path(item, is_known_path=is_flag_val) if isinstance(item, str) else item)
+    rewritten["args"] = mapped_args
+
+    config_filename = "strata-%s-isolated.json" % tag
+    host_config_path = os.path.join(runtime_dir, config_filename)
+    sc_util.write_text_file(host_config_path, json.dumps(rewritten, indent=2))
+
+    mounts = [
+        (os.path.abspath(strata_root), "/strata", True),
+        (os.path.abspath(engine_dir), "/strata-engine", True),
+        (os.path.abspath(runtime_dir), "/strata-run", False),
+    ]
+    for idx, host_dir in enumerate(extra_dirs):
+        mounts.append((host_dir, "/strata-models-%d" % idx, True))
+
+    return "/strata-run/" + config_filename, mounts
+def start_strata_host_relay(tool, port):
+    sc_util.run_native(tool, ["rm", "-f", sc_data.STRATA_SANDBOX_HOST_RELAY])
+
+    rc, _lines = sc_util.run_native(tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
+    if rc != 0:
+        try_load_cached_image(tool, sc_data.SANDBOX_RELAY_IMAGE, "sandbox-relay.tar")
+
+    sc_util.ensure_pinned_image(tool, sc_data.SANDBOX_RELAY_IMAGE)
+
+    rc, _lines = sc_util.run_native(tool, [
+        "run", "-d", "--rm", "--name", sc_data.STRATA_SANDBOX_HOST_RELAY,
+        "-p", "127.0.0.1:%d:%d" % (port, port),
+        sc_data.SANDBOX_RELAY_IMAGE,
+        "tcp-listen:%d,fork,reuseaddr" % port,
+        "tcp-connect:%s:%d" % (sc_data.STRATA_SANDBOX_CONTAINER, port),
+    ])
+
+    if rc != 0:
+        return False
+
+    rc, _lines = sc_util.run_native(tool, ["network", "connect", sc_data.SANDBOX_NETWORK, sc_data.STRATA_SANDBOX_HOST_RELAY])
+
+    if rc != 0:
+        sc_util.run_native(tool, ["rm", "-f", sc_data.STRATA_SANDBOX_HOST_RELAY])
+        return False
+
+    return True
+def start_strata_container_server(backend_name, image_tag, strata_root, tag, strata_config, port, server_log,
+                                  api_key=None):
+    backend = CONTAINER_BACKENDS[backend_name]
+    tool, detail = container_ready(backend)
+
+    if not tool:
+        fail_no_container(backend, detail)
+
+    stop_strata_containers()
+
+    engine_dir = ensure_linux_strata_engine(strata_root)
+    runtime_dir = os.path.join(sc_paths.SANDBOX_DIR, "strata-run")
+    container_cfg_path, mounts = prepare_isolated_strata_config(
+        strata_root, tag, strata_config, engine_dir, runtime_dir, "/strata-run/engine.log"
+    )
+
+    allowed_hosts = "%s,%s,%s,host.docker.internal,localhost,127.0.0.1" % (
+        sc_data.STRATA_SANDBOX_CONTAINER, sc_data.STRATA_SANDBOX_HOST_RELAY, sc_data.SANDBOX_RELAY
+    )
+
+    arguments = [
+        tool, "run", "--rm", "--name", sc_data.STRATA_SANDBOX_CONTAINER,
+        "--network", sc_data.SANDBOX_NETWORK,
+        "--hostname", sc_data.STRATA_SANDBOX_CONTAINER,
+        "--gpus", "all",
+        "--shm-size", "16g",
+        "-e", "STRATA_ALLOWED_HOSTS=" + allowed_hosts,
+    ]
+
+    container_env = dict(os.environ)
+
+    if api_key:
+        # "-e NAME" with no value copies it from this process's environment: the key stays off the command line
+        container_env["STRATA_API_KEY"] = api_key
+        arguments += ["-e", "STRATA_API_KEY"]
+
+    for host_path, container_path, read_only in mounts:
+        spec = "%s:%s%s" % (host_path, container_path, ":ro" if read_only else "")
+        arguments += ["-v", spec]
+
+    arguments += [
+        image_tag,
+        "sh", "-c",
+        "cp /strata-engine/strata /tmp/strata && chmod +x /tmp/strata && "
+        "if [ -f /strata-engine/strata-vision ]; then cp /strata-engine/strata-vision /tmp/strata-vision && chmod +x /tmp/strata-vision; fi && "
+        "sed 's|\"/strata-engine/strata\"|\"/tmp/strata\"|g' \"$1\" > /tmp/strata-config.json && "
+        "export LD_LIBRARY_PATH=/strata-engine:${LD_LIBRARY_PATH:-} && "
+        "exec python3 /strata/serve/server.py --engine strata --config /tmp/strata-config.json --port \"$2\" --host 0.0.0.0",
+        "strata-container-init",
+        container_cfg_path,
+        str(port),
+    ]
+
+    popen_kwargs = {}
+    if sc_paths.IS_WINDOWS:
+        flags = 0
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            flags |= subprocess.CREATE_NO_WINDOW
+        if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+            flags |= subprocess.CREATE_NEW_PROCESS_GROUP
+        popen_kwargs["creationflags"] = flags
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    log_handle = open(server_log, "wb")
+    try:
+        server_process = subprocess.Popen(
+            arguments,
+            cwd=strata_root,
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            env=container_env,
+            **popen_kwargs
+        )
+    finally:
+        log_handle.close()
+
+    # Wait briefly for the container to be created so the host relay can resolve it on sc_data.SANDBOX_NETWORK
+    for _ in range(30):
+        if server_process.poll() is not None:
+            break
+        rc, ids = sc_util.run_native(tool, ["ps", "-q", "--filter", "name=^%s$" % sc_data.STRATA_SANDBOX_CONTAINER])
+        if rc == 0 and ids:
+            break
+        time.sleep(0.5)
+
+    if not start_strata_host_relay(tool, port):
+        stop_strata_containers()
+        sc_console.fail("could not start the Strata container host relay (%s) on port %d."
+             % (sc_data.STRATA_SANDBOX_HOST_RELAY, port),
+             "Check that port %d is free and %s can run %s."
+             % (port, backend["label"], sc_data.SANDBOX_RELAY_IMAGE))
+
+    return server_process
+def ensure_wsl_strata_rootfs(wsl, distro, avx2):
+    ensure_wsl_rootfs(wsl, distro, avx2)
+
+    check = wsl_run_script(
+        wsl, distro,
+        "chroot '%s' python3 -c 'import numpy, jinja2, regex, yaml, tqdm, requests, PIL, psutil, certifi, urllib3' >/dev/null 2>&1"
+        % sc_data.WSL_ROOTFS,
+        "strata-deps-check",
+    )
+    if check.returncode == 0:
+        sc_console.write_skip("WSL Strata Python runtime packages are already installed in the rootfs")
+        return
+
+    sc_util.require_network("installing Strata's Python packages in the WSL sandbox rootfs")
+    sc_console.write_info("installing Python runtime packages for Strata inside the WSL sandbox rootfs")
+    install_script = (
+        "set -e\n"
+        "chroot '%(rootfs)s' apt-get update\n"
+        "chroot '%(rootfs)s' env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "
+        "python3 python3-numpy python3-jinja2 python3-regex python3-yaml python3-tqdm "
+        "python3-requests python3-pil python3-psutil python3-markupsafe python3-certifi "
+        "python3-urllib3 python3-idna python3-charset-normalizer libgomp1 libatomic1 libnuma1 zlib1g socat\n"
+    ) % {"rootfs": sc_data.WSL_ROOTFS}
+
+    proc = wsl_run_script(wsl, distro, install_script, "strata-deps-install")
+    if proc.returncode:
+        sc_console.fail("could not install Strata Python dependencies inside the WSL rootfs (%s)."
+             % (wsl_tail(proc) or "unknown error"),
+             "Check network access inside %s and run the script again." % distro)
+
+    sc_console.write_ok("WSL Strata runtime packages installed in the sandbox rootfs")
+def wsl_push_strata_runtime_files(wsl, distro, extras):
+    os.makedirs(sc_paths.WSL_DIR, exist_ok=True)
+    rev_relay_path = os.path.join(sc_paths.WSL_DIR, "strata-reverse-relay.py")
+    sc_util.write_text_file(rev_relay_path, sc_data.WSL_STRATA_REVERSE_RELAY_PY)
+
+    strata_launcher_path = os.path.join(sc_paths.WSL_DIR, "launch-strata.sh")
+    sc_util.write_text_file(strata_launcher_path, sc_data.WSL_STRATA_LAUNCHER_SH)
+
+    nspawn_wrapper = (
+        "#!/bin/bash\n"
+        "set -e\n"
+        "export SYSTEMD_NSPAWN_UNIFIED_HIERARCHY=1\n"
+        "extra=()\n"
+        "if [ -f '%(extras)s' ]; then\n"
+        "    while IFS= read -r line; do\n"
+        "        [ -n \"$line\" ] && extra+=(\"$(printf '%%s' \"$line\" | base64 -d)\")\n"
+        "    done < '%(extras)s'\n"
+        "fi\n"
+        "for dev in /dev/dxg /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia0 /dev/nvidia1; do\n"
+        "    [ -e \"$dev\" ] && extra+=(\"--bind=$dev\")\n"
+        "done\n"
+        "[ -d /usr/lib/wsl ] && extra+=(\"--bind-ro=/usr/lib/wsl:/usr/lib/wsl\")\n"
+        "exec systemd-nspawn --quiet --directory=%(rootfs)s --machine=%(machine)s "
+        "--register=no --private-network --bind=%(relay)s:%(relay)s \"${extra[@]}\" \"$@\"\n"
+    ) % {
+        "rootfs": sc_data.WSL_ROOTFS,
+        "machine": sc_data.WSL_STRATA_MACHINE,
+        "relay": sc_data.WSL_RELAY_DIR,
+        "extras": sc_data.WSL_STRATA_EXTRAS_PATH,
+    }
+    wrapper_path = os.path.join(sc_paths.WSL_DIR, "strata-nspawn-wrapper.sh")
+    sc_util.write_text_file(wrapper_path, nspawn_wrapper)
+
+    extras_path = os.path.join(sc_paths.WSL_DIR, "strata-extras.txt")
+    extras_body = "".join("%s\n" % base64.b64encode(item.encode("utf-8")).decode("ascii") for item in extras)
+    sc_util.write_text_file(extras_path, extras_body)
+
+    script = (
+        "set -e\n"
+        "mkdir -p '%(script_dir)s'\n"
+        "chmod 700 '%(script_dir)s'\n"
+        "tr -d '\\r' < '%(rev_relay)s' > '%(script_dir)s/strata-wsl-strata-relay.py'\n"
+        "tr -d '\\r' < '%(wrapper)s' > '%(nspawn)s'\n"
+        "chmod 700 '%(nspawn)s'\n"
+        "tr -d '\\r' < '%(extras_src)s' > '%(extras_dst)s'\n"
+        "chmod 600 '%(extras_dst)s'\n"
+        "mkdir -p '%(relay_dir)s'\n"
+        "mkdir -p '%(rootfs)s%(script_dir)s'\n"
+        "tr -d '\\r' < '%(launcher)s' > '%(rootfs)s%(launcher_in)s'\n"
+        "chmod +x '%(rootfs)s%(launcher_in)s'\n"
+    ) % {
+        "rev_relay": wsl_wslpath_quoted(rev_relay_path),
+        "wrapper": wsl_wslpath_quoted(wrapper_path),
+        "nspawn": sc_data.WSL_STRATA_NSPAWN_SCRIPT,
+        "extras_src": wsl_wslpath_quoted(extras_path),
+        "extras_dst": sc_data.WSL_STRATA_EXTRAS_PATH,
+        "relay_dir": sc_data.WSL_RELAY_DIR,
+        "rootfs": sc_data.WSL_ROOTFS,
+        "script_dir": sc_data.WSL_SCRIPT_DIR,
+        "launcher": wsl_wslpath_quoted(strata_launcher_path),
+        "launcher_in": sc_data.WSL_STRATA_LAUNCHER_PATH,
+    }
+
+    proc = wsl_run_script(wsl, distro, script, "strata-runtime")
+    if proc.returncode:
+        sc_console.fail("the WSL Strata sandbox runtime files could not be prepared (%s)."
+             % (wsl_tail(proc) or "unknown error"))
+def wsl_stop_strata_relay(wsl, distro):
+    subprocess.run([wsl, "-d", distro, "-u", "root", "--", "systemctl", "stop", sc_data.WSL_STRATA_RELAY_UNIT],
+                   capture_output=True, text=True, errors="replace")
+def wsl_start_strata_relay(wsl, distro, port):
+    wsl_stop_strata_relay(wsl, distro)
+    proc = subprocess.run([
+        wsl, "-d", distro, "-u", "root", "--",
+        "systemd-run", "--collect", "--unit", sc_data.WSL_STRATA_RELAY_UNIT,
+        "python3", "%s/strata-wsl-strata-relay.py" % sc_data.WSL_SCRIPT_DIR, sc_data.WSL_RELAY_DIR, str(port),
+    ], capture_output=True, text=True, errors="replace")
+
+    if proc.returncode:
+        sc_console.fail("the WSL Strata reverse relay could not be started (%s)." % (wsl_tail(proc) or "unknown error"),
+             "Check that port %d is free inside WSL (%s) and run the script again." % (port, distro))
+def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, server_log, api_key=None):
+    wsl, distro = handle["wsl"], handle["distro"]
+
+    stop_strata_wsl()
+
+    engine_dir = ensure_linux_strata_engine(strata_root)
+    runtime_dir = os.path.join(sc_paths.WSL_DIR, "strata-run")
+    container_cfg_path, mounts = prepare_isolated_strata_config(
+        strata_root, tag, strata_config, engine_dir, runtime_dir, "/strata-run/engine.log"
+    )
+
+    stage_engine_script = (
+        "set -e\n"
+        "mkdir -p '%(rootfs)s/strata-engine-bin'\n"
+        "cp -f '%(eng)s/'* '%(rootfs)s/strata-engine-bin/' 2>/dev/null || true\n"
+        "chmod +x '%(rootfs)s/strata-engine-bin/strata' 2>/dev/null || true\n"
+        "[ -f '%(rootfs)s/strata-engine-bin/strata-vision' ] && chmod +x '%(rootfs)s/strata-engine-bin/strata-vision' || true\n"
+    ) % {"rootfs": sc_data.WSL_ROOTFS, "eng": wsl_wslpath_quoted(engine_dir)}
+    proc = wsl_run_script(wsl, distro, stage_engine_script, "stage-strata-engine")
+    if proc.returncode:
+        sc_console.fail("could not stage the Linux Strata engine into the WSL sandbox (%s)."
+             % (wsl_tail(proc) or "unknown error"))
+
+    # Point exe and lib_dirs to /strata-engine-bin inside rootfs so bind-mounted drvfs noexec/chmod never blocks execution
+    rewritten_path = os.path.join(runtime_dir, "strata-%s-isolated.json" % tag)
+    rewritten_cfg = sc_util.read_json(rewritten_path) or {}
+    rewritten_cfg["exe"] = "/strata-engine-bin/strata"
+    rewritten_cfg["lib_dirs"] = ["/strata-engine-bin", "/usr/lib/wsl/lib"]
+
+    if api_key:
+        # the server reads "api_key" from its config; wsl.exe and nspawn command lines never carry it
+        rewritten_cfg["api_key"] = api_key
+    else:
+        rewritten_cfg.pop("api_key", None)
+
+    sc_util.write_text_file(rewritten_path, json.dumps(rewritten_cfg, indent=2))
+
+    if api_key:
+        ok, detail = sc_util.load_integrity().restrict_to_owner(rewritten_path)
+        if not ok:
+            sc_console.write_warn("could not limit %s to this user (%s)" % (rewritten_path, detail))
+
+    extras = [
+        "--setenv=LD_LIBRARY_PATH=/strata-engine-bin:/usr/lib/wsl/lib",
+        "--setenv=PATH=/usr/lib/wsl/lib:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "--setenv=STRATA_ALLOWED_HOSTS=localhost,127.0.0.1,host.docker.internal,%s" % sc_data.SANDBOX_RELAY,
+    ]
+    for host_path, container_path, read_only in mounts:
+        if container_path == "/strata-engine":
+            continue
+        flag = "--bind-ro" if read_only else "--bind"
+        extras.append("%s=%s:%s" % (flag, wsl_wslpath(host_path), container_path))
+
+    wsl_push_strata_runtime_files(wsl, distro, extras)
+    wsl_start_strata_relay(wsl, distro, port)
+
+    popen_kwargs = {}
+    if sc_paths.IS_WINDOWS:
+        flags = 0
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):
+            flags |= subprocess.CREATE_NO_WINDOW
+        if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+            flags |= subprocess.CREATE_NEW_PROCESS_GROUP
+        popen_kwargs["creationflags"] = flags
+    else:
+        popen_kwargs["start_new_session"] = True
+
+    log_handle = open(server_log, "wb")
+    try:
+        server_process = subprocess.Popen(
+            [wsl, "-d", distro, "-u", "root", "--",
+             "systemd-run", "--wait", "--pipe", "--collect", "--unit", sc_data.WSL_STRATA_UNIT,
+             "bash", sc_data.WSL_STRATA_NSPAWN_SCRIPT, sc_data.WSL_STRATA_LAUNCHER_PATH, str(port), container_cfg_path],
+            cwd=strata_root,
+            stdin=subprocess.DEVNULL,
+            stdout=log_handle,
+            stderr=subprocess.STDOUT,
+            **popen_kwargs
+        )
+    finally:
+        log_handle.close()
+
+    return server_process

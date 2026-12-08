@@ -32,9 +32,12 @@ installer bundle - burn it to a DVD and reconstitute everything on a machine wit
    and the install follows directly. Either way, open a new shell window afterwards if you added
    the `scode` shortcut, and run `scode` to start using it.
 
-The repo is three scripts that must stay in the same folder: `strata-coder.py` (the command
+The repo is three scripts that must stay in the same folder — `strata-coder.py` (the command
 itself), `setup.py` (the setup menu, its GUI, and all the menu text), and `status.py` (the status
-dashboard and its GUI).
+dashboard and its GUI) — plus the `sc_*.py` companion modules `strata-coder.py` imports
+(`sc_data.py`, `sc_console.py`, `sc_paths.py`, `sc_util.py`, `sc_server.py`, `sc_system.py`,
+`sc_sandbox.py`, `sc_cli.py`, `sc_install.py`, `sc_offline.py`). Keep every file in one folder;
+do not move the companions into a subfolder.
 
 ## Daily use
 
@@ -276,7 +279,8 @@ downloaded instead, so this build machine needs network but the offline target d
 
 The output folder (`-Dest`, default `Documents\strata-offline-bundle`) ends up holding one
 `offline-bundle.zip` — everything except the models: the complete Strata install (its engine, venv and
-model config), OpenCode, ripgrep, `setup.json`, Strata's `settings.json`, and the three scripts — plus
+model config), OpenCode, ripgrep, `setup.json`, Strata's `settings.json`, and the scripts
+(including every `sc_*.py` companion) — plus
 the chosen model folders copied **loose** beside the zip (too big to zip), a `models` folder that is
 kept even when empty (drop GGUF folders you copied off by hand into it), `reconstruct.py`, and
 `README-offline.txt`. When no models were chosen the run says so: without models anywhere the offline

@@ -1,0 +1,773 @@
+# machine probing (CPU/RAM/disk/GPU), model variant policy, GGUF metadata,
+# and installation discovery for strata-coder
+
+import ctypes
+import fnmatch
+import io
+import glob
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import time
+import sys
+
+import sc_console
+import sc_data
+import sc_paths
+import sc_util
+
+if sys.platform == "win32":
+    import winreg
+
+def grade_variant(variant, ram_gb):
+    """('green' | 'yellow' | 'red', the reason) for this PC's RAM: green runs at full speed,
+    yellow runs with a cost, red will not run."""
+    if ram_gb < variant["min_ram_gb"]:
+        return "red", "not enough RAM on this PC"
+
+    if variant.get("experimental"):
+        return "yellow", "experimental"
+
+    if variant.get("budget") and ram_gb < sc_data.SSD_BUDGET_RAM_GB:
+        return "yellow", "part of the experts are read from the SSD (slower)"
+
+    if ram_gb < variant["min_ram_gb"] + sc_data.TIGHT_HEADROOM_GB:
+        return "yellow", "tight on this PC"
+
+    return "green", ""
+def pick_best_variant(candidates, ram_gb):
+    """The best variant this PC can run: the highest quality one that fits without a warning;
+    when every fitting variant carries a warning, the first fitting one in list order."""
+    fitting = [c for c in candidates if ram_gb >= c["min_ram_gb"]]
+
+    if not fitting:
+        return None
+
+    comfortable = [c for c in fitting if grade_variant(c, ram_gb)[0] == "green"]
+
+    if comfortable:
+        return max(comfortable, key=lambda c: c["quality"])
+
+    return fitting[0]
+def variants_for(family, model):
+    return [v for v in sc_data.VARIANTS
+            if (not family or v["family"] == family)
+            and (not model or v["model"] == model.upper())]
+def pick_variant_default(family, model, saved, ram_gb):
+    """The variant the -Family/-Model overrides point at, else the saved setup.json pair,
+    else None: the caller picks its own final fallback."""
+    if family or model:
+        candidates = variants_for(family, model)
+
+        if candidates:
+            return pick_best_variant(candidates, ram_gb) or candidates[0]
+
+    if saved and saved.get("family") and saved.get("model"):
+        return next(
+            (v for v in sc_data.VARIANTS
+             if v["family"] == saved["family"] and v["model"] == saved["model"]),
+            None)
+
+    return None
+def get_free_gb(path):
+    usage = shutil.disk_usage(sc_util.existing_ancestor(path))
+    return round(usage.free / (1024 ** 3), 1)
+def get_folder_gb(path):
+    if not os.path.isdir(path):
+        return 0
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return round(total / (1024 ** 3), 1)
+def get_candidates(family_filter, model_filter):
+    candidates = variants_for(family_filter, model_filter)
+
+    if not candidates:
+        known = ", ".join("%s/%s" % (v["family"], v["model"]) for v in sc_data.VARIANTS)
+        sc_console.fail("no model variant matches -Family '%s' -Model '%s'" % (family_filter, model_filter),
+             "Choose one of: " + known)
+
+    return candidates
+def find_strata_roots():
+    """Installed Strata roots on this machine, newest first (must hold setup.py)."""
+    roots = []
+    state_json = sc_util.read_json(sc_paths.STATE_PATH)
+
+    if state_json and state_json.get("StrataRoot"):
+        roots.append(state_json["StrataRoot"])
+
+    if os.path.isdir(sc_paths.APP_DIR):
+        roots.extend(sorted((d for d in glob.glob(os.path.join(sc_paths.APP_DIR, "strata*"))
+                             if os.path.isdir(d) and d != sc_paths.UNPACK_DIR),
+                            key=os.path.getmtime, reverse=True))
+
+    settings = sc_util.read_json(sc_paths.STRATA_SETTINGS_PATH)
+
+    if settings and settings.get("installs"):
+        roots.extend(settings["installs"])
+
+    seen = set()
+    found = []
+
+    for root in roots:
+        if root and os.path.isfile(os.path.join(root, "setup.py")) and root not in seen:
+            seen.add(root)
+            found.append(root)
+
+    return found
+def variant_tag(variant):
+    tag = (variant["model"] if variant["family"] == "qwen"
+           else "%s-%s" % (variant["family"], variant["model"]))
+    return tag.lower()
+def variant_present(variant, data_dir=None, saved=None):
+    """True when this variant is already configured in Strata or its GGUF shards are on disk."""
+    tag = variant_tag(variant)
+
+    for root in find_strata_roots():
+        if test_strata_config(root, tag):
+            config = sc_util.read_json(os.path.join(root, "strata-%s.json" % tag))
+            native = get_config_arg_value(config, "--native") if config else None
+
+            if not native or os.path.isfile(native):
+                return True
+
+    shard_filter = model_shard_filter(variant["model"], True)
+    any_shard_filter = model_shard_filter(variant["model"], False)
+
+    hf_cache = (os.environ.get("HF_HUB_CACHE")
+                or (os.path.join(os.environ["HF_HOME"], "hub")
+                    if os.environ.get("HF_HOME") else None)
+                or os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub"))
+
+    repo = variant.get("repo")
+
+    if repo:
+        snapshots_dir = os.path.join(hf_cache, "models--" + repo.replace("/", "--"), "snapshots")
+
+        if os.path.isdir(snapshots_dir):
+            for snap in glob.glob(os.path.join(snapshots_dir, "*")):
+                for candidate in (snap, os.path.join(snap, variant["model"])):
+                    if (os.path.isdir(candidate)
+                            and count_matching(candidate, shard_filter) >= 1
+                            and count_matching(candidate, any_shard_filter) >= 2):
+                        return True
+
+    if saved is None:
+        saved = sc_util.read_json(sc_paths.SETUP_PATH) or {}
+
+    search_dirs = []
+
+    for candidate in (data_dir,
+                      sc_util.default_model_folder(saved),
+                      (sc_util.read_json(sc_paths.STRATA_SETTINGS_PATH) or {}).get("data_dir")):
+        if candidate and os.path.isdir(candidate):
+            norm = os.path.normpath(os.path.expanduser(candidate))
+
+            if norm not in search_dirs:
+                search_dirs.append(norm)
+
+    is_swift = variant.get("family") == "swift"
+
+    for root in search_dirs:
+        for current, _dirs, files in os.walk(root):
+            if not any(fnmatch.fnmatch(name, shard_filter) for name in files):
+                continue
+
+            if count_matching(current, any_shard_filter) < 2:
+                continue
+
+            rel_path = os.path.relpath(current, root).lower()
+
+            if ("swift" in rel_path) == is_swift:
+                return True
+
+    return False
+def find_local_models(saved):
+    """[(display name, folder path, size GB)] for model folders on this machine:
+    the model folder plus Strata's last data_dir; any folder holding .gguf files
+    counts as one model, subfolders under a recorded folder are part of its copy."""
+    roots = []
+
+    for candidate in (sc_util.default_model_folder(saved),
+                      (sc_util.read_json(sc_paths.STRATA_SETTINGS_PATH) or {}).get("data_dir")):
+        if candidate and os.path.isdir(candidate):
+            candidate = os.path.normpath(candidate)
+
+            if candidate not in roots:
+                roots.append(candidate)
+
+    folders = []
+
+    for root in roots:
+        for current, _dirs, files in os.walk(root):
+            if not any(name.lower().endswith(".gguf") for name in files):
+                continue
+
+            path = os.path.normpath(current)
+
+            if path in [recorded[1] for recorded in folders]:
+                continue
+
+            if any(path.startswith(recorded[1] + os.sep) for recorded in folders):
+                continue
+
+            folders.append((os.path.basename(path), path, get_folder_gb(path)))
+
+    names = {}
+    result = []
+
+    for name, path, gb in folders:
+        display = name
+        copy = 2
+
+        while display in names:
+            display = "%s (%d)" % (name, copy)
+            copy += 1
+
+        names[display] = path
+        result.append((display, path, gb))
+
+    return result
+SMART_APP_CONTROL_HINT = (
+    "Strata's engine (strata.exe) is not code-signed, so Smart App Control blocks it. "
+    "Turn it off in Windows Security > App & browser control > Smart App Control settings, "
+    "then run this script again."
+)
+def get_smart_app_control_state():
+    if not sc_paths.IS_WINDOWS:
+        return None
+    try:
+        key = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE,
+                             r"SYSTEM\CurrentControlSet\Control\CI\Policy")
+        try:
+            value, _ = winreg.QueryValueEx(key, "VerifiedAndReputablePolicyState")
+        finally:
+            winreg.CloseKey(key)
+        return {0: "off", 1: "on", 2: "evaluation"}.get(int(value))
+    except (OSError, TypeError, ValueError):
+        return None
+def get_smart_app_control_blocks(since_epoch):
+    if not sc_paths.IS_WINDOWS:
+        return []
+
+    tail = re.sub(r"^[A-Za-z]:", "", sc_paths.APP_DIR).rstrip("\\/").replace("\\", "/")
+    if not tail or tail == "/":
+        return []
+
+    script = (
+        "Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-CodeIntegrity/Operational';"
+        "Id=3077;StartTime=%s} -ErrorAction SilentlyContinue | "
+        "ForEach-Object { ($_.Message -replace '\\r?\\n',' ') }"
+        % ("[datetime]::FromFileTimeUtc(%d)" % int(since_epoch * 10000000 + 116444736000000000))
+    )
+
+    try:
+        proc = subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, errors="replace",
+        )
+        lines = (proc.stdout or "").splitlines()
+    except Exception:
+        return []
+
+    blocks = []
+    for line in lines:
+        match = re.search(r"attempted to load (.+?) that did not meet", line)
+        if not match:
+            continue
+        file_path = match.group(1).replace("\\", "/")
+        index = file_path.lower().find(tail.lower())
+        if index >= 0:
+            remainder = file_path[index + len(tail):].strip("/")
+            candidate = os.path.normpath(os.path.join(sc_paths.APP_DIR, remainder)) if remainder else os.path.normpath(sc_paths.APP_DIR)
+            if candidate not in blocks:
+                blocks.append(candidate)
+
+    return blocks
+def assert_not_blocked_by_smart_app_control(since_epoch):
+    blocked = get_smart_app_control_blocks(since_epoch)
+
+    if blocked:
+        sc_console.fail("Windows Smart App Control blocked %s." % ", ".join(blocked), SMART_APP_CONTROL_HINT)
+def _ram_gb():
+    if sc_paths.IS_WINDOWS:
+
+        class MEMORYSTATUSEX(ctypes.Structure):
+            _fields_ = [
+                ("dwLength", ctypes.c_uint32),
+                ("dwMemoryLoad", ctypes.c_uint32),
+                ("ullTotalPhys", ctypes.c_uint64),
+                ("ullAvailPhys", ctypes.c_uint64),
+                ("ullTotalPageFile", ctypes.c_uint64),
+                ("ullAvailPageFile", ctypes.c_uint64),
+                ("ullTotalVirtual", ctypes.c_uint64),
+                ("ullAvailVirtual", ctypes.c_uint64),
+                ("ullAvailExtendedVirtual", ctypes.c_uint64),
+            ]
+
+        try:
+            status = MEMORYSTATUSEX()
+            status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return 0
+            return round(status.ullTotalPhys / (1024 ** 3), 1)
+        except Exception:
+            return 0
+
+    try:
+        with open("/proc/meminfo") as handle:
+            for line in handle:
+                if line.startswith("MemTotal:"):
+                    return round(int(line.split()[1]) * 1024 / (1024 ** 3), 1)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+def _cpu_spec():
+    if sc_paths.IS_WINDOWS:
+        name = "unknown CPU"
+        try:
+            key = winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"HARDWARE\DESCRIPTION\System\CentralProcessor\0")
+            try:
+                name = str(winreg.QueryValueEx(key, "ProcessorNameString")[0]).strip()
+            finally:
+                winreg.CloseKey(key)
+        except OSError:
+            pass
+        try:
+            avx2 = bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))
+        except Exception:
+            avx2 = None
+        return name, os.cpu_count(), avx2
+
+    name = "unknown CPU"
+    cores = None
+    flags = ""
+    try:
+        with open("/proc/cpuinfo") as handle:
+            for line in handle:
+                if ":" not in line:
+                    continue
+                key, _, value = line.partition(":")
+                key = key.strip()
+                value = value.strip()
+                if key == "model name" and name == "unknown CPU":
+                    name = value
+                elif key == "cpu cores" and cores is None:
+                    cores = sc_util.get_int_setting(value, None)
+                elif key == "flags" and not flags:
+                    flags = value
+                if name != "unknown CPU" and cores is not None and flags:
+                    break
+    except OSError:
+        pass
+    avx2 = "avx2" in flags.split() if flags else None
+    return name, cores or os.cpu_count(), avx2
+def get_system_spec():
+    spec = {}
+
+    if sc_paths.IS_WINDOWS:
+        try:
+            key = winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
+            try:
+                product = str(winreg.QueryValueEx(key, "ProductName")[0])
+                try:
+                    display = str(winreg.QueryValueEx(key, "DisplayVersion")[0])
+                except OSError:
+                    display = ""
+            finally:
+                winreg.CloseKey(key)
+            spec["os"] = (product + (" " + display if display else "")).strip()
+        except (OSError, TypeError, ValueError):
+            spec["os"] = "Windows %s" % sys.getwindowsversion().major
+    else:
+        pretty = ""
+        try:
+            with open("/etc/os-release") as handle:
+                for line in handle:
+                    if line.startswith("PRETTY_NAME="):
+                        pretty = line.split("=", 1)[1].strip().strip('"')
+                        break
+        except OSError:
+            pass
+        try:
+            release = " " + os.uname().release
+        except Exception:
+            release = ""
+        spec["os"] = (pretty or "Linux") + release
+
+    spec["ram_gb"] = _ram_gb()
+    spec["cpu"], spec["cores"], spec["avx2"] = _cpu_spec()
+    spec["gpu"] = None
+
+    smi_path = shutil.which("nvidia-smi.exe" if sc_paths.IS_WINDOWS else "nvidia-smi") \
+        or shutil.which("nvidia-smi")
+
+    if sc_paths.IS_WINDOWS and not smi_path:
+        candidate = os.path.join(os.environ.get("SystemRoot", r"C:\\Windows"), "System32", "nvidia-smi.exe")
+        if os.path.isfile(candidate):
+            smi_path = candidate
+
+    if smi_path:
+        rc, rows = sc_util.run_native(smi_path, [
+            "--query-gpu=index,name,memory.total,driver_version,compute_cap",
+            "--format=csv,noheader,nounits",
+        ])
+
+        gpus = []
+        for row in rows:
+            fields = [f.strip() for f in row.split(",")]
+            if len(fields) >= 5:
+                vram = sc_util.get_int_setting(fields[2], 0)
+                try:
+                    compute = float(fields[4])
+                except ValueError:
+                    compute = 0.0
+                if vram:
+                    gpus.append({
+                        "index": fields[0],
+                        "name": fields[1],
+                        "vram_mib": vram,
+                        "driver": fields[3],
+                        "compute_cap": compute,
+                    })
+
+        if gpus:
+            spec["gpu"] = max(gpus, key=lambda g: g["vram_mib"])
+
+    spec["other_gpus"] = []
+
+    if not spec["gpu"]:
+        if sc_paths.IS_WINDOWS:
+            _rc, names = sc_util.run_native("powershell.exe", [
+                "-NoProfile", "-NonInteractive", "-Command",
+                "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }"])
+            spec["other_gpus"] = [n.strip() for n in names if n.strip()]
+        else:
+            lspci = shutil.which("lspci")
+            if lspci:
+                _rc, lines = sc_util.run_native(lspci, [])
+                for line in lines:
+                    if " VGA" in line or " 3D" in line or " Display" in line:
+                        spec["other_gpus"].append(line.split(": ", 1)[-1].strip())
+
+    return spec
+def venv_python(root):
+    return os.path.join(root, ".venv", "Scripts" if sc_paths.IS_WINDOWS else "bin",
+                        "python.exe" if sc_paths.IS_WINDOWS else "python")
+def test_strata_model_files(config, root=None):
+    if not isinstance(config, dict):
+        return False
+
+    cwd = config.get("cwd") or root or ""
+
+    def resolve_path(raw):
+        if not isinstance(raw, str) or not raw:
+            return None
+        expanded = os.path.expanduser(raw)
+        if os.path.isabs(expanded):
+            return expanded
+        return os.path.abspath(os.path.join(cwd, expanded)) if cwd else os.path.abspath(expanded)
+
+    tokenizer = resolve_path(config.get("tokenizer"))
+    if not tokenizer or not os.path.isfile(os.path.join(tokenizer, "vocab.json")):
+        return False
+
+    args = config.get("args")
+    if not isinstance(args, list) or not args:
+        return False
+
+    for flag in ("--native", "--ple-gguf", "--native-dense-gguf", "--embd-gguf", "--expert-profile"):
+        val = resolve_path(get_config_arg_value(config, flag))
+        if val and not os.path.isfile(val):
+            return False
+
+    pack = resolve_path(get_config_arg_value(config, "--pack"))
+    if pack:
+        if not os.path.isdir(pack):
+            return False
+        if not (os.path.isfile(os.path.join(pack, "native_experts.txt"))
+                or os.path.isfile(os.path.join(pack, "index.txt"))):
+            return False
+
+    mtp = resolve_path(get_config_arg_value(config, "--mtp"))
+    if mtp and not os.path.isdir(mtp):
+        return False
+
+    return True
+def test_strata_config(root, tag):
+    config = sc_util.read_json(os.path.join(root, "strata-%s.json" % tag))
+
+    if not config or not config.get("exe"):
+        return False
+
+    if not (os.path.isfile(config["exe"]) and os.path.isfile(venv_python(root))):
+        return False
+
+    return test_strata_model_files(config, root)
+def test_strata_engine_missing(root, tag):
+    config = sc_util.read_json(os.path.join(root, "strata-%s.json" % tag))
+
+    if not config or not config.get("exe"):
+        return False
+
+    return not os.path.isfile(config["exe"])
+def _read_exact(reader, size):
+    data = reader.read(size)
+    if len(data) != size:
+        raise EOFError("unexpected end of GGUF file")
+    return data
+def read_gguf_string(reader):
+    (length,) = struct.unpack("<Q", _read_exact(reader, 8))
+
+    if length > 1048576:
+        raise ValueError("GGUF string length %d is out of range" % length)
+
+    return _read_exact(reader, length).decode("utf-8", "replace")
+GGUF_VALUE_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+def read_gguf_value(reader, value_type, depth=0, budget=None):
+    if budget is not None:
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise ValueError("GGUF metadata value budget exceeded")
+
+    if value_type == 0:
+        return _read_exact(reader, 1)[0]
+    if value_type == 1:
+        return struct.unpack("<b", _read_exact(reader, 1))[0]
+    if value_type == 2:
+        return struct.unpack("<H", _read_exact(reader, 2))[0]
+    if value_type == 3:
+        return struct.unpack("<h", _read_exact(reader, 2))[0]
+    if value_type == 4:
+        return struct.unpack("<I", _read_exact(reader, 4))[0]
+    if value_type == 5:
+        return struct.unpack("<i", _read_exact(reader, 4))[0]
+    if value_type == 6:
+        return struct.unpack("<f", _read_exact(reader, 4))[0]
+    if value_type == 7:
+        return _read_exact(reader, 1)[0] != 0
+    if value_type == 8:
+        return read_gguf_string(reader)
+    if value_type == 9:
+        (element_type,) = struct.unpack("<I", _read_exact(reader, 4))
+        (count,) = struct.unpack("<Q", _read_exact(reader, 8))
+
+        if depth >= 2:
+            raise ValueError("GGUF array nesting is too deep")
+
+        if count > 1048576:
+            raise ValueError("GGUF array count %d is out of range" % count)
+
+        element_size = GGUF_VALUE_SIZES.get(element_type, 0)
+
+        if element_size > 0:
+            skip = count * element_size
+            if skip > 0:
+                reader.seek(skip - 1, 1)
+                _read_exact(reader, 1)
+        else:
+            for _ in range(count):
+                read_gguf_value(reader, element_type, depth + 1, budget=budget)
+
+        return None
+    if value_type == 10:
+        return struct.unpack("<Q", _read_exact(reader, 8))[0]
+    if value_type == 11:
+        return struct.unpack("<q", _read_exact(reader, 8))[0]
+    if value_type == 12:
+        return struct.unpack("<d", _read_exact(reader, 8))[0]
+
+    raise ValueError("unknown GGUF value type %d" % value_type)
+def read_gguf_meta(path):
+    meta = {}
+
+    try:
+        with open(path, "rb") as raw:
+            reader = io.BufferedReader(raw)
+
+            if _read_exact(reader, 4) != b"GGUF":
+                return None
+
+            (version,) = struct.unpack("<I", _read_exact(reader, 4))
+
+            if version < 2 or version > 3:
+                return None
+
+            _read_exact(reader, 8)
+            (n_kv,) = struct.unpack("<Q", _read_exact(reader, 8))
+
+            if n_kv > 1048576:
+                return None
+
+            budget = [2097152]
+
+            for _ in range(n_kv):
+                key = read_gguf_string(reader)
+                (value_type,) = struct.unpack("<I", _read_exact(reader, 4))
+                meta[key] = read_gguf_value(reader, value_type, budget=budget)
+    except Exception:
+        return None
+
+    return meta
+def get_gguf_arch(meta):
+    if not meta:
+        return None
+
+    arch = str(meta.get("general.architecture", "")).strip()
+
+    return arch or None
+def get_kv_weights_per_token(meta):
+    arch = get_gguf_arch(meta)
+
+    if not arch:
+        return None
+
+    layers = sc_util.get_int_setting(meta.get("%s.block_count" % arch), 0)
+    heads = sc_util.get_int_setting(meta.get("%s.attention.head_count" % arch), 0)
+    heads_kv = sc_util.get_int_setting(meta.get("%s.attention.head_count_kv" % arch), 0)
+    embd = sc_util.get_int_setting(meta.get("%s.embedding_length" % arch), 0)
+
+    if layers <= 0 or heads <= 0 or heads_kv <= 0 or embd <= 0:
+        return None
+
+    head_dim = embd // heads
+
+    if head_dim <= 0:
+        return None
+
+    interval = sc_util.get_int_setting(meta.get("%s.full_attention_interval" % arch), 1)
+
+    if interval < 1:
+        interval = 1
+
+    full_layers = max(1, layers // interval)
+
+    return 2 * full_layers * heads_kv * head_dim
+def get_gguf_trained_context(meta):
+    arch = get_gguf_arch(meta)
+
+    if not arch:
+        return 0
+
+    return sc_util.get_int_setting(meta.get("%s.context_length" % arch), 0)
+def get_kv_bytes(kv_quant):
+    return sc_data.KV_BYTES_PER_WEIGHT.get(str(kv_quant), sc_data.KV_BYTES_PER_WEIGHT["int8"])
+def get_kv_cache_gb(weights_per_token, tokens, kv_quant):
+    if not weights_per_token or tokens <= 0:
+        return None
+
+    return round(weights_per_token * tokens * get_kv_bytes(kv_quant) / (1024 ** 3), 1)
+def get_config_arg_value(config, name):
+    cfg_args = [str(a) for a in (config.get("args") or [])]
+
+    for i, arg in enumerate(cfg_args):
+        if arg == name and i + 1 < len(cfg_args):
+            return cfg_args[i + 1]
+
+    return None
+def get_configured_context(root, tag):
+    config = sc_util.read_json(os.path.join(root, "strata-%s.json" % tag))
+
+    if not config or not config.get("args"):
+        return 0
+
+    return sc_util.get_int_setting(get_config_arg_value(config, "--max-context"), 0)
+def model_shard_filter(model, first_shard):
+    if first_shard:
+        return "*-%s-00001-of-*.gguf" % model
+    return "*-%s-*-of-*.gguf" % model
+def count_matching(dir_path, pattern):
+    return len(glob.glob(os.path.join(dir_path, pattern)))
+def find_model_shard(directory, pattern):
+    if not directory or not os.path.isdir(directory):
+        return None
+
+    return sc_util.find_matching_file(directory, pattern)
+def show_ram_stability(spec, variant, context_tokens, kv_quant, root, tag, data_dir, gguf_dir):
+    sc_console.write_step("Memory stability")
+
+    shard_filter = model_shard_filter(variant["model"], True)
+    shard = None
+
+    for search_dir in [gguf_dir, data_dir]:
+        shard = find_model_shard(search_dir, shard_filter)
+
+        if shard:
+            break
+
+    meta = read_gguf_meta(shard) if shard else None
+
+    weights_per_token = get_kv_weights_per_token(meta)
+    trained = get_gguf_trained_context(meta)
+
+    configured = get_configured_context(root, tag)
+
+    if configured <= 0:
+        configured = context_tokens
+
+    if configured <= 0:
+        configured = trained
+
+    estimated = float(variant["min_ram_gb"])
+    kv_gb = None
+    kv_baseline_gb = None
+
+    if weights_per_token and configured > 0:
+        baseline_context = trained if trained > 0 else configured
+        kv_gb = get_kv_cache_gb(weights_per_token, configured, kv_quant)
+        kv_baseline_gb = get_kv_cache_gb(weights_per_token, baseline_context, "int8")
+        estimated = round(variant["min_ram_gb"] + kv_gb - kv_baseline_gb, 1)
+
+    sc_console.write_info("this PC has %s GB RAM; %s needs at least %s GB"
+               % (spec["ram_gb"], variant["model"], variant["min_ram_gb"]))
+
+    if kv_gb is not None:
+        sc_console.write_info("the %d-token context at %s KV uses about %s GB of it"
+                   % (configured, kv_quant, kv_gb))
+    else:
+        sc_console.write_info("the KV cache size could not be measured; the estimate uses the published minimum")
+
+    headroom = round(spec["ram_gb"] - estimated, 1)
+
+    sc_console.write_info("estimated peak use at full context: about %s GB" % estimated)
+
+    if headroom >= sc_data.COMFORTABLE_HEADROOM_GB:
+        sc_console.write_ok("headroom of about %s GB: this setup should run comfortably" % headroom)
+    elif headroom >= sc_data.TIGHT_HEADROOM_GB:
+        sc_console.write_warn("headroom of about %s GB: close other large apps while the server runs" % headroom)
+    else:
+        sc_console._emit(sc_console.RED, "    warn  headroom of about %s GB: the server may run out of RAM and crash" % headroom)
+        sc_console._emit(sc_console.RED, "          lower the context, pick q4_0 KV, or choose a smaller variant")
+
+    if headroom < sc_data.COMFORTABLE_HEADROOM_GB and weights_per_token and kv_baseline_gb is not None:
+        bytes_per_weight = get_kv_bytes(kv_quant)
+
+        fit_tokens = int(
+            ((spec["ram_gb"] - sc_data.COMFORTABLE_HEADROOM_GB - variant["min_ram_gb"] + kv_baseline_gb)
+             * (1024 ** 3)) // (weights_per_token * bytes_per_weight))
+
+        if 0 < fit_tokens < configured:
+            fit_tokens = (fit_tokens // 1024) * 1024
+
+            if fit_tokens > 0:
+                sc_console.write_info("a context of %d tokens or less keeps about %d GB of headroom"
+                           % (fit_tokens, sc_data.COMFORTABLE_HEADROOM_GB))
+def path_is_under(path, parent):
+    path = os.path.normcase(os.path.abspath(path))
+    parent = os.path.normcase(os.path.abspath(parent))
+
+    if not parent.endswith(os.sep):
+        parent += os.sep
+
+    return path.startswith(parent)
