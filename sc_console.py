@@ -5,6 +5,7 @@
 import ctypes
 import shutil
 import sys
+import time
 
 import sc_paths
 

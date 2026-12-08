@@ -146,6 +146,7 @@ from sc_system import (  # noqa: E402
     find_model_shard,
     show_ram_stability,
     path_is_under,
+    SMART_APP_CONTROL_HINT,
 )
 
 from sc_sandbox import (  # noqa: E402
