@@ -19,10 +19,12 @@ import sc_paths
 
 
 def read_json(path):
-    if not path or not os.path.isfile(path):
+    if not path:
         return None
     try:
-        with open(path, "r", encoding="utf-8-sig") as handle:
+        if not os.path.isfile(path):
+            return None
+        with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
             return json.load(handle)
     except Exception as exc:
         sc_console.write_warn("could not parse %s (%s); ignoring its contents" % (path, exc))
@@ -31,7 +33,7 @@ def write_text_file(path, text):
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
+    with open(path, "w", encoding="utf-8", errors="replace", newline="\n") as handle:
         handle.write(text)
 def update_profile_block(path, begin, end, block, strip_pattern=None):
     parent = os.path.dirname(path)
@@ -39,9 +41,13 @@ def update_profile_block(path, begin, end, block, strip_pattern=None):
         os.makedirs(parent, exist_ok=True)
 
     text = ""
-    if os.path.isfile(path):
-        with open(path, "r", encoding="utf-8", errors="surrogateescape") as handle:
-            text = handle.read()
+    try:
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                text = handle.read()
+    except OSError as exc:
+        sc_console.write_warn("could not read %s (%s)" % (path, exc))
+        return
 
     pattern = r"(?ms)^[ \t]*" + re.escape(begin) + r".*?^[ \t]*" + re.escape(end) + r"[ \t]*\r?\n?"
     text = re.sub(pattern, "", text)
@@ -52,8 +58,11 @@ def update_profile_block(path, begin, end, block, strip_pattern=None):
     if text and not text.endswith("\n"):
         text += "\n"
 
-    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as handle:
-        handle.write(text + block + "\n")
+    try:
+        with open(path, "w", encoding="utf-8", errors="replace", newline="\n") as handle:
+            handle.write(text + block + "\n")
+    except OSError as exc:
+        sc_console.write_warn("could not update %s (%s)" % (path, exc))
 def get_int_setting(value, fallback):
     try:
         return int(str(value).strip())
@@ -62,23 +71,25 @@ def get_int_setting(value, fallback):
 def saved_isolation(saved):
     """The isolation value of a saved setup.json. Older files stored the offline/sandbox
     booleans instead, so those are migrated: sandbox true was Docker, offline true was local."""
-    value = str((saved or {}).get("isolation") or "").strip().lower()
+    data = saved if isinstance(saved, dict) else {}
+    value = str(data.get("isolation") or "").strip().lower()
 
     if value in sc_data.ISOLATION_CHOICES:
         if value == "wsl" and not sc_paths.IS_WINDOWS:
             return "none"
         return value
 
-    if (saved or {}).get("sandbox") is True:
+    if data.get("sandbox") is True:
         return "docker"
 
-    if (saved or {}).get("offline") is True:
+    if data.get("offline") is True:
         return "local"
 
     return "none"
 def saved_strata_isolation(saved):
     """The Strata server isolation value of a saved setup.json ('local' applies only to OpenCode)."""
-    value = str((saved or {}).get("strataIsolation") or "").strip().lower()
+    data = saved if isinstance(saved, dict) else {}
+    value = str(data.get("strataIsolation") or "").strip().lower()
 
     if value in sc_data.STRATA_ISOLATION_CHOICES:
         if value == "wsl" and not sc_paths.IS_WINDOWS:
@@ -89,13 +100,17 @@ def saved_strata_isolation(saved):
 def default_model_folder(saved):
     """The model folder default: saved setup.json, else Strata's last data_dir if it
     still exists, else the ai-models default."""
-    if saved and saved.get("dataDir"):
-        return saved["dataDir"]
+    if isinstance(saved, dict) and saved.get("dataDir"):
+        return str(saved["dataDir"])
 
     prior = read_json(sc_paths.STRATA_SETTINGS_PATH)
 
-    if prior and prior.get("data_dir") and os.path.exists(prior["data_dir"]):
-        return prior["data_dir"]
+    if isinstance(prior, dict) and prior.get("data_dir"):
+        try:
+            if os.path.exists(str(prior["data_dir"])):
+                return str(prior["data_dir"])
+        except OSError:
+            pass
 
     return os.path.join(os.path.expanduser("~"), "ai-models", "models")
 def saved_setup_port(saved=None):
@@ -103,8 +118,9 @@ def saved_setup_port(saved=None):
     if saved is None:
         saved = read_json(sc_paths.SETUP_PATH)
 
-    port = get_int_setting((saved or {}).get("port"), 0)
-    return port if port > 0 else sc_data.DEFAULT_PORT
+    data = saved if isinstance(saved, dict) else {}
+    port = get_int_setting(data.get("port"), 0)
+    return port if 0 < port <= 65535 else sc_data.DEFAULT_PORT
 def default_bundle_folder():
     return os.path.join(os.path.expanduser("~"), "Documents", "strata-offline-bundle")
 def save_state(changes):
@@ -112,32 +128,66 @@ def save_state(changes):
     existing = read_json(sc_paths.STATE_PATH)
     if isinstance(existing, dict):
         state.update(existing)
-    state.update(changes)
-    os.makedirs(sc_paths.APP_DIR, exist_ok=True)
-    write_text_file(sc_paths.STATE_PATH, json.dumps(state, indent=2))
+    if isinstance(changes, dict):
+        state.update(changes)
+    try:
+        os.makedirs(sc_paths.APP_DIR, exist_ok=True)
+        write_text_file(sc_paths.STATE_PATH, json.dumps(state, indent=2))
+    except OSError as exc:
+        sc_console.write_warn("could not save state to %s (%s)" % (sc_paths.STATE_PATH, exc))
 def run_native(exe, args_list):
     try:
         proc = subprocess.run(
             [exe] + list(args_list),
             capture_output=True,
             text=True,
+            encoding="utf-8",
             errors="replace",
         )
         return proc.returncode, (proc.stdout or "").splitlines()
     except Exception:
         return 1, []
 def existing_ancestor(path):
-    path = os.path.abspath(path)
-    while path and not os.path.exists(path):
-        parent = os.path.dirname(path)
-        if parent == path:
-            break
-        path = parent
-    return path
+    if not path:
+        return ""
+    try:
+        path = os.path.abspath(str(path))
+        while path and not os.path.exists(path):
+            parent = os.path.dirname(path)
+            if parent == path:
+                break
+            path = parent
+        return path
+    except OSError:
+        return ""
+def _safe_remove(path):
+    if not path:
+        return
+    try:
+        if os.path.isfile(path) or os.path.islink(path):
+            os.remove(path)
+    except OSError:
+        pass
+def _validate_http_url(url):
+    text = str(url or "").strip()
+    parsed = urllib.parse.urlparse(text)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError("unsupported or unsafe URL scheme: %s" % url)
+    return text
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        _validate_http_url(resolved)
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+def _urlopen(request, timeout=30):
+    _validate_http_url(request.full_url)
+    opener = urllib.request.build_opener(_SafeRedirectHandler())
+    return opener.open(request, timeout=timeout)
 def http_head_size(url):
+    url = _validate_http_url(url)
     request = urllib.request.Request(url, method="HEAD")
     request.add_header("User-Agent", "strata-coder")
-    with urllib.request.urlopen(request, timeout=15) as response:
+    with _urlopen(request, timeout=15) as response:
         value = response.headers.get("Content-Length")
         return int(value) if value and value.strip().isdigit() else None
 def sha256_of(path):
@@ -153,37 +203,40 @@ def _verify_sha256(out_file, expected_sha256, url):
     if not expected_sha256:
         return
 
+    expected = str(expected_sha256).strip().lower()
     try:
         actual = sha256_of(out_file)
     except OSError as exc:
+        _safe_remove(out_file)
         raise RuntimeError("could not verify the downloaded file %s (%s)" % (url, exc))
 
-    if actual != expected_sha256:
-        try:
-            os.remove(out_file)
-        except OSError:
-            pass
+    if actual != expected:
+        _safe_remove(out_file)
         raise RuntimeError("the download of %s failed its sha256 check; it was removed" % url)
 def download_file(url, out_file, expected_sha256=None):
+    url = _validate_http_url(url)
+    expected_norm = str(expected_sha256).strip().lower() if expected_sha256 else None
     parent = os.path.dirname(out_file)
     if parent:
         os.makedirs(parent, exist_ok=True)
 
-    local_size = 0
+    remote_size = None
     if os.path.isfile(out_file):
-        local_size = os.path.getsize(out_file)
+        try:
+            local_size = os.path.getsize(out_file)
+        except OSError:
+            local_size = 0
 
-        if expected_sha256:
+        if expected_norm:
             try:
-                if sha256_of(out_file) == expected_sha256:
+                if sha256_of(out_file) == expected_norm:
                     sc_console.write_info("the file is already fully downloaded")
                     return
             except OSError:
                 pass
 
-            sc_console.write_warn("the existing partial file does not match the expected sha256; re-downloading")
-            os.remove(out_file)
-            local_size = 0
+            sc_console.write_warn("the existing file does not match the expected sha256; re-downloading")
+            _safe_remove(out_file)
         else:
             try:
                 remote_size = http_head_size(url)
@@ -193,76 +246,122 @@ def download_file(url, out_file, expected_sha256=None):
             except Exception:
                 pass
 
+    tmp_file = out_file + ".part"
+    tmp_size = 0
+    if os.path.isfile(tmp_file):
+        try:
+            tmp_size = os.path.getsize(tmp_file)
+        except OSError:
+            tmp_size = 0
+
     curl = shutil.which("curl.exe" if sc_paths.IS_WINDOWS else "curl") or shutil.which("curl")
 
     if curl:
         proc = subprocess.run(
-            [curl, "-L", "--fail", "--retry", "3", "--retry-delay", "5", "-C", "-",
-             "-o", out_file, "-w", "%{http_code}", url],
-            capture_output=True, text=True, errors="replace",
+            [curl, "-L", "--proto", "=http,https", "--proto-redir", "=http,https",
+             "--fail", "--retry", "3", "--retry-delay", "5", "-C", "-",
+             "-o", tmp_file, "-w", "%{http_code}", "--", url],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
         )
         http_code = (proc.stdout or "").strip()
 
-        if proc.returncode == 0:
-            _verify_sha256(out_file, expected_sha256, url)
-            return
-
-        if proc.returncode == 22 and http_code[-3:] == "416" and local_size > 0:
-            sc_console.write_info("the server reports the file is already fully downloaded")
-            _verify_sha256(out_file, expected_sha256, url)
+        if proc.returncode == 0 or (proc.returncode == 22 and http_code[-3:] == "416" and tmp_size > 0):
+            if proc.returncode == 22:
+                sc_console.write_info("the server reports the file is already fully downloaded")
+            _verify_sha256(tmp_file, expected_norm, url)
+            try:
+                final_size = os.path.getsize(tmp_file)
+            except OSError as exc:
+                _safe_remove(tmp_file)
+                raise RuntimeError("could not inspect downloaded file %s (%s)" % (url, exc))
+            if not expected_norm and remote_size and final_size != remote_size:
+                _safe_remove(tmp_file)
+                raise RuntimeError("incomplete download of %s (%d of %d bytes)" % (url, final_size, remote_size))
+            os.replace(tmp_file, out_file)
             return
 
         sc_console.write_warn("curl failed with exit code %d; retrying with the built-in downloader" % proc.returncode)
-        if os.path.isfile(out_file):
-            os.remove(out_file)
+        _safe_remove(tmp_file)
     else:
         sc_console.write_warn("curl was not found; the built-in downloader is much slower for large files")
+        _safe_remove(tmp_file)
 
     try:
         request = urllib.request.Request(url)
         request.add_header("User-Agent", "strata-coder")
-        with urllib.request.urlopen(request, timeout=600) as response, open(out_file, "wb") as handle:
+        with _urlopen(request, timeout=600) as response, open(tmp_file, "wb") as handle:
+            cl_header = response.headers.get("Content-Length")
+            total_size = int(cl_header.strip()) if cl_header and cl_header.strip().isdigit() else (remote_size or 0)
+            downloaded = 0
             while True:
                 chunk = response.read(1024 * 1024)
                 if not chunk:
                     break
                 handle.write(chunk)
+                downloaded += len(chunk)
+                if total_size > 0:
+                    _progress_pct = min(100, int((downloaded * 100) / total_size))
+            if total_size > 0 and downloaded != total_size:
+                raise RuntimeError("incomplete download (%d of %d bytes)" % (downloaded, total_size))
     except Exception as exc:
-        if os.path.isfile(out_file):
-            os.remove(out_file)
+        _safe_remove(tmp_file)
         raise RuntimeError("could not download %s (%s)" % (url, exc))
 
-    _verify_sha256(out_file, expected_sha256, url)
-def _is_within_directory(base_dir, target_path):
-    base_real = os.path.realpath(base_dir)
-    target_real = os.path.realpath(target_path)
+    _verify_sha256(tmp_file, expected_norm, url)
     try:
+        os.replace(tmp_file, out_file)
+    except OSError as exc:
+        _safe_remove(tmp_file)
+        raise RuntimeError("could not finalize download of %s (%s)" % (url, exc))
+def _is_within_directory(base_dir, target_path):
+    try:
+        base_real = os.path.realpath(os.path.abspath(base_dir))
+        target_real = os.path.realpath(os.path.abspath(target_path))
         return os.path.commonpath([base_real, target_real]) == base_real
-    except ValueError:
+    except (ValueError, OSError):
         return False
+def _validate_archive_member_path(destination, member_name):
+    raw = str(member_name or "")
+    if not raw or "\x00" in raw:
+        raise RuntimeError("unsafe path in archive: %r" % member_name)
+    if raw.startswith(("/", "\\")) or os.path.isabs(raw):
+        raise RuntimeError("unsafe absolute path in archive: %s" % raw)
+    drive, _tail = os.path.splitdrive(raw)
+    if drive or ":" in raw.replace("\\", "/").split("/")[0]:
+        raise RuntimeError("unsafe drive path in archive: %s" % raw)
+    parts = re.split(r"[/\\]+", raw)
+    if ".." in parts:
+        raise RuntimeError("unsafe traversal path in archive: %s" % raw)
+    clean_parts = [p for p in parts if p and p != "."]
+    if not clean_parts:
+        return destination
+    target = os.path.join(destination, *clean_parts)
+    if not _is_within_directory(destination, target):
+        raise RuntimeError("unsafe path outside destination in archive: %s" % raw)
+    return target
 def extract_archive(archive, destination):
     os.makedirs(destination, exist_ok=True)
     if archive.lower().endswith(".zip"):
         with zipfile.ZipFile(archive) as zf:
             for member in zf.infolist():
-                target = os.path.join(destination, member.filename)
-                if not _is_within_directory(destination, target):
-                    raise RuntimeError("unsafe path in archive: %s" % member.filename)
+                _validate_archive_member_path(destination, member.filename)
+                unix_mode = (member.external_attr >> 16) & 0o170000
+                if unix_mode not in (0, 0o040000, 0o100000):
+                    raise RuntimeError("unsafe special file or symlink in archive: %s" % member.filename)
             zf.extractall(destination)
     else:
         with tarfile.open(archive, "r:*") as tf:
+            members = tf.getmembers()
+            for member in members:
+                _validate_archive_member_path(destination, member.name)
+                if (member.issym() or member.islnk() or member.isfifo()
+                        or member.ischr() or member.isblk() or member.isdev()
+                        or not (member.isfile() or member.isdir())):
+                    raise RuntimeError("unsafe special file or link in archive: %s" % member.name)
             try:
-                tf.extractall(destination, filter="data")
+                tf.extractall(destination, members=members, filter="data")
             except TypeError:
-                for member in tf.getmembers():
-                    target = os.path.join(destination, member.name)
-                    if not _is_within_directory(destination, target):
-                        raise RuntimeError("unsafe path in archive: %s" % member.name)
-                    if member.issym() or member.islnk():
-                        link_base = os.path.dirname(target) if member.issym() else destination
-                        if not _is_within_directory(destination, os.path.join(link_base, member.linkname)):
-                            raise RuntimeError("unsafe link in archive: %s" % member.name)
-                tf.extractall(destination)
+                tf.extractall(destination, members=members)
 def get_downloaded_file(url, zip_path, stage, file_filter, expected_sha256=None):
     download_file(url, zip_path, expected_sha256)
 
@@ -272,16 +371,14 @@ def get_downloaded_file(url, zip_path, stage, file_filter, expected_sha256=None)
         extract_archive(zip_path, stage)
     except Exception as exc:
         shutil.rmtree(stage, ignore_errors=True)
-        if os.path.isfile(zip_path):
-            os.remove(zip_path)
+        _safe_remove(zip_path)
         raise RuntimeError("the archive is damaged (%s); it was removed" % exc)
 
     staged = find_matching_file(stage, file_filter)
 
     if not staged:
         shutil.rmtree(stage, ignore_errors=True)
-        if os.path.isfile(zip_path):
-            os.remove(zip_path)
+        _safe_remove(zip_path)
         raise RuntimeError("%s was not found in the archive" % file_filter)
 
     return staged
@@ -291,13 +388,21 @@ def find_matching_file(root, pattern):
             if fnmatch.fnmatch(name, pattern):
                 return os.path.join(current, name)
     return None
+SAFE_REPO_RE = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
+def _validate_repository(repository):
+    repo = str(repository or "").strip()
+    if not SAFE_REPO_RE.match(repo) or ".." in repo:
+        raise ValueError("invalid repository name: %r" % repository)
+    return repo
 def get_latest_release(repository, timeout=30, quiet=False):
     try:
+        repo = _validate_repository(repository)
         request = urllib.request.Request(
-            "https://api.github.com/repos/%s/releases/latest" % repository)
+            "https://api.github.com/repos/%s/releases/latest" % repo)
         request.add_header("User-Agent", "strata-coder")
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.load(response)
+        with _urlopen(request, timeout=timeout) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+            return json.loads(raw)
     except Exception as exc:
         if not quiet:
             sc_console.write_warn("could not contact GitHub for %s (%s)" % (repository, exc))
@@ -332,7 +437,7 @@ def check_repo_update(repository, installed_version, cache_field):
 
         for field, repo in UPDATE_REPOSITORIES:
             release = get_latest_release(repo, timeout=5, quiet=True)
-            tag = (release or {}).get("tag_name")
+            tag = (release or {}).get("tag_name") if isinstance(release, dict) else None
             cache[field] = tag if is_safe_version(tag) else None
 
         try:
@@ -391,7 +496,12 @@ def self_update_code(tag):
     source = os.path.dirname(staged)
     changed = False
 
-    for name in sorted(n for n in os.listdir(source) if n.endswith(".py")):
+    try:
+        entries = sorted(n for n in os.listdir(source) if n.endswith(".py"))
+    except OSError:
+        entries = []
+
+    for name in entries:
         try:
             shutil.copy2(os.path.join(source, name), os.path.join(sc_paths.SC_DIR, name))
             changed = True
@@ -400,18 +510,18 @@ def self_update_code(tag):
                                   "incomplete" % (name, exc))
 
     shutil.rmtree(stage, ignore_errors=True)
-
-    if os.path.isfile(zip_path):
-        os.remove(zip_path)
+    _safe_remove(zip_path)
 
     return changed
 def get_release_by_tag(repository, tag):
     try:
+        repo = _validate_repository(repository)
         request = urllib.request.Request(
-            "https://api.github.com/repos/%s/releases/tags/%s" % (repository, urllib.parse.quote(tag, safe="")))
+            "https://api.github.com/repos/%s/releases/tags/%s" % (repo, urllib.parse.quote(str(tag or ""), safe="")))
         request.add_header("User-Agent", "strata-coder")
-        with urllib.request.urlopen(request, timeout=30) as response:
-            return json.load(response)
+        with _urlopen(request, timeout=30) as response:
+            raw = response.read().decode("utf-8", errors="replace")
+            return json.loads(raw)
     except Exception:
         return None
 SAFE_VERSION_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
@@ -426,40 +536,57 @@ def install_tool_from_release(repo, release, asset_filter, exe_name, dest_exe, s
     if not release:
         release = get_latest_release(repo)
 
-    if not release:
+    if not isinstance(release, dict):
         sc_console.write_warn("could not install %s; %s" % (repo, fail_hint))
         return None
 
-    assets = release.get("assets", [])
-    asset = next((a for a in assets if fnmatch.fnmatch(a.get("name", ""), asset_filter)), None)
+    assets = release.get("assets")
+    if not isinstance(assets, list):
+        assets = []
+    asset = next((a for a in assets if isinstance(a, dict) and fnmatch.fnmatch(str(a.get("name") or ""), asset_filter)), None)
 
     if not asset:
         sc_console.write_warn("%s release %s has no matching x86_64 archive; %s"
                    % (repo, release.get("tag_name", "?"), fail_hint))
         return None
 
-    zip_path = os.path.join(sc_paths.DOWNLOAD_DIR, asset["name"])
-    stage = os.path.join(sc_paths.APP_DIR, stage_name + "-unpack")
+    asset_name = os.path.basename(str(asset.get("name") or ""))
+    download_url = str(asset.get("browser_download_url") or "")
+    if not asset_name or asset_name in (".", "..") or not download_url:
+        sc_console.write_warn("invalid release asset metadata for %s; %s" % (repo, fail_hint))
+        return None
+
+    zip_path = os.path.join(sc_paths.DOWNLOAD_DIR, asset_name)
+    stage = os.path.join(sc_paths.APP_DIR, sanitize_version_tag(stage_name) + "-unpack")
 
     os.makedirs(sc_paths.DOWNLOAD_DIR, exist_ok=True)
 
     try:
-        staged_exe = get_downloaded_file(asset["browser_download_url"], zip_path, stage, exe_name,
+        staged_exe = get_downloaded_file(download_url, zip_path, stage, exe_name,
                                          asset_digest_sha256(asset))
     except Exception as exc:
         sc_console.write_warn("could not prepare %s (%s); %s" % (repo, exc, fail_hint))
         return None
 
-    os.makedirs(os.path.dirname(dest_exe), exist_ok=True)
-    shutil.move(staged_exe, dest_exe)
-    if not sc_paths.IS_WINDOWS:
+    try:
+        os.makedirs(os.path.dirname(dest_exe), exist_ok=True)
         try:
-            os.chmod(dest_exe, 0o755)
+            os.replace(staged_exe, dest_exe)
         except OSError:
-            pass
+            shutil.move(staged_exe, dest_exe)
+        if not sc_paths.IS_WINDOWS:
+            try:
+                os.chmod(dest_exe, 0o755)
+            except OSError:
+                pass
+    except OSError as exc:
+        shutil.rmtree(stage, ignore_errors=True)
+        _safe_remove(zip_path)
+        sc_console.write_warn("could not install %s to %s (%s); %s" % (repo, dest_exe, exc, fail_hint))
+        return None
+
     shutil.rmtree(stage, ignore_errors=True)
-    if os.path.isfile(zip_path):
-        os.remove(zip_path)
+    _safe_remove(zip_path)
 
     return release
 def show_log_tail(path, lines=25):

@@ -7,13 +7,31 @@ import sys
 IS_WINDOWS = os.name == "nt"
 SC_DIR = os.path.dirname(os.path.abspath(__file__))
 
-PROJECT_DIR = os.getcwd()
+def _resolve_project_dir():
+    try:
+        return os.getcwd()
+    except OSError:
+        return SC_DIR
+
+
+def _resolve_env_dir(env_name, fallback_tilde):
+    value = (os.environ.get(env_name) or "").strip()
+    if value and os.path.isabs(value):
+        return os.path.normpath(value)
+    try:
+        expanded = os.path.expanduser(fallback_tilde)
+        return os.path.abspath(expanded)
+    except OSError:
+        return SC_DIR
+
+
+PROJECT_DIR = _resolve_project_dir()
 if IS_WINDOWS:
-    APP_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~\\AppData\\Local"), "strata-coder")
-    STRATA_SETTINGS_PATH = os.path.join(os.environ.get("APPDATA") or os.path.expanduser("~\\AppData\\Roaming"), "Strata", "settings.json")
+    APP_DIR = os.path.join(_resolve_env_dir("LOCALAPPDATA", "~\\AppData\\Local"), "strata-coder")
+    STRATA_SETTINGS_PATH = os.path.join(_resolve_env_dir("APPDATA", "~\\AppData\\Roaming"), "Strata", "settings.json")
 else:
-    APP_DIR = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"), "strata-coder")
-    STRATA_SETTINGS_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "strata", "settings.json")
+    APP_DIR = os.path.join(_resolve_env_dir("XDG_DATA_HOME", "~/.local/share"), "strata-coder")
+    STRATA_SETTINGS_PATH = os.path.join(_resolve_env_dir("XDG_CONFIG_HOME", "~/.config"), "strata", "settings.json")
 OPENCODE_DIR = os.path.join(APP_DIR, "opencode")
 OPENCODE_EXE = os.path.join(OPENCODE_DIR, "opencode.exe" if IS_WINDOWS else "opencode")
 OPENCODE_CFG = os.path.join(APP_DIR, "opencode.json")
