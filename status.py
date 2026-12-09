@@ -50,16 +50,21 @@ PREFIX_WIDTH = 10
 
 
 def _num(value, default=0.0):
+    if isinstance(value, bool):
+        return default
     try:
         result = float(value)
         return result if math.isfinite(result) else default
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def _int(value, default=0):
+    if isinstance(value, bool):
+        return default
     try:
-        return int(float(value))
+        result = float(value)
+        return int(result) if math.isfinite(result) else default
     except (TypeError, ValueError, OverflowError):
         return default
 
@@ -71,12 +76,20 @@ def clamp_pct(pct):
 def usage_pct(used, total):
     used_f = _num(used, 0.0)
     total_f = _num(total, 0.0)
-    return clamp_pct((100.0 * used_f / total_f) if total_f > 0 else 0.0)
+    if total_f <= 0.0 or used_f <= 0.0:
+        return 0.0
+    if used_f >= total_f:
+        return 100.0
+    return clamp_pct(100.0 * (used_f / total_f))
 
 
 def make_usage_bar(used, total, unit="GiB", value_fmt="%.1f"):
-    used_val = _int(used, 0) if value_fmt == "%d" else _num(used, 0.0)
-    total_val = _int(total, 0) if value_fmt == "%d" else _num(total, 0.0)
+    if value_fmt == "%d":
+        used_val = max(0, _int(used, 0))
+        total_val = max(0, _int(total, 0))
+    else:
+        used_val = max(0.0, _num(used, 0.0))
+        total_val = max(0.0, _num(total, 0.0))
     pct = usage_pct(used_val, total_val)
     unit_suffix = (" " + unit) if unit else ""
     text = "%s / %s%s (%.0f%%)" % (value_fmt % used_val, value_fmt % total_val, unit_suffix, pct)
@@ -85,14 +98,17 @@ def make_usage_bar(used, total, unit="GiB", value_fmt="%.1f"):
 
 def bar_glyphs():
     try:
-        "".join(BAR_UNI).encode(sys.stdout.encoding or "ascii")
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        "".join(BAR_UNI).encode(encoding)
         return BAR_UNI
-    except (UnicodeEncodeError, LookupError):
+    except (UnicodeEncodeError, LookupError, TypeError, AttributeError):
         return BAR_ASC
 
 
 def format_bar(pct, text="", width=BAR_WIDTH, glyphs=None):
-    full, empty = glyphs or bar_glyphs()
+    if not glyphs or len(glyphs) != 2:
+        glyphs = bar_glyphs()
+    full, empty = glyphs
     width = max(1, _int(width, BAR_WIDTH))
     pct = clamp_pct(pct)
     filled = max(0, min(width, int(round((pct / 100.0) * width))))
@@ -117,11 +133,18 @@ def bar_grade(pct):
 def load_cli():
     if not os.path.exists(CLI_PATH):
         raise SystemExit("strata-coder.py must sit next to this script: %s" % HERE)
-    if not any(n.startswith("sc_") and n.endswith(".py") for n in os.listdir(HERE)):
+    try:
+        entries = os.listdir(HERE)
+    except OSError:
+        entries = []
+    if not any(n.startswith("sc_") and n.endswith(".py") for n in entries):
         raise SystemExit("the sc_*.py companion modules must sit next to this script: %s" % HERE)
 
     spec = importlib.util.spec_from_file_location("strata_coder_cli", CLI_PATH)
+    if spec is None or spec.loader is None:
+        raise SystemExit("could not load strata-coder.py from: %s" % CLI_PATH)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     try:
         spec.loader.exec_module(module)
     except ImportError as exc:
@@ -134,24 +157,44 @@ def load_cli():
 # Server discovery and polling shared by both panels
 # ----------------------------------------------------------------------------------------------------
 
+MAX_STATUS_BYTES = 1024 * 1024
+
+
 def _valid_port(port):
-    return 1 <= port <= 65535
+    return isinstance(port, int) and not isinstance(port, bool) and 1 <= port <= 65535
 
 
-def _clean_text(value):
+def _clean_text(value, max_len=200):
     if value is None:
         return ""
     text = str(value)
-    return "".join(ch for ch in text if ch >= " " and not ("\x7f" <= ch <= "\x9f"))
+    cleaned = "".join(
+        ch for ch in text
+        if ch >= " "
+        and not ("\x7f" <= ch <= "\x9f")
+        and not ("\u202a" <= ch <= "\u202e")
+        and not ("\u2066" <= ch <= "\u2069")
+    )
+    if max_len is not None and max_len > 0 and len(cleaned) > max_len:
+        return cleaned[:max_len]
+    return cleaned
+
+
+def _default_port(sc):
+    port = _int(getattr(sc, "DEFAULT_PORT", 8080), 8080)
+    return port if _valid_port(port) else 8080
 
 
 def resolve_server(sc, server_port):
-    default_port = getattr(sc, "DEFAULT_PORT", 8080)
+    default_port = _default_port(sc)
     server_port = _int(server_port, default_port)
     if not _valid_port(server_port):
         server_port = default_port
 
-    health = sc.strata_health(server_port)
+    try:
+        health = sc.strata_health(server_port)
+    except Exception:
+        health = None
     if health:
         return server_port, health
 
@@ -167,10 +210,14 @@ def resolve_server(sc, server_port):
             continue
         if not _valid_port(candidate_port) or candidate_port == server_port:
             continue
-        candidate_health = sc.strata_health(candidate_port)
+        try:
+            candidate_health = sc.strata_health(candidate_port)
+        except Exception:
+            candidate_health = None
         if candidate_health:
             return candidate_port, candidate_health
 
+    iso_ports = []
     if hasattr(sc, "isolated_strata_ports"):
         try:
             iso_ports = sc.isolated_strata_ports() or []
@@ -180,7 +227,10 @@ def resolve_server(sc, server_port):
             candidate_port = _int(candidate_port, 0)
             if not _valid_port(candidate_port) or candidate_port == server_port:
                 continue
-            candidate_health = sc.strata_health(candidate_port)
+            try:
+                candidate_health = sc.strata_health(candidate_port)
+            except Exception:
+                candidate_health = None
             if candidate_health:
                 return candidate_port, candidate_health
 
@@ -191,17 +241,34 @@ def resolve_server(sc, server_port):
                 server_port = first_port
         except Exception:
             pass
+    elif iso_ports:
+        first_iso = _int(iso_ports[0], server_port)
+        if _valid_port(first_iso):
+            server_port = first_iso
 
     return server_port, health
 
 
-_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_NO_PROXY_OPENER = urllib.request.build_opener(
+    urllib.request.ProxyHandler({}),
+    _NoRedirectHandler(),
+)
 
 
 def _fetch_json_dict(url, timeout=5):
+    if not isinstance(url, str) or not url.startswith("http://127.0.0.1:"):
+        raise ValueError("status URL must target 127.0.0.1")
     request = urllib.request.Request(url)
     with _NO_PROXY_OPENER.open(request, timeout=timeout) as response:
-        payload = json.load(response)
+        raw = response.read(MAX_STATUS_BYTES + 1)
+    if len(raw) > MAX_STATUS_BYTES:
+        raise ValueError("status response exceeds size limit")
+    payload = json.loads(raw.decode("utf-8", errors="replace"))
     return payload if isinstance(payload, dict) else {}
 
 
@@ -255,7 +322,7 @@ def get_status_display(status_info, v1_status, totals, glyphs=None):
         border256 = 241
         live_color = "DarkGray"
 
-    phase = _clean_text(status_info.get("phase")).strip()
+    phase = _clean_text(status_info.get("phase"), max_len=80).strip()
     phase_text = ("  phase: %s" % phase) if phase else ""
 
     body_lines = ["status:   %s%s" % (live_text, phase_text)]
@@ -264,27 +331,31 @@ def get_status_display(status_info, v1_status, totals, glyphs=None):
     if timing and pred_tps > 0:
         body_lines.append(
             "answer:   %s tok at %.1f tok/s, cache %s"
-            % (_int(timing.get("predicted_n"), 0), pred_tps, _int(timing.get("cache_n"), 0)))
+            % (max(0, _int(timing.get("predicted_n"), 0)),
+               pred_tps,
+               max(0, _int(timing.get("cache_n"), 0))))
         body_lines.append(
             "prompt:   %s tok at %.1f tok/s"
-            % (_int(timing.get("prompt_n"), 0), _num(timing.get("prompt_per_second"), 0.0)))
+            % (max(0, _int(timing.get("prompt_n"), 0)),
+               max(0.0, _num(timing.get("prompt_per_second"), 0.0))))
     else:
         body_lines.append("answer:   none yet")
         body_lines.append("prompt:   none yet")
 
     out_tokens = _num(totals.get("output_tokens"), 0.0) if totals else 0.0
     decode_ms = _num(totals.get("decode_ms"), 0.0) if totals else 0.0
-    if totals and out_tokens > 0 and decode_ms > 0:
+    avg_tps = _num(1000.0 * (out_tokens / decode_ms), 0.0) if (totals and out_tokens > 0 and decode_ms > 0) else 0.0
+    if avg_tps > 0:
         body_lines.append(
             "average:  %.1f tok/s over %s answers since start"
-            % (1000.0 * out_tokens / decode_ms, _int(totals.get("requests"), 0)))
+            % (avg_tps, max(0, _int(totals.get("requests"), 0))))
     else:
         body_lines.append("average:  none yet")
 
     context_bar = None
     ctx_total = _int(v1_status.get("cache_max_tokens"), 0)
     raw_prompt_tokens = status_info.get("prompt_tokens")
-    if ctx_total > 0 and raw_prompt_tokens is not None:
+    if ctx_total > 0 and raw_prompt_tokens is not None and not isinstance(raw_prompt_tokens, bool):
         context_bar = make_usage_bar(max(0, _int(raw_prompt_tokens, 0)), ctx_total, unit="", value_fmt="%d")
         body_lines.append(
             "context:  %s" % format_bar(context_bar["pct"], context_bar["text"], glyphs=glyphs))
@@ -300,12 +371,12 @@ def get_status_display(status_info, v1_status, totals, glyphs=None):
         gpu_text = "%.0f%% util, %.0f C, %.0f W" % (
             round(gpu_pct),
             round(_num(gpu.get("temp_c"), 0.0)),
-            _num(gpu.get("power_w"), 0.0),
+            max(0.0, _num(gpu.get("power_w"), 0.0)),
         )
         gpu_bar = {"pct": gpu_pct, "text": gpu_text}
 
-        vram_used = _num(gpu.get("used_mib"), 0.0) / 1024.0
-        vram_total = _num(gpu.get("total_mib"), 0.0) / 1024.0
+        vram_used = max(0.0, _num(gpu.get("used_mib"), 0.0) / 1024.0)
+        vram_total = max(0.0, _num(gpu.get("total_mib"), 0.0) / 1024.0)
         vram_bar = make_usage_bar(vram_used, vram_total)
 
         body_lines.append(
@@ -320,8 +391,8 @@ def get_status_display(status_info, v1_status, totals, glyphs=None):
     ram_bar = None
 
     if isinstance(ram, dict) and ram:
-        ram_used = _num(ram.get("used_gib"), 0.0)
-        ram_total = _num(ram.get("total_gib"), 0.0)
+        ram_used = max(0.0, _num(ram.get("used_gib"), 0.0))
+        ram_total = max(0.0, _num(ram.get("total_gib"), 0.0))
         ram_bar = make_usage_bar(ram_used, ram_total)
 
         body_lines.append(
@@ -331,9 +402,9 @@ def get_status_display(status_info, v1_status, totals, glyphs=None):
 
     body_lines.append(
         "requests: %s total, %s in flight, %s queued"
-        % (_int(activity.get("requests"), 0),
-           _int(activity.get("in_flight"), 0),
-           _int(status_info.get("queued"), 0)))
+        % (max(0, _int(activity.get("requests"), 0)),
+           max(0, _int(activity.get("in_flight"), 0)),
+           max(0, _int(status_info.get("queued"), 0))))
 
     up_s = max(0.0, _num(v1_status.get("uptime_s"), 0.0))
     if up_s >= 3600:
@@ -344,10 +415,10 @@ def get_status_display(status_info, v1_status, totals, glyphs=None):
     mtp_text = ""
     draft_n = _num(timing.get("draft_n"), 0.0)
     if draft_n > 0:
-        mtp_pct = clamp_pct(100.0 * _num(timing.get("draft_n_accepted"), 0.0) / draft_n)
+        mtp_pct = usage_pct(timing.get("draft_n_accepted"), draft_n)
         mtp_text = "  MTP accept %.0f%%" % mtp_pct
 
-    engine_name = _clean_text(v1_status.get("engine")).strip() or "unknown"
+    engine_name = _clean_text(v1_status.get("engine"), max_len=60).strip() or "unknown"
     body_lines.append("uptime:   %s  engine %s%s"
                       % (up_text, engine_name, mtp_text))
 
@@ -355,7 +426,7 @@ def get_status_display(status_info, v1_status, totals, glyphs=None):
         "body_lines": body_lines,
         "live_color": live_color,
         "border256": border256,
-        "model_text": _clean_text(v1_status.get("model")).strip() or "model",
+        "model_text": _clean_text(v1_status.get("model"), max_len=120).strip() or "model",
         "context_bar": context_bar,
         "gpu_bar": gpu_bar,
         "vram_bar": vram_bar,
@@ -383,7 +454,7 @@ def show_status_panel(sc, server_port):
 
     base = "http://127.0.0.1:%d" % server_port
 
-    interactive = sys.stdout.isatty()
+    interactive = bool(getattr(sys.stdout, "isatty", lambda: False)()) and bool(getattr(sc, "COLOR_ON", True))
     width, term_lines = _terminal_dimensions()
 
     panel_top_drawn = False
@@ -391,11 +462,11 @@ def show_status_panel(sc, server_port):
     previous_size = (width, term_lines)
     failures = 0
 
-    if interactive:
-        sys.stdout.write("\033[?25l\033[2J\033[H")
-        sys.stdout.flush()
-
     try:
+        if interactive:
+            sys.stdout.write("\033[?25l\033[2J\033[H")
+            sys.stdout.flush()
+
         while True:
             data, exc = poll_once(base)
 
@@ -413,7 +484,8 @@ def show_status_panel(sc, server_port):
                     if interactive:
                         sys.stdout.write("\033[?25h")
                         sys.stdout.flush()
-                    sc.fail("lost the connection to the server (%s)" % exc)
+                    err_text = _clean_text(exc, max_len=120) or type(exc).__name__
+                    sc.fail("lost the connection to the server (%s)" % err_text)
 
                 time.sleep(POLL_SECONDS)
                 continue
@@ -448,8 +520,10 @@ def show_status_panel(sc, server_port):
             if interactive and panel_top_drawn:
                 if current_size != previous_size or previous_lines >= term_lines:
                     sys.stdout.write("\033[2J\033[H")
-                else:
+                elif previous_lines > 0:
                     sys.stdout.write("\r\033[%dA" % previous_lines)
+                else:
+                    sys.stdout.write("\r")
                 sys.stdout.write(block)
                 sys.stdout.write("\033[0J")
             else:
@@ -481,7 +555,13 @@ def show_status_panel(sc, server_port):
 def show_status_window(sc, server_port):
     import tkinter as tk
 
-    default_port = getattr(sc, "DEFAULT_PORT", 8080)
+    if hasattr(sc, "_enable_dpi_awareness"):
+        try:
+            sc._enable_dpi_awareness()
+        except Exception:
+            pass
+
+    default_port = _default_port(sc)
     server_port = _int(server_port, default_port)
     if not _valid_port(server_port):
         server_port = default_port
@@ -560,6 +640,7 @@ def show_status_window(sc, server_port):
         return row_slots[index]
 
     def set_row_text(index, text, fg="black"):
+        text = _clean_text(text, max_len=200)
         slot = get_row_slot(index)
         if not slot["visible"]:
             slot["frame"].pack(fill="x", pady=1)
@@ -605,6 +686,8 @@ def show_status_window(sc, server_port):
                 slot["text_fg"] = fg
 
     def set_row_bar(index, prefix, bar):
+        prefix = _clean_text(prefix, max_len=PREFIX_WIDTH)
+        bar = bar if isinstance(bar, dict) else {}
         slot = get_row_slot(index)
         if not slot["visible"]:
             slot["frame"].pack(fill="x", pady=1)
@@ -640,9 +723,10 @@ def show_status_window(sc, server_port):
             slot["fill_w"] = fill_w
             slot["fill_color"] = fill_color
 
-        bar_text = bar.get("text") or (
+        raw_bar_text = bar.get("text") or (
             make_usage_bar(bar["used"], bar["total"])["text"]
-            if "used" in bar else "%.0f%% util" % pct)
+            if ("used" in bar and "total" in bar) else "%.0f%% util" % pct)
+        bar_text = _clean_text(raw_bar_text, max_len=120)
         if slot["bar_text"] != bar_text:
             slot["text_label"].configure(text=bar_text)
             slot["bar_text"] = bar_text
@@ -672,7 +756,8 @@ def show_status_window(sc, server_port):
                     title_label.configure(text=title_text, fg=border)
                     chrome_state["title"] = (title_text, border)
 
-                message = NO_SERVER_TEXT % server_port if not ever_connected else LOST_TEXT % exc
+                err_text = _clean_text(exc, max_len=120) or (type(exc).__name__ if exc is not None else "error")
+                message = NO_SERVER_TEXT % server_port if not ever_connected else LOST_TEXT % err_text
                 set_row_text(0, message, fg="#c0392b")
                 hide_extra_rows(1)
             else:
@@ -744,10 +829,11 @@ def show_status_window(sc, server_port):
             data, error = poll_once(current_base)
             if data is None:
                 new_port, new_health = resolve_server(sc, current_port)
-                if new_port != current_port and new_health:
+                if new_port != current_port:
                     current_port = new_port
                     current_base = "http://127.0.0.1:%d" % current_port
-                    data, error = poll_once(current_base)
+                    if new_health:
+                        data, error = poll_once(current_base)
         except BaseException as exc:
             data, error = None, exc
         with poll_lock:
@@ -873,12 +959,17 @@ CHILD_ENV = "STRATA_STATUS_GUI_CHILD"
 
 
 def run_status(sc, server_port, no_gui=False):
-    if no_gui or not sc.is_available():
-        show_status_panel(sc, server_port)
+    default_port = _default_port(sc)
+    server_port = _int(server_port, default_port)
+    if not _valid_port(server_port):
+        server_port = default_port
+
+    if not no_gui and os.environ.get(CHILD_ENV) == "1":
+        show_status_window(sc, server_port)
         return
 
-    if os.environ.get(CHILD_ENV) == "1":
-        show_status_window(sc, server_port)
+    if no_gui or not sc.is_available():
+        show_status_panel(sc, server_port)
         return
 
     sc.spawn_detached_gui(os.path.abspath(__file__), {CHILD_ENV: "1"}, [str(server_port)])
@@ -888,17 +979,17 @@ def run_status(sc, server_port, no_gui=False):
 def main():
     import argparse
 
-    parser = argparse.ArgumentParser(description="Strata speed status panel")
-    parser.add_argument("port", nargs="?", type=int, help="server port (default: from setup.json)")
-    parser.add_argument("-NoGui", dest="no_gui", action="store_true",
-                        help="force the console panel instead of the GUI window")
-    args = parser.parse_args()
-
     if sys.stdout is None:
-        sys.stdout = open(os.devnull, "w")
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
 
     if sys.stderr is None:
-        sys.stderr = open(os.devnull, "w")
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
+
+    parser = argparse.ArgumentParser(description="Strata speed status panel")
+    parser.add_argument("port", nargs="?", type=int, help="server port (default: from setup.json)")
+    parser.add_argument("-NoGui", "--no-gui", dest="no_gui", action="store_true",
+                        help="force the console panel instead of the GUI window")
+    args = parser.parse_args()
 
     sc = load_cli()
 
