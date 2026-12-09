@@ -1433,7 +1433,9 @@ STRATA_REPO = "Niko1221/Strata"
 
 # strata-coder's own repository and version stamp. CODER_VERSION is the single source of
 # truth for self-update: bump it here, tag the repo with the same value, and publish a
-# GitHub release; the quiet daily check and -Update compare against that tag.
+# GitHub release; the quiet daily check and -Update compare against that tag. Each release
+# also carries the strata_coder.zip asset (a flat "git archive --format=zip" of the tagged
+# tree) that the README's single-line install downloads via releases/latest/download.
 CODER_REPO = "ggilman/strata_coder"
 
 CODER_VERSION = "v1.0.2"

@@ -47,16 +47,17 @@ do not move the companions into a subfolder. Because you cloned the repo, `strat
 later refreshes these scripts too — no re-clone needed.
 
 **Or skip git entirely and install from the release zip in a single line.** From PowerShell this
-downloads the source zip of the newest release, unpacks it into `%USERPROFILE%\strata_coder`
-(replacing whatever sits there), and runs the setup:
+downloads the `strata_coder.zip` asset of the newest release (a flat archive - the scripts sit at
+its root), unpacks it into `%USERPROFILE%\strata_coder`, and runs the setup:
 
 ```
-$ProgressPreference='SilentlyContinue'; $t=(Invoke-RestMethod 'https://api.github.com/repos/ggilman/strata_coder/releases/latest').tag_name; $d="$env:USERPROFILE\strata_coder"; $z="$env:TEMP\strata_coder.zip"; $x="$env:TEMP\strata_coder_x"; Invoke-WebRequest "https://github.com/ggilman/strata_coder/archive/refs/tags/$t.zip" -OutFile $z; Expand-Archive $z $x -Force; if (Test-Path $d) { Remove-Item $d -Recurse -Force }; New-Item -ItemType Directory -Path $d | Out-Null; Move-Item "$x\*\*" $d; Remove-Item $x, $z -Recurse -Force; python "$d\strata-coder.py" -Setup
+curl.exe -sSL https://github.com/ggilman/strata_coder/releases/latest/download/strata_coder.zip -o $env:TEMP\strata_coder.zip; Expand-Archive $env:TEMP\strata_coder.zip $env:USERPROFILE\strata_coder -Force; python $env:USERPROFILE\strata_coder\strata-coder.py -Setup
 ```
 
-Point `$d` at another folder if you prefer. `-Update` works the same from a zip install: with no
-`.git` present it swaps in the newer release archive's scripts instead of running
-`git pull --ff-only`.
+`curl.exe` (not the `curl` alias) so it works in every PowerShell; point the destination at another
+folder if you prefer. `-Update` works the same from a zip install: with no `.git` present it swaps
+in the newer release archive's scripts instead of running `git pull --ff-only`. Every release
+carries the `strata_coder.zip` asset (a flat `git archive` of the tagged tree) that this line uses.
 
 ## Daily use
 
