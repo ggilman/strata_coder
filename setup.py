@@ -63,7 +63,12 @@ KV_LABELS = {"int8": "int8 (8-bit, default)", "k8v4": "k8v4 (8-bit K, 4-bit V)",
 
 
 def context_label(tokens):
-    if tokens == 0:
+    try:
+        tokens = int(tokens)
+    except (ValueError, TypeError):
+        tokens = 0
+
+    if tokens <= 0:
         return "0 (Strata recommendation)"
 
     label = "%dk (%d tokens)" % (tokens // 1024, tokens)
@@ -392,7 +397,7 @@ def offline_info_text(which):
                 "at that machine's own normal per-user locations, moves model folders on the "
                 "same drive and copies across drives, and fixes the copied settings to the new "
                 "paths.",
-    }[which]
+    }.get(which, "")
 
 
 def speed_nudge(variant, peers, ram_gb):
@@ -541,27 +546,56 @@ def _show_info_popup(parent, title, text, color="black"):
     return popup
 
 
+def _clean_child_env(sc, base_env=None):
+    """Return an environment copy without GUI child-process marker variables."""
+    env = dict(os.environ if base_env is None else base_env)
+    env.pop(CHILD_ENV, None)
+    offline_child_env = getattr(sc, "OFFLINE_GUI_CHILD_ENV", "STRATA_OFFLINE_GUI_CHILD")
+    env.pop(offline_child_env, None)
+    return env
+
+
 def _spawn_cli_in_terminal(sc, command, env=None):
     """Spawn strata-coder.py in a console/terminal window."""
-    options = {}
-
-    if env is not None:
-        options["env"] = env
+    options = {"env": _clean_child_env(sc, env)}
 
     if sc.IS_WINDOWS:
         if ctypes.windll.kernel32.GetConsoleWindow() == 0:
             options["creationflags"] = subprocess.CREATE_NEW_CONSOLE
     else:
-        for terminal in ("x-terminal-emulator", "xterm"):
-            path = shutil.which(terminal)
+        has_tty = False
+        try:
+            has_tty = bool(sys.stdin and sys.stdin.isatty() and sys.stdout and sys.stdout.isatty())
+        except (ValueError, AttributeError, OSError):
+            has_tty = False
 
-            if path:
-                command = [path, "-e"] + command
-                break
+        if not has_tty:
+            for terminal in ("x-terminal-emulator", "xterm"):
+                path = shutil.which(terminal)
 
-        options["start_new_session"] = True
+                if path:
+                    command = [path, "-e"] + list(command)
+                    break
+
+            options["start_new_session"] = True
 
     subprocess.Popen(command, **options)
+
+
+def _coerce_bool(val, default=True):
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("1", "true", "yes", "y", "on"):
+            return True
+        if low in ("0", "false", "no", "n", "off"):
+            return False
+    return default
 
 
 def run_setup_gui(sc, overrides=None):
@@ -575,8 +609,12 @@ def run_setup_gui(sc, overrides=None):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
+    if hasattr(sc, "_enable_dpi_awareness"):
+        sc._enable_dpi_awareness()
+
     overrides = overrides if isinstance(overrides, dict) else {}
-    saved = sc.read_json(sc.SETUP_PATH) or {}
+    raw_saved = sc.read_json(sc.SETUP_PATH)
+    saved = raw_saved if isinstance(raw_saved, dict) else {}
     ram_gb = sc._ram_gb()
 
     try:
@@ -584,50 +622,66 @@ def run_setup_gui(sc, overrides=None):
     except Exception:                                  # a probe that fails just loses the grading
         vram_mib = None
 
-    default_data_dir = overrides.get("dataDir") or sc.default_model_folder(saved)
+    override_data_dir = overrides.get("dataDir")
+    default_data_dir = (
+        override_data_dir.strip()
+        if isinstance(override_data_dir, str) and override_data_dir.strip()
+        else sc.default_model_folder(saved)
+    )
 
-    default_context = overrides.get("context")
+    raw_context = overrides.get("context")
 
-    if default_context is None:
-        default_context = sc.get_int_setting(saved.get("context"), 0)
+    if raw_context is None:
+        default_context = max(0, sc.get_int_setting(saved.get("context"), 0))
+    else:
+        default_context = max(0, sc.get_int_setting(raw_context, 0))
 
-    default_kv = overrides.get("kv") or str(saved.get("kv") or "int8")
-    default_port = overrides.get("port") or sc.saved_setup_port(saved)
+    raw_kv = overrides.get("kv") or saved.get("kv") or "int8"
+    default_kv = str(raw_kv).strip().lower() if isinstance(raw_kv, str) else "int8"
+    if default_kv not in KV_CHOICES:
+        default_kv = "int8"
 
+    raw_port = overrides.get("port")
+    override_port = sc.get_int_setting(raw_port, 0) if raw_port is not None else 0
+    default_port = (
+        override_port
+        if sc.PORT_MIN <= override_port <= sc.PORT_MAX
+        else sc.saved_setup_port(saved)
+    )
+
+    valid_isolations = ("none", "local", "docker", "podman") + (("wsl",) if os.name == "nt" else ())
     default_isolation = sc.saved_isolation(saved)
 
-    if "isolation" in overrides:
-        default_isolation = overrides["isolation"]
+    if "isolation" in overrides and isinstance(overrides["isolation"], str):
+        default_isolation = overrides["isolation"].strip().lower()
 
-    if default_isolation == "wsl" and os.name != "nt":
+    if default_isolation not in valid_isolations:
         default_isolation = "none"
 
+    valid_strata_isolations = ("none", "docker", "podman") + (("wsl",) if os.name == "nt" else ())
     default_strata_isolation = (
         sc.saved_strata_isolation(saved)
         if hasattr(sc, "saved_strata_isolation")
-        else str((saved or {}).get("strataIsolation") or "none").lower()
+        else str(saved.get("strataIsolation") or "none").strip().lower()
     )
 
-    if "strataIsolation" in overrides:
-        default_strata_isolation = overrides["strataIsolation"]
+    if "strataIsolation" in overrides and isinstance(overrides["strataIsolation"], str):
+        default_strata_isolation = overrides["strataIsolation"].strip().lower()
 
-    if default_strata_isolation == "local" or (
-        default_strata_isolation == "wsl" and os.name != "nt"
-    ):
+    if default_strata_isolation not in valid_strata_isolations:
         default_strata_isolation = "none"
 
-    default_start_opencode = overrides.get("startOpencode")
-
-    if default_start_opencode is None:
-        default_start_opencode = (saved or {}).get("startOpencode")
-
-    if default_start_opencode is None:
-        default_start_opencode = True
+    raw_start_opencode = overrides.get("startOpencode")
+    if raw_start_opencode is None:
+        raw_start_opencode = saved.get("startOpencode")
+    default_start_opencode = _coerce_bool(raw_start_opencode, True)
 
     variant_override = overrides.get("variant")
-    family, model = (variant_override
-                     if isinstance(variant_override, (list, tuple)) and len(variant_override) == 2
-                     else ("", ""))
+    if (isinstance(variant_override, (list, tuple)) and len(variant_override) == 2):
+        family = str(variant_override[0] or "")
+        model = str(variant_override[1] or "")
+    else:
+        family, model = ("", "")
 
     default_variant = sc.pick_variant_default(family, model, saved, ram_gb, vram_mib) or \
         sc.pick_best_variant(sc.VARIANTS, ram_gb, vram_mib) or sc.VARIANTS[0]
@@ -719,7 +773,8 @@ def run_setup_gui(sc, overrides=None):
     present_map = {}
 
     def refresh_variants(*_args):
-        cur_dir = data_dir_var.get().strip() or default_data_dir
+        raw_dir = data_dir_var.get().strip()
+        cur_dir = os.path.normpath(os.path.expanduser(raw_dir)) if raw_dir else default_data_dir
         selection = variant_list.curselection()
         picked_idx = selection[0] if selection else default_index
         yview = variant_list.yview()
@@ -732,9 +787,10 @@ def run_setup_gui(sc, overrides=None):
             variant_list.insert(
                 tk.END,
                 variant_label(v, grade, v is fastest_variant, present=is_present))
-            variant_list.itemconfig(index, foreground=GUI_GRADE_COLORS[grade])
+            variant_list.itemconfig(index, foreground=GUI_GRADE_COLORS.get(grade, "black"))
 
-        variant_list.selection_set(picked_idx)
+        if variant_rows:
+            variant_list.selection_set(min(max(0, picked_idx), len(variant_rows) - 1))
         if yview:
             variant_list.yview_moveto(yview[0])
 
@@ -751,7 +807,7 @@ def run_setup_gui(sc, overrides=None):
             variant_list.selection_set(default_index)
             selection = variant_list.curselection()
 
-        return selection[0]
+        return selection[0] if selection else 0
 
     def info_popup(title, text, color="black"):
         return _show_info_popup(root, title, text, color)
@@ -765,7 +821,7 @@ def run_setup_gui(sc, overrides=None):
                    variant_info_text(sc, v, grade, note, ram_gb, v is best_variant,
                                      v is fastest_variant, variant_rows,
                                      present=present_map.get(index, False)),
-                   GUI_GRADE_COLORS[grade])
+                   GUI_GRADE_COLORS.get(grade, "black"))
 
     ttk.Button(body, text="\u24d8", width=4, command=show_variant_info).grid(
         row=1, column=3, sticky="nw", padx=(6, 0))
@@ -776,10 +832,11 @@ def run_setup_gui(sc, overrides=None):
     data_dir_entry.bind("<FocusOut>", refresh_variants)
 
     def browse():
-        picked = filedialog.askdirectory(title="Model folder",
-                                         initialdir=data_dir_var.get() or os.path.expanduser("~"))
+        raw_cur = data_dir_var.get().strip()
+        init_dir = os.path.expanduser(raw_cur) if raw_cur else os.path.expanduser("~")
+        picked = filedialog.askdirectory(title="Model folder", initialdir=init_dir)
         if picked:
-            data_dir_var.set(os.path.normpath(picked))
+            data_dir_var.set(os.path.abspath(os.path.expanduser(picked)))
             refresh_variants()
 
     ttk.Button(body, text="Browse...", width=10, command=browse).grid(row=3, column=2,
@@ -928,48 +985,76 @@ def run_setup_gui(sc, overrides=None):
     engine_status.grid(row=15, column=1, sticky="w", padx=(12, 0))
 
     def do_purge_engine():
-        state_json = sc.read_json(sc.STATE_PATH) or {}
-        strata_settings = sc.read_json(sc.STRATA_SETTINGS_PATH) or {}
+        raw_state = sc.read_json(sc.STATE_PATH)
+        state_json = raw_state if isinstance(raw_state, dict) else {}
+        raw_settings = sc.read_json(sc.STRATA_SETTINGS_PATH)
+        strata_settings = raw_settings if isinstance(raw_settings, dict) else {}
 
-        roots = []
+        raw_roots = []
 
         if isinstance(state_json.get("StrataRoot"), str) and state_json["StrataRoot"]:
-            roots.append(state_json["StrataRoot"])
+            raw_roots.append(state_json["StrataRoot"])
 
         installs = strata_settings.get("installs")
         if isinstance(installs, list):
             for entry in installs:
                 if isinstance(entry, str) and entry:
-                    roots.append(entry)
+                    raw_roots.append(entry)
                 elif isinstance(entry, dict) and isinstance(entry.get("root"), str) and entry["root"]:
-                    roots.append(entry["root"])
+                    raw_roots.append(entry["root"])
         elif isinstance(installs, dict):
             for val in installs.values():
                 if isinstance(val, str) and val:
-                    roots.append(val)
+                    raw_roots.append(val)
                 elif isinstance(val, dict) and isinstance(val.get("root"), str) and val["root"]:
-                    roots.append(val["root"])
+                    raw_roots.append(val["root"])
 
-        roots.extend(sc.glob.glob(os.path.join(sc.APP_DIR, "strata*")))
+        unpack_dir = getattr(sc, "UNPACK_DIR", "")
+        for candidate in sc.glob.glob(os.path.join(sc.APP_DIR, "strata*")):
+            if os.path.isdir(candidate) and candidate != unpack_dir:
+                raw_roots.append(candidate)
 
+        roots = []
         searched = set()
+        resolve_fn = getattr(sc, "resolve_strata_root", None)
+        app_dir_real = os.path.normcase(os.path.realpath(sc.APP_DIR)) if getattr(sc, "APP_DIR", "") else ""
+
+        for raw_dir in raw_roots:
+            if not isinstance(raw_dir, str) or not raw_dir:
+                continue
+            resolved = resolve_fn(raw_dir) if callable(resolve_fn) else raw_dir
+            if not resolved and app_dir_real and os.path.isdir(raw_dir):
+                try:
+                    raw_real = os.path.normcase(os.path.realpath(raw_dir))
+                    if os.path.commonpath([app_dir_real, raw_real]) == app_dir_real:
+                        resolved = raw_dir
+                except ValueError:
+                    pass
+            if not resolved or not os.path.isdir(resolved):
+                continue
+            norm_root = os.path.normcase(os.path.realpath(resolved))
+            if norm_root in searched:
+                continue
+            searched.add(norm_root)
+            roots.append(resolved)
+
         deleted = []
         failed = []
         raw_data_dir = data_dir_var.get().strip()
-        data_dir = os.path.normpath(os.path.expanduser(raw_data_dir)) if raw_data_dir else ""
+        data_dir = os.path.abspath(os.path.expanduser(raw_data_dir)) if raw_data_dir else ""
 
-        for root_dir in roots:
-            if not isinstance(root_dir, str) or not root_dir or not os.path.isdir(root_dir) or root_dir in searched:
-                continue
-
-            searched.add(root_dir)
-
+        for idx, root_dir in enumerate(roots or [""]):
             try:
-                removed, failures = sc.delete_strata_engine(root_dir, data_dir)
-                deleted += removed
-                failed += failures
+                removed, failures = sc.delete_strata_engine(
+                    root_dir, data_dir if idx == 0 else "")
+                for item in removed:
+                    if item not in deleted:
+                        deleted.append(item)
+                for item in failures:
+                    if item not in failed:
+                        failed.append(item)
             except OSError as exc:
-                failed.append("%s (%s)" % (root_dir, exc.strerror or exc))
+                failed.append("%s (%s)" % (root_dir or data_dir, exc.strerror or exc))
 
         if deleted:
             text = ("removed %d engine file(s); -Setup re-creates it on the next run (needs network)"
@@ -1015,7 +1100,7 @@ def run_setup_gui(sc, overrides=None):
             messagebox.showerror("Strata Coder setup", "The model folder cannot be empty.")
             return
 
-        data_dir = os.path.normpath(os.path.expanduser(data_dir))
+        data_dir = os.path.abspath(os.path.expanduser(data_dir))
 
         if os.path.isfile(data_dir):
             messagebox.showerror(
@@ -1037,7 +1122,8 @@ def run_setup_gui(sc, overrides=None):
 
         port_text = port_var.get().strip()
 
-        if not port_text.isdecimal() or not sc.PORT_MIN <= int(port_text) <= sc.PORT_MAX:
+        if (not port_text.isascii() or not port_text.isdecimal()
+                or not sc.PORT_MIN <= int(port_text) <= sc.PORT_MAX):
             messagebox.showerror("Strata Coder setup",
                                  "Port must be a number from %d through %d."
                                  % (sc.PORT_MIN, sc.PORT_MAX))
@@ -1055,8 +1141,11 @@ def run_setup_gui(sc, overrides=None):
             "strataIsolation": strata_isolation_var.get(),
             "startOpencode": start_oc,
         }
-        if overrides.get("tune"):
-            outcome["result"]["tune"] = overrides["tune"]
+        raw_tune = overrides.get("tune")
+        if raw_tune is True:
+            outcome["result"]["tune"] = "thorough"
+        elif isinstance(raw_tune, str) and raw_tune.strip().lower() in ("thorough", "quick"):
+            outcome["result"]["tune"] = raw_tune.strip().lower()
 
         root.destroy()
 
@@ -1079,23 +1168,35 @@ CHILD_ENV = "STRATA_SETUP_GUI_CHILD"
 
 
 def apply_setup(sc, result):
+    data_dir = os.path.abspath(os.path.expanduser(str(result["dataDir"])))
+    context = max(0, sc.get_int_setting(result.get("context"), 0))
+    kv = str(result.get("kv") or "int8").strip().lower()
+    if kv not in KV_CHOICES:
+        kv = "int8"
+    port = sc.get_int_setting(result.get("port"), sc.DEFAULT_PORT)
+    if not (sc.PORT_MIN <= port <= sc.PORT_MAX):
+        port = sc.DEFAULT_PORT
+
     command = [
         sys.executable, CLI_PATH, "-Setup",
-        "-Family", result["family"],
-        "-Model", result["model"],
-        "-DataDir", result["dataDir"],
-        "-Context", str(result["context"]),
-        "-Kv", result["kv"],
-        "-Port", str(result["port"]),
-        "-Isolation", result["isolation"],
-        "-StrataIsolation", result.get("strataIsolation", "none"),
+        "-Family", str(result["family"]),
+        "-Model", str(result["model"]),
+        "-DataDir", data_dir,
+        "-Context", str(context),
+        "-Kv", kv,
+        "-Port", str(port),
+        "-Isolation", str(result.get("isolation") or "none"),
+        "-StrataIsolation", str(result.get("strataIsolation") or "none"),
         "-StartOpencode" if result.get("startOpencode", True) else "-NoOpencode",
         "-NoAlias",
         "-NoGui",
     ]
 
-    if result.get("tune"):
-        command += ["-Tune", str(result["tune"])]
+    raw_tune = result.get("tune")
+    if raw_tune is True:
+        command += ["-Tune", "thorough"]
+    elif isinstance(raw_tune, str) and raw_tune.strip().lower() in ("thorough", "quick"):
+        command += ["-Tune", raw_tune.strip().lower()]
 
     _spawn_cli_in_terminal(sc, command)
 
@@ -1109,14 +1210,23 @@ def run_make_offline_gui(sc, prefill=None):
     import tkinter as tk
     from tkinter import filedialog, messagebox, ttk
 
+    if hasattr(sc, "_enable_dpi_awareness"):
+        sc._enable_dpi_awareness()
+
     prefill = prefill if isinstance(prefill, dict) else {}
     prefill_items = prefill.get("items") if isinstance(prefill.get("items"), dict) else {}
     prefill_models = prefill.get("models") if isinstance(prefill.get("models"), dict) else {}
 
-    saved = sc.read_json(sc.SETUP_PATH) or {}
+    raw_saved = sc.read_json(sc.SETUP_PATH)
+    saved = raw_saved if isinstance(raw_saved, dict) else {}
     found_models = sc.find_local_models(saved)
 
-    default_dest = prefill.get("dest") or sc.default_bundle_folder()
+    prefill_dest = prefill.get("dest")
+    default_dest = (
+        prefill_dest.strip()
+        if isinstance(prefill_dest, str) and prefill_dest.strip()
+        else sc.default_bundle_folder()
+    )
 
     root = tk.Tk()
     root.title("Strata Coder offline bundle")
@@ -1222,11 +1332,12 @@ def run_make_offline_gui(sc, prefill=None):
     ttk.Entry(body, textvariable=dest_var, width=72).grid(row=dest_line, column=1, sticky="w")
 
     def browse():
-        picked = filedialog.askdirectory(title="Bundle folder",
-                                         initialdir=dest_var.get() or os.path.expanduser("~"))
+        raw_cur = dest_var.get().strip()
+        init_dir = os.path.expanduser(raw_cur) if raw_cur else os.path.expanduser("~")
+        picked = filedialog.askdirectory(title="Bundle folder", initialdir=init_dir)
 
         if picked:
-            dest_var.set(os.path.normpath(picked))
+            dest_var.set(os.path.abspath(os.path.expanduser(picked)))
 
     ttk.Button(body, text="Browse...", width=10, command=browse).grid(
         row=dest_line, column=2, sticky="w", padx=(6, 0))
@@ -1240,7 +1351,7 @@ def run_make_offline_gui(sc, prefill=None):
             messagebox.showerror("Strata Coder offline bundle", "Pick the bundle folder.")
             return
 
-        dest = os.path.normpath(os.path.expanduser(dest))
+        dest = os.path.abspath(os.path.expanduser(dest))
 
         if os.path.isfile(dest):
             messagebox.showerror(
@@ -1274,12 +1385,14 @@ def run_make_offline_gui(sc, prefill=None):
 def apply_make_offline(sc, result):
     command = [sys.executable, CLI_PATH, "-MakeOffline", "-NoGui"]
 
-    if result.get("dest"):
-        command += ["-Dest", result["dest"]]
+    raw_dest = result.get("dest")
+    dest = os.path.abspath(os.path.expanduser(str(raw_dest))) if raw_dest else ""
+    if dest:
+        command += ["-Dest", dest]
 
-    env = dict(os.environ)
+    env = _clean_child_env(sc)
     env[sc.OFFLINE_SELECTION_ENV] = json.dumps({
-        "dest": result.get("dest") or "",
+        "dest": dest,
         "items": result.get("items") or {},
         "models": result.get("models") or {},
     })
@@ -1307,8 +1420,9 @@ def main():
 
     sc = load_cli()
 
-    if os.environ.get(sc.OFFLINE_GUI_CHILD_ENV) is not None:
-        payload = _parse_json_env(os.environ.get(sc.OFFLINE_GUI_CHILD_ENV))
+    offline_raw = os.environ.pop(sc.OFFLINE_GUI_CHILD_ENV, None)
+    if offline_raw is not None:
+        payload = _parse_json_env(offline_raw)
 
         result = run_make_offline_gui(sc, payload.get("prefill"))
 
@@ -1317,7 +1431,8 @@ def main():
 
         return
 
-    if os.environ.get(CHILD_ENV) is None:
+    setup_raw = os.environ.pop(CHILD_ENV, None)
+    if setup_raw is None:
         if not sc.is_available():
             raise SystemExit("no display available for the setup window - run: "
                              "python strata-coder.py -Setup -NoGui")
@@ -1325,7 +1440,7 @@ def main():
         sc.spawn_detached_gui(os.path.abspath(__file__), {CHILD_ENV: "{}"})
         return
 
-    result = run_setup_gui(sc, _parse_json_env(os.environ.get(CHILD_ENV)))
+    result = run_setup_gui(sc, _parse_json_env(setup_raw))
 
     if result is None:
         return
