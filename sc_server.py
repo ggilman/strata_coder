@@ -11,6 +11,7 @@ import urllib
 import urllib.error
 import urllib.request
 import sc_data
+import sc_util
 from sc_paths import IS_WINDOWS
 
 _MAX_RESPONSE_BYTES = 1024 * 1024
@@ -162,6 +163,7 @@ def strata_server_processes():
             proc = subprocess.run(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
                 capture_output=True, text=True, errors="replace", timeout=15,
+                creationflags=sc_util.no_window_flags(),
             )
             for line in (proc.stdout or "").splitlines():
                 parts = line.split("\t", 1)
@@ -216,6 +218,7 @@ def _process_command(pid):
                  "\"ProcessId = %d AND (Name = 'python.exe' OR Name = 'pythonw.exe' OR Name = 'python3.exe')\") | "
                  "ForEach-Object { ($_.CommandLine -replace '[\\r\\n]+', ' ') }" % valid_pid],
                 capture_output=True, text=True, errors="replace", timeout=15,
+                creationflags=sc_util.no_window_flags(),
             )
             return (proc.stdout or "").strip() or None
         except Exception:

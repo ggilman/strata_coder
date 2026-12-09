@@ -166,6 +166,7 @@ def stop_strata_wsl(on_port=0):
             proc = subprocess.run(
                 [wsl] + distro_args + ["-u", "root", "--", "systemctl", "is-active", unit],
                 capture_output=True, text=True, errors="replace", timeout=15,
+                creationflags=sc_util.no_window_flags(),
             )
             if (proc.stdout or "").strip() == "active":
                 was_active = True
@@ -174,12 +175,14 @@ def stop_strata_wsl(on_port=0):
             proc_cat = subprocess.run(
                 [wsl] + distro_args + ["-u", "root", "--", "systemctl", "show", "-p", "ExecStart", sc_data.WSL_STRATA_UNIT],
                 capture_output=True, text=True, errors="replace", timeout=15,
+                creationflags=sc_util.no_window_flags(),
             )
             detected_port = _wsl_extract_strata_port(proc_cat.stdout)
             if detected_port is None:
                 proc_rel = subprocess.run(
                     [wsl] + distro_args + ["-u", "root", "--", "systemctl", "show", "-p", "ExecStart", sc_data.WSL_STRATA_RELAY_UNIT],
                     capture_output=True, text=True, errors="replace", timeout=15,
+                    creationflags=sc_util.no_window_flags(),
                 )
                 detected_port = _wsl_extract_strata_port(proc_rel.stdout)
             if detected_port is not None and detected_port != on_port:
@@ -189,11 +192,13 @@ def stop_strata_wsl(on_port=0):
             subprocess.run(
                 [wsl] + distro_args + ["-u", "root", "--", "systemctl", "stop", unit],
                 capture_output=True, text=True, errors="replace", timeout=15,
+                creationflags=sc_util.no_window_flags(),
             )
 
         subprocess.run(
             [wsl] + distro_args + ["-u", "root", "--", "machinectl", "terminate", sc_data.WSL_STRATA_MACHINE],
             capture_output=True, text=True, errors="replace", timeout=15,
+            creationflags=sc_util.no_window_flags(),
         )
 
         if was_active:
@@ -228,6 +233,7 @@ def isolated_strata_ports():
                     proc = subprocess.run(
                         [wsl] + distro_args + ["-u", "root", "--", "systemctl", "is-active", unit],
                         capture_output=True, text=True, errors="replace", timeout=15,
+                        creationflags=sc_util.no_window_flags(),
                     )
                     if (proc.stdout or "").strip() == "active":
                         is_active = True
@@ -236,12 +242,14 @@ def isolated_strata_ports():
                     proc_cat = subprocess.run(
                         [wsl] + distro_args + ["-u", "root", "--", "systemctl", "show", "-p", "ExecStart", sc_data.WSL_STRATA_UNIT],
                         capture_output=True, text=True, errors="replace", timeout=15,
+                        creationflags=sc_util.no_window_flags(),
                     )
                     p = _wsl_extract_strata_port(proc_cat.stdout)
                     if p is None:
                         proc_rel = subprocess.run(
                             [wsl] + distro_args + ["-u", "root", "--", "systemctl", "show", "-p", "ExecStart", sc_data.WSL_STRATA_RELAY_UNIT],
                             capture_output=True, text=True, errors="replace", timeout=15,
+                            creationflags=sc_util.no_window_flags(),
                         )
                         p = _wsl_extract_strata_port(proc_rel.stdout)
                     if p is not None and p not in ports:
