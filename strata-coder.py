@@ -978,13 +978,24 @@ def platform_machine():
     return platform.machine()
 
 
+def _safe_mtime(path):
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return 0
+
+
+def _unescape_mount_path(raw):
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), raw)
+
+
 def first_mount_with_space(need_gb, exclude):
     if IS_WINDOWS:
         try:
             excluded_drive = os.path.splitdrive(os.path.abspath(exclude))[0].lower() if exclude else ""
             buf = ctypes.create_unicode_buffer(256)
-            ctypes.windll.kernel32.GetLogicalDriveStringsW(255, buf)
-            roots = [r for r in buf.value.split("\0") if r]
+            n = ctypes.windll.kernel32.GetLogicalDriveStringsW(255, buf)
+            roots = [r for r in buf[:max(0, int(n))].split("\0") if r]
             candidates = []
             for root in roots:
                 if excluded_drive and os.path.splitdrive(root)[0].lower() == excluded_drive:
@@ -1000,15 +1011,34 @@ def first_mount_with_space(need_gb, exclude):
             return None
 
     best = None
+    excl_abs = os.path.abspath(exclude) if exclude else ""
+    excl_dev = None
+    if excl_abs:
+        try:
+            excl_dev = os.stat(existing_ancestor(excl_abs)).st_dev
+        except OSError:
+            excl_dev = None
     try:
         with open("/proc/mounts") as handle:
             for line in handle:
                 parts = line.split()
                 if len(parts) < 2 or not parts[0].startswith("/dev/"):
                     continue
-                mount = parts[1]
-                if mount == os.path.abspath(exclude) or os.path.abspath(exclude).startswith(mount + "/"):
+                if parts[0].startswith("/dev/loop"):
                     continue
+                if len(parts) >= 4 and "ro" in parts[3].split(","):
+                    continue
+                mount = _unescape_mount_path(parts[1])
+                if mount in ("/boot", "/proc", "/sys", "/dev", "/run") or mount.startswith(
+                    ("/boot/", "/proc/", "/sys/", "/dev/", "/run/", "/snap/")
+                ):
+                    continue
+                try:
+                    if excl_dev is not None and os.stat(mount).st_dev == excl_dev:
+                        continue
+                except OSError:
+                    if excl_abs and (mount == excl_abs or excl_abs.startswith(mount.rstrip("/") + "/")):
+                        continue
                 try:
                     if shutil.disk_usage(mount).free >= need_gb * (1024 ** 3):
                         best = mount
@@ -1105,6 +1135,11 @@ def main():
             # best effort: a WSL relay left behind by an interrupted sandbox session
             stop_wsl = wsl_exe()
             stop_distro = (os.environ.get(WSL_DISTRO_ENV) or "").strip()
+            if stop_distro and (
+                stop_distro.startswith("-")
+                or any(ch < " " or ch == "\x7f" for ch in stop_distro)
+            ):
+                stop_distro = ""
 
             if stop_wsl:
                 subprocess.run([stop_wsl] + (["-d", stop_distro] if stop_distro else []) +
@@ -1127,8 +1162,8 @@ def main():
             os.makedirs(LOG_DIR, exist_ok=True)
 
             logs = sorted(
-                glob.glob(os.path.join(LOG_DIR, "run-*.log")),
-                key=lambda p: os.path.getmtime(p),
+                glob.glob(os.path.join(glob.escape(LOG_DIR), "run-*.log")),
+                key=_safe_mtime,
                 reverse=True,
             )
             for stale in logs[LOG_KEEP - 1:]:
@@ -1220,6 +1255,8 @@ def main():
         # --------------------------------------------------------------------------------------------
 
         saved_setup = read_json(SETUP_PATH)
+        if not isinstance(saved_setup, dict):
+            saved_setup = None
 
         if state["setup"] and not state["check_only"]:
             if run_setup_menu(state):
@@ -1227,6 +1264,8 @@ def main():
                 sys.exit(0)
 
             saved_setup = prompt_setup_params(spec, state)
+            if not isinstance(saved_setup, dict):
+                saved_setup = None
         elif state["setup"]:
             write_warn("the -Setup menu was skipped because -CheckOnly changes nothing")
 
@@ -1234,20 +1273,24 @@ def main():
         model_filter = state["model"]
 
         if saved_setup:
-            if not family_filter and saved_setup.get("family"):
-                family_filter = saved_setup["family"]
+            if not family_filter and isinstance(saved_setup.get("family"), str) and saved_setup["family"].strip():
+                family_filter = saved_setup["family"].strip()
 
-            if not model_filter and saved_setup.get("model"):
-                model_filter = saved_setup["model"]
+            if not model_filter and isinstance(saved_setup.get("model"), str) and saved_setup["model"].strip():
+                model_filter = saved_setup["model"].strip()
 
             if not state["context_specified"]:
-                state["context"] = get_int_setting(saved_setup.get("context"), state["context"])
+                saved_ctx = get_int_setting(saved_setup.get("context"), state["context"])
+                if saved_ctx >= 0:
+                    state["context"] = saved_ctx
 
             if not state["kv_specified"] and saved_setup.get("kv"):
-                state["kv"] = str(saved_setup["kv"])
+                saved_kv = str(saved_setup["kv"]).strip()
+                if saved_kv in ("int8", "k8v4", "q4_0"):
+                    state["kv"] = saved_kv
 
-            if not state["data_dir_specified"] and saved_setup.get("dataDir"):
-                state["data_dir"] = saved_setup["dataDir"]
+            if not state["data_dir_specified"] and isinstance(saved_setup.get("dataDir"), str) and saved_setup["dataDir"].strip():
+                state["data_dir"] = saved_setup["dataDir"].strip()
 
             if not state["port_specified"]:
                 saved_port = get_int_setting(saved_setup.get("port"), 0)
@@ -1354,21 +1397,25 @@ def main():
         write_step("Looking for existing installations")
 
         strata_settings = read_json(STRATA_SETTINGS_PATH)
+        if not isinstance(strata_settings, dict):
+            strata_settings = None
         state_json = read_json(STATE_PATH)
+        if not isinstance(state_json, dict):
+            state_json = None
 
         roots = []
 
-        if state_json and state_json.get("StrataRoot"):
+        if state_json and isinstance(state_json.get("StrataRoot"), str) and state_json["StrataRoot"]:
             roots.append(state_json["StrataRoot"])
 
         if os.path.isdir(APP_DIR):
-            strata_dirs = [d for d in glob.glob(os.path.join(APP_DIR, "strata*"))
+            strata_dirs = [d for d in glob.glob(os.path.join(glob.escape(APP_DIR), "strata*"))
                            if os.path.isdir(d) and d != UNPACK_DIR]
-            strata_dirs.sort(key=lambda d: os.path.getmtime(d), reverse=True)
+            strata_dirs.sort(key=_safe_mtime, reverse=True)
             roots.extend(strata_dirs)
 
-        if strata_settings and strata_settings.get("installs"):
-            roots.extend(strata_settings["installs"])
+        if strata_settings and isinstance(strata_settings.get("installs"), list):
+            roots.extend(p for p in strata_settings["installs"] if isinstance(p, str) and p)
 
         seen = set()
         resolved_roots = []
@@ -1427,7 +1474,7 @@ def main():
             newest_coder = check_repo_update(CODER_REPO, CODER_VERSION, "coder")
 
             if newest_coder:
-                if state["update"]:
+                if state["update"] and not os.environ.get("STRATA_CODER_SELF_UPDATED"):
                     write_info("strata-coder update available: %s -> %s"
                                % (CODER_VERSION, newest_coder))
                     write_step("Updating strata-coder itself")
@@ -1436,9 +1483,12 @@ def main():
                         write_ok("strata-coder updated to %s; restarting the run on the new "
                                  "code" % newest_coder)
                         close_session_resources()
-                        proc = subprocess.run([sys.executable, SCRIPT_PATH] + sys.argv[1:])
+                        child_env = dict(os.environ)
+                        child_env["STRATA_CODER_SELF_UPDATED"] = "1"
+                        proc = subprocess.run([sys.executable, SCRIPT_PATH] + sys.argv[1:],
+                                              env=child_env)
                         sys.exit(proc.returncode)
-                else:
+                elif not state["update"]:
                     write_info("strata-coder %s is available (%s installed); run strata-coder "
                                "-Update to upgrade" % (newest_coder, CODER_VERSION))
 
@@ -1467,6 +1517,10 @@ def main():
 
             if not open_code_release:
                 write_warn("skipping the OpenCode update check; continuing with the installed version")
+            elif not is_safe_version(open_code_release.get("tag_name")):
+                write_warn("skipping the OpenCode update check; the release tag '%s' is not a safe "
+                           "version string" % open_code_release.get("tag_name"))
+                open_code_release = None
             elif str(open_code_release.get("tag_name", "")).lstrip("v") == \
                     (open_code_version or "").strip().lstrip("v"):
                 write_ok("OpenCode is up to date")
@@ -1486,6 +1540,10 @@ def main():
 
                 if not rg_release:
                     write_warn("skipping the ripgrep update check; continuing with the installed version")
+                elif not is_safe_version(rg_release.get("tag_name")):
+                    write_warn("skipping the ripgrep update check; the release tag '%s' is not a safe "
+                               "version string" % rg_release.get("tag_name"))
+                    rg_release = None
                 elif str(rg_release.get("tag_name", "")).lstrip("v") == \
                         str((state_json or {}).get("RipgrepVersion") or "").strip().lstrip("v"):
                     write_ok("ripgrep is up to date")
@@ -1536,8 +1594,8 @@ def main():
 
         known_data_dir = None
 
-        if (strata_settings and strata_settings.get("data_dir")
-                and os.path.exists(strata_settings["data_dir"])):
+        if (strata_settings and isinstance(strata_settings.get("data_dir"), str)
+                and strata_settings["data_dir"] and os.path.exists(strata_settings["data_dir"])):
             known_data_dir = strata_settings["data_dir"]
 
         if state["data_dir"]:
@@ -1562,9 +1620,15 @@ def main():
                 hf_hub = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
 
             repo_dir = os.path.join(hf_hub, "models--" + variant["repo"].replace("/", "--"))
+            snapshots_dir = os.path.join(repo_dir, "snapshots")
 
-            if os.path.isdir(os.path.join(repo_dir, "snapshots")):
-                for snap in sorted(glob.glob(os.path.join(repo_dir, "snapshots", "*"))):
+            if os.path.isdir(snapshots_dir):
+                try:
+                    snap_names = sorted(os.listdir(snapshots_dir))
+                except OSError:
+                    snap_names = []
+                for snap_name in snap_names:
+                    snap = os.path.join(snapshots_dir, snap_name)
                     for candidate in (snap, os.path.join(snap, variant["model"])):
                         if (count_matching(candidate, shard_filter) >= 1
                                 and count_matching(candidate, any_shard_filter) >= 2):
@@ -1611,7 +1675,11 @@ def main():
             same_drive = (os.path.splitdrive(data_dir)[0].lower()
                           == os.path.splitdrive(APP_DIR)[0].lower())
         else:
-            same_drive = True
+            try:
+                same_drive = (os.stat(existing_ancestor(data_dir)).st_dev
+                              == os.stat(existing_ancestor(APP_DIR)).st_dev)
+            except OSError:
+                same_drive = True
 
         tools_free_gb = get_free_gb(APP_DIR)
 
@@ -1843,7 +1911,9 @@ def main():
             write_skip("model already configured")
 
             if server_running:
-                target_cfg = read_json(os.path.join(strata_root, "strata-%s.json" % tag)) or {}
+                target_cfg = read_json(os.path.join(strata_root, "strata-%s.json" % tag))
+                if not isinstance(target_cfg, dict):
+                    target_cfg = {}
                 expected_model = str(target_cfg.get("model_name") or "").strip()
                 running_health = health or strata_health(port)
                 running_model = _clean_server_text((running_health or {}).get("model")).strip()
@@ -1872,9 +1942,14 @@ def main():
 
             release = open_code_release or get_latest_release("anomalyco/opencode")
 
-            if not release:
+            if not isinstance(release, dict):
                 fail("could not contact GitHub for the OpenCode release.",
                      "Check network access and run the script again.")
+
+            release_tag = release.get("tag_name")
+            if not is_safe_version(release_tag):
+                fail("the OpenCode release tag '%s' is not a safe version string."
+                     % _clean_server_text(release_tag))
 
             if spec["avx2"] is False:
                 asset_name = "opencode-windows-x64-baseline.zip" if IS_WINDOWS \
@@ -1883,11 +1958,16 @@ def main():
                 asset_name = "opencode-windows-x64.zip" if IS_WINDOWS \
                     else "opencode-linux-x64.tar.gz"
 
-            asset = next((a for a in release.get("assets", []) if a.get("name") == asset_name), None)
+            assets = release.get("assets") if isinstance(release.get("assets"), list) else []
+            asset = next(
+                (a for a in assets if isinstance(a, dict) and a.get("name") == asset_name
+                 and isinstance(a.get("browser_download_url"), str)),
+                None,
+            )
 
             if not asset:
                 fail("OpenCode release %s does not contain %s."
-                     % (release.get("tag_name"), asset_name))
+                     % (release_tag, asset_name))
 
             zip_path = os.path.join(DOWNLOAD_DIR, asset_name)
             stage = os.path.join(APP_DIR, "opencode-unpack")
@@ -2086,8 +2166,8 @@ def main():
             if not os.path.isfile(python):
                 fail("Strata Python environment was not found: %s" % python)
 
-            if not os.path.isfile(strata_config_path):
-                fail("Strata model configuration was not found: %s" % strata_config_path)
+            if not os.path.isfile(strata_config_path) or not isinstance(strata_config, dict):
+                fail("Strata model configuration was not found or is invalid: %s" % strata_config_path)
 
             os.makedirs(LOG_DIR, exist_ok=True)
 
@@ -2125,10 +2205,10 @@ def main():
                 if sandbox_backend:
                     env["STRATA_ALLOWED_HOSTS"] = "%s,host.docker.internal" % SANDBOX_RELAY
 
-                    if host_bind_args[-1] == "0.0.0.0":
+                    if host_bind_args and host_bind_args[-1] == "0.0.0.0":
                         write_info("the server will listen on 0.0.0.0 so the container can reach it; "
                                    "the machine's firewall must block other devices")
-                    else:
+                    elif host_bind_args:
                         write_info("the server will listen on %s (the sandbox bridge) so the "
                                    "container can reach it" % host_bind_args[-1])
 
@@ -2180,7 +2260,7 @@ def main():
                     iso_log = os.path.join(WSL_DIR, "strata-run", "engine.log")
                     if os.path.isfile(iso_log):
                         show_log_tail(iso_log, 15)
-                elif strata_config and strata_config.get("log"):
+                elif strata_config and isinstance(strata_config.get("log"), str) and strata_config["log"]:
                     show_log_tail(strata_config["log"], 15)
 
                 if server_process.poll() is None or strata_sandbox_backend or strata_wsl_handle:
@@ -2217,7 +2297,10 @@ def main():
 
         write_step("Verifying the Strata API for OpenCode")
 
-        served_models = strata_models(port)
+        served_models = [
+            m for m in (strata_models(port) or [])
+            if isinstance(m, dict) and m.get("id") is not None
+        ]
 
         if len(served_models) == 0:
             fail("Strata is healthy on port %d, but /v1/models returned no usable model IDs." % port,
@@ -2230,12 +2313,15 @@ def main():
             model_info = served_models[0]
 
         if not model_info:
-            available_ids = ", ".join(str(m.get("id")) for m in served_models)
+            available_ids = ", ".join(_clean_server_text(m.get("id")) for m in served_models)
             fail("could not match Strata health model '%s' to a /v1/models model ID."
-                 % health.get("model"),
+                 % _clean_server_text(health.get("model")),
                  "Available model IDs: %s" % available_ids)
 
         model_id = _clean_server_text(model_info["id"]).strip()
+        if not model_id:
+            fail("Strata /v1/models returned an empty model ID on port %d." % port,
+                 "Review %s and check http://127.0.0.1:%d/v1/models." % (server_log, port))
 
         write_info("Strata health model: %s" % _clean_server_text(health.get("model")))
         write_info("OpenAI API model ID: %s" % model_id)
