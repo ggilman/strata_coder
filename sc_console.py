@@ -3,6 +3,8 @@
 # old inline behavior (virtual-terminal probe + COLOR_ON at import).
 
 import ctypes
+import errno
+import os
 import shutil
 import sys
 import time
@@ -16,11 +18,26 @@ if IS_WINDOWS:
 else:
     import fcntl
 
+_UNSAFE_UNICODE_CONTROL = frozenset({
+    "\u061c", "\u200e", "\u200f",
+    "\u2028", "\u2029",
+    "\u202a", "\u202b", "\u202c", "\u202d", "\u202e",
+    "\u2066", "\u2067", "\u2068", "\u2069",
+})
+
+def _valid_win_handle(handle):
+    if handle in (None, 0, -1):
+        return False
+    invalid = ctypes.c_void_p(-1).value
+    return handle != invalid and handle != 0xFFFFFFFF
+
 def _enable_virt_terminal():
     if not IS_WINDOWS:
         return True
     try:
         handle = ctypes.windll.kernel32.GetStdHandle(-11)
+        if not _valid_win_handle(handle):
+            return False
         mode = ctypes.c_uint32()
         if ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
             ctypes.windll.kernel32.SetConsoleMode(handle, ctypes.c_uint32(mode.value | 0x0004))
@@ -44,58 +61,88 @@ TRANSCRIPT_PATH = None
 SETUP_LOCK = None
 
 def _console_safe(text):
-    """drop control characters (ANSI/OSC escapes in particular) from text that did not
-    originate here - server log tails, downloaded setup output, external tool errors -
-    so it cannot drive the terminal it is printed into"""
+    """drop control characters (ANSI/OSC escapes and bidi overrides in particular) from text
+    that did not originate here - server log tails, downloaded setup output, external tool
+    errors - so it cannot drive the terminal it is printed into"""
+    if text is None:
+        return ""
     kept = []
     for ch in str(text):
-        if ch in ("\n", "\t") or (ch >= " " and not ("\x7f" <= ch <= "\x9f")):
+        if ch in ("\n", "\t") or (
+            ch >= " "
+            and not ("\x7f" <= ch <= "\x9f")
+            and ch not in _UNSAFE_UNICODE_CONTROL
+        ):
             kept.append(ch)
     return "".join(kept)
+
+def _write_stdout_safe(line):
+    try:
+        sys.stdout.write(line)
+        sys.stdout.flush()
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "utf-8"
+        safe_line = line.encode(enc, errors="replace").decode(enc, errors="replace")
+        try:
+            sys.stdout.write(safe_line)
+            sys.stdout.flush()
+        except OSError:
+            pass
+    except OSError:
+        pass
 
 def _emit(color, text=""):
     text = _console_safe(text)
     if color and COLOR_ON:
-        sys.stdout.write(color + text + RESET + "\n")
+        _write_stdout_safe(color + text + RESET + "\n")
     else:
-        sys.stdout.write(text + "\n")
-    sys.stdout.flush()
+        _write_stdout_safe(text + "\n")
     if TRANSCRIPT:
-        TRANSCRIPT.write(text + "\n")
-        TRANSCRIPT.flush()
+        try:
+            TRANSCRIPT.write(text + "\n")
+            TRANSCRIPT.flush()
+        except (OSError, ValueError):
+            pass
 
 def write_step(message):
     _emit(None, "")
-    _emit(CYAN, "==> " + message)
+    _emit(CYAN, "==> " + str(message))
 
 def write_ok(message):
-    _emit(GREEN, "    ok    " + message)
+    _emit(GREEN, "    ok    " + str(message))
 
 def write_info(message):
-    _emit(None, "          " + message)
+    _emit(None, "          " + str(message))
 
 def write_skip(message):
-    _emit(GRAY, "    skip  " + message)
+    _emit(GRAY, "    skip  " + str(message))
 
 def write_warn(message):
-    _emit(YELLOW, "    warn  " + message)
+    _emit(YELLOW, "    warn  " + str(message))
 
 def fail(message, hint=None):
-    _emit(None, "")
-    _emit(RED, "STOPPED: " + message)
-    if hint:
-        _emit(RED, "         " + hint)
-    if TRANSCRIPT_PATH:
-        _emit(DARKGRAY, "         Log: " + TRANSCRIPT_PATH)
-    close_session_resources()
+    try:
+        _emit(None, "")
+        _emit(RED, "STOPPED: " + str(message))
+        if hint:
+            _emit(RED, "         " + str(hint))
+        if TRANSCRIPT_PATH:
+            _emit(DARKGRAY, "         Log: " + str(TRANSCRIPT_PATH))
+    finally:
+        close_session_resources()
     sys.exit(1)
 
 def _clean_server_text(value):
-    """strip control characters (ANSI escapes in particular) from text a server returned
-    before it reaches the terminal"""
+    """strip control characters (ANSI escapes and bidi overrides in particular) from text a
+    server returned before it reaches the terminal"""
     if value is None:
         return ""
-    return "".join(ch for ch in str(value) if ch >= " " and not ("\x7f" <= ch <= "\x9f"))
+    return "".join(
+        ch for ch in str(value)
+        if ch >= " "
+        and not ("\x7f" <= ch <= "\x9f")
+        and ch not in _UNSAFE_UNICODE_CONTROL
+    )
 
 def close_session_resources():
     global SETUP_LOCK, TRANSCRIPT, TRANSCRIPT_PATH
@@ -114,48 +161,114 @@ def close_session_resources():
             pass
         TRANSCRIPT = None
 
-def lock_file(path):
-    handle = open(path, "a+")
+def _is_symlink_or_reparse(path):
+    if not path:
+        return True
+    if os.path.islink(path):
+        return True
     try:
-        if IS_WINDOWS:
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        st = os.lstat(path)
+        if getattr(st, "st_reparse_tag", 0) != 0:
+            return True
+    except OSError:
+        pass
+    return False
+
+def _open_lock_handle(path):
+    if not path or _is_symlink_or_reparse(path):
+        raise OSError("refusing to open invalid or symlink lock file: %s" % path)
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if _is_symlink_or_reparse(path):
+        raise OSError("refusing to open symlink lock file: %s" % path)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        if hasattr(os, "set_inheritable"):
+            os.set_inheritable(fd, False)
+        return os.fdopen(fd, "r+", encoding="utf-8")
     except BaseException:
-        handle.close()
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+def _record_lock_owner(handle):
+    try:
+        fd = handle.fileno()
+        os.lseek(fd, 0, os.SEEK_SET)
+        handle.seek(0)
+        handle.write("%d\n" % os.getpid())
+        handle.truncate()
+        handle.flush()
+        os.lseek(fd, 0, os.SEEK_SET)
+        handle.seek(0)
+    except OSError:
+        pass
+
+def lock_file(path):
+    handle = _open_lock_handle(path)
+    try:
+        fd = handle.fileno()
+        if IS_WINDOWS:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _record_lock_owner(handle)
+    except BaseException:
+        try:
+            handle.close()
+        except Exception:
+            pass
         raise
     return handle
 
 def lock_file_blocking(path):
-    handle = open(path, "a+")
+    handle = _open_lock_handle(path)
     try:
+        fd = handle.fileno()
         if IS_WINDOWS:
             while True:
                 try:
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     break
-                except OSError:
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EDEADLK, errno.EAGAIN, None) and \
+                            getattr(exc, "winerror", None) not in (33, 36):
+                        raise
                     time.sleep(1)
         else:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        _record_lock_owner(handle)
     except BaseException:
-        handle.close()
+        try:
+            handle.close()
+        except Exception:
+            pass
         raise
     return handle
 
 def unlock_file(handle):
+    if handle is None or getattr(handle, "closed", False):
+        return
     try:
+        fd = handle.fileno()
         if IS_WINDOWS:
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    except OSError:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+    except (OSError, ValueError):
         pass
     finally:
-        handle.close()
+        try:
+            handle.close()
+        except Exception:
+            pass
 
 def mouse_off_sequences():
     esc = "\x1b"
@@ -176,10 +289,11 @@ def reset_terminal_mouse():
         try:
             kernel32 = ctypes.windll.kernel32
             stdin_handle = kernel32.GetStdHandle(-10)
-            mode = ctypes.c_uint32()
-            if kernel32.GetConsoleMode(stdin_handle, ctypes.byref(mode)):
-                clear = 0x0010 | 0x0200
-                kernel32.SetConsoleMode(stdin_handle, ctypes.c_uint32(mode.value & ~clear))
+            if _valid_win_handle(stdin_handle):
+                mode = ctypes.c_uint32()
+                if kernel32.GetConsoleMode(stdin_handle, ctypes.byref(mode)):
+                    clear = 0x0010 | 0x0200
+                    kernel32.SetConsoleMode(stdin_handle, ctypes.c_uint32(mode.value & ~clear))
         except Exception:
             pass
 
@@ -207,12 +321,15 @@ def box_width():
     return max(50, min(78, columns - 2))
 
 def _pad(text, width):
+    text = _clean_server_text(text)
+    width = max(0, int(width or 0))
     if len(text) > width:
         return text[:width]
 
     return text + " " * (width - len(text))
 
 def _wrap(text, width):
+    text = _clean_server_text(text)
     width = max(1, int(width or 1))
     lines = []
     current = ""
@@ -237,6 +354,7 @@ def _wrap(text, width):
     return lines or [""]
 
 def _hrule(glyphs, inner, kind, border_color):
+    inner = max(1, int(inner or 1))
     if kind == "top":
         rule = glyphs["tl"] + glyphs["h"] * inner + glyphs["tr"]
     elif kind == "mid":
@@ -250,6 +368,7 @@ def _hrule(glyphs, inner, kind, border_color):
     return rule
 
 def _vrow(glyphs, text, inner, color, border_color):
+    inner = max(1, int(inner or 1))
     body = _pad(text, inner)
 
     if color and COLOR_ON:
@@ -264,28 +383,30 @@ def _vrow(glyphs, text, inner, color, border_color):
 
 def build_box(title, rows, width=None, border_color=None):
     glyphs = box_glyphs()
-    inner = (width or box_width()) - 2
+    inner = max(1, int(width or box_width()) - 2)
     lines = [_hrule(glyphs, inner, "top", border_color)]
 
     if title is not None:
         lines.append(_vrow(glyphs, title, inner, (BOLD + CYAN) if COLOR_ON else None, border_color))
         lines.append(_hrule(glyphs, inner, "mid", border_color))
 
-    for row in rows:
+    for row in (rows or []):
         if row is None:
             lines.append(_hrule(glyphs, inner, "mid", border_color))
         else:
-            lines.append(_vrow(glyphs, row[0], inner, row[1], border_color))
+            row_text = row[0] if len(row) > 0 else ""
+            row_color = row[1] if len(row) > 1 else None
+            lines.append(_vrow(glyphs, row_text, inner, row_color, border_color))
 
     lines.append(_hrule(glyphs, inner, "bottom", border_color))
 
     return lines
 
 def _default_rows(default, width=None):
-    inner = (width or box_width()) - 2
+    inner = max(4, int(width or box_width()) - 2)
     rows = [("default:", GRAY if COLOR_ON else None)]
 
-    for line in _wrap(str(default), inner - 3):
+    for line in _wrap(str(default) if default is not None else "", inner - 3):
         rows.append(("  " + line, (BOLD + GREEN) if COLOR_ON else None))
 
     return rows
@@ -293,6 +414,30 @@ def _default_rows(default, width=None):
 
 def open_transcript(path):
     global TRANSCRIPT, TRANSCRIPT_PATH
-    handle = open(path, "w", encoding="utf-8", newline="\n")
+    if not path or _is_symlink_or_reparse(path):
+        raise OSError("refusing to open invalid or symlink transcript file: %s" % path)
+    parent = os.path.dirname(os.path.abspath(path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if _is_symlink_or_reparse(path):
+        raise OSError("refusing to open symlink transcript file: %s" % path)
+    if TRANSCRIPT:
+        try:
+            TRANSCRIPT.close()
+        except Exception:
+            pass
+        TRANSCRIPT = None
+    flags = os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        if hasattr(os, "set_inheritable"):
+            os.set_inheritable(fd, False)
+        handle = os.fdopen(fd, "w", encoding="utf-8", newline="\n")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
     TRANSCRIPT = handle
     TRANSCRIPT_PATH = path
