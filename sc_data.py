@@ -427,6 +427,9 @@ def merge_tree(src, dst):
         s = os.path.join(src, entry)
         d = os.path.join(dst, entry)
 
+        if os.path.islink(s) or os.path.islink(d):
+            continue
+
         if os.path.isdir(s):
             merge_tree(s, d)
         else:
@@ -458,7 +461,9 @@ def roots(base):
 
 
 def same_drive(a, b):
-    return not WINDOWS or os.path.splitdrive(a)[0].lower() == os.path.splitdrive(b)[0].lower()
+    return (not WINDOWS
+            or os.path.splitdrive(os.path.abspath(a))[0].lower()
+            == os.path.splitdrive(os.path.abspath(b))[0].lower())
 
 
 def place_folder(src, target, kind):
@@ -467,20 +472,24 @@ def place_folder(src, target, kind):
         return False
 
     if same_drive(src, target):
-        shutil.move(src, target)
-        note("%s moved into place (same drive): %s" % (kind, target))
-    else:
-        shutil.copytree(src, target)
-        note("%s copied into place: %s" % (kind, target))
+        try:
+            shutil.move(src, target)
+            note("%s moved into place (same drive): %s" % (kind, target))
+            return True
+        except OSError:
+            pass
+
+    shutil.copytree(src, target)
+    note("%s copied into place: %s" % (kind, target))
 
     return True
 
 
 def _within_dir(base_dir, target_path):
-    base_real = os.path.realpath(base_dir)
-    target_real = os.path.realpath(target_path)
+    base_real = os.path.normcase(os.path.realpath(base_dir))
+    target_real = os.path.normcase(os.path.realpath(target_path))
     try:
-        return os.path.commonpath([base_real, target_real]) == base_real
+        return target_real != base_real and os.path.commonpath([base_real, target_real]) == base_real
     except ValueError:
         return False
 
@@ -499,16 +508,23 @@ def reconstitute(zf, where, manifest):
     skip = None
     root_name = (manifest.get("strata_root") or {}).get("name")
 
-    if root_name and os.path.isdir(os.path.join(where["app"], root_name)):
+    if (isinstance(root_name, str) and root_name
+            and os.path.basename(root_name) == root_name
+            and root_name not in (".", "..")
+            and os.path.isdir(os.path.join(where["app"], root_name))):
         skip = "strata/" + root_name
         note("Strata %s is already installed at %s - keeping it, skipping the zip's copy"
              % (manifest.get("strata_version") or "?", os.path.join(where["app"], root_name)))
 
     for info in zf.infolist():
-        name = info.filename
+        name = info.filename.replace("\\", "/")
 
         if name == "manifest.json":
             continue
+
+        if (":" in name or name.startswith("/") or ".." in name.split("/")
+                or ((info.external_attr >> 16) & 0o170000) == 0o120000):
+            raise SystemExit("unsafe path in bundle zip: %s" % name)
 
         base_allowed = where["app"]
 
@@ -538,7 +554,7 @@ def reconstitute(zf, where, manifest):
 
         target = os.path.normpath(target)
 
-        if not _within_dir(base_allowed, target):
+        if not _within_dir(base_allowed, target) or os.path.islink(target):
             raise SystemExit("unsafe path in bundle zip: %s" % name)
 
         if name.endswith("/"):
@@ -572,8 +588,15 @@ def fix_copied_settings(where, manifest, new_root):
         pairs.append((old["strata_root"], new_root))
 
     for report in manifest.get("models") or []:
-        if report.get("path"):
-            pairs.append((report["path"], os.path.join(where["models"], report["name"])))
+        if not isinstance(report, dict):
+            continue
+        r_path = report.get("path")
+        r_name = report.get("name")
+        if (isinstance(r_path, str) and r_path
+                and isinstance(r_name, str) and r_name
+                and os.path.basename(r_name) == r_name
+                and r_name not in (".", "..")):
+            pairs.append((r_path, os.path.join(where["models"], r_name)))
 
     pairs.sort(key=lambda pair: -len(pair[0]))
 
@@ -681,6 +704,9 @@ def fix_copied_settings(where, manifest, new_root):
                     changed = True
 
             if changed:
+                settings_dir = os.path.dirname(where["strata_settings"])
+                if settings_dir:
+                    os.makedirs(settings_dir, exist_ok=True)
                 with open(where["strata_settings"], "w", encoding="utf-8") as handle:
                     json.dump(parsed, handle, indent=2)
 
@@ -704,16 +730,28 @@ def fix_copied_settings(where, manifest, new_root):
                 missing = True
 
         cfg_args = parsed.get("args") if isinstance(parsed.get("args"), list) else []
-        for idx, arg in enumerate(cfg_args[:-1]):
-            val = cfg_args[idx + 1]
+        for idx, arg in enumerate(cfg_args):
+            if not isinstance(arg, str):
+                continue
+            flag = None
+            val = None
+            if arg in ("--pack", "--mtp") and idx + 1 < len(cfg_args):
+                flag = arg
+                val = cfg_args[idx + 1]
+            elif arg.startswith("--pack="):
+                flag = "--pack"
+                val = arg[len("--pack="):]
+            elif arg.startswith("--mtp="):
+                flag = "--mtp"
+                val = arg[len("--mtp="):]
             if not isinstance(val, str) or not val:
                 continue
-            if arg == "--pack":
+            if flag == "--pack":
                 if not (os.path.isfile(os.path.join(val, "native_experts.txt"))
                         or os.path.isfile(os.path.join(val, "index.txt"))
                         or os.path.isfile(os.path.join(val, "tokenizer", "vocab.json"))):
                     missing = True
-            elif arg == "--mtp":
+            elif flag == "--mtp":
                 if not os.path.isdir(val):
                     missing = True
 
@@ -767,7 +805,10 @@ def place_models(here, where):
                 continue
 
             if same_drive(src, target):
-                shutil.move(src, target)
+                try:
+                    shutil.move(src, target)
+                except OSError:
+                    shutil.copy2(src, target)
             else:
                 shutil.copy2(src, target)
 
@@ -779,10 +820,15 @@ def place_models(here, where):
 def probe_venv(where, manifest, new_root):
     rel = manifest.get("venv_python")
 
-    if not rel or not new_root:
+    if not isinstance(rel, str) or not rel or not new_root:
         return
 
-    exe = os.path.join(new_root, rel)
+    exe = os.path.normpath(os.path.join(new_root, rel))
+    venv_dir = os.path.dirname(os.path.dirname(exe))
+
+    if not _within_dir(new_root, exe) or not _within_dir(new_root, venv_dir):
+        note("warning: ignoring unsafe venv_python path in manifest: %s" % rel)
+        return
 
     if not os.path.isfile(exe):
         note("warning: the copied Strata has no venv python at %s - the server cannot start" % exe)
@@ -792,7 +838,6 @@ def probe_venv(where, manifest, new_root):
         return
 
     note("the copied Strata venv does not run on this machine - rebuilding it from this Python")
-    venv_dir = os.path.dirname(os.path.dirname(exe))
     site_dir = os.path.join(venv_dir, "Lib" if WINDOWS else "lib", "site-packages")
     backup = os.path.join(venv_dir, ".site-backup")
 
@@ -951,7 +996,9 @@ def main():
         raise SystemExit("invalid or damaged offline-bundle.zip (%s)" % exc)
 
     root_name = (manifest.get("strata_root") or {}).get("name")
-    if isinstance(root_name, str) and root_name and os.path.basename(root_name) == root_name:
+    if (isinstance(root_name, str) and root_name
+            and os.path.basename(root_name) == root_name
+            and root_name not in (".", "..")):
         candidate_root = os.path.join(where["app"], root_name)
         if path_is_under(candidate_root, where["app"]) and os.path.isdir(candidate_root):
             term_root = os.path.join(candidate_root, "terminal")
@@ -974,15 +1021,20 @@ if __name__ == "__main__":
 '''
 
 OFFLINE_DENY_COMMANDS = (
-    "curl", "curl.exe", "wget", "wget.exe", "ftp", "tftp", "telnet", "nc", "ncat", "socat",
-    "ssh", "scp", "sftp", "rsync",
+    "curl", "curl.exe", "wget", "wget.exe",
+    "ftp", "ftp.exe", "tftp", "tftp.exe", "telnet", "telnet.exe",
+    "nc", "ncat", "socat",
+    "ssh", "ssh.exe", "scp", "scp.exe", "sftp", "sftp.exe", "rsync",
     "Invoke-WebRequest", "invoke-webrequest", "Invoke-RestMethod", "invoke-restmethod",
     "iwr", "irm",
     "git push", "git pull", "git fetch", "git clone", "git ls-remote", "git submodule update",
     "npm install", "npm i", "npm add", "npm ci", "npm update", "npx",
     "yarn install", "yarn add", "yarn upgrade", "pnpm install", "pnpm add", "pnpm update",
-    "pip install", "pip3 install", "pip download", "uv add", "uv sync", "uv pip install",
+    "pip install", "pip3 install", "pip download", "pip3 download",
+    "python -m pip install", "python3 -m pip install", "py -m pip install",
+    "uv add", "uv sync", "uv pip install",
     "poetry install", "poetry add", "poetry update", "conda install", "conda create",
+    "cargo install", "go install", "gem install",
     "choco install", "winget install", "apt install", "apt-get install", "dotnet tool install",
 )
 
@@ -1054,6 +1106,8 @@ import threading
 
 SOCK_DIR = sys.argv[1] if len(sys.argv) > 1 else "/run/strata-coder-wsl"
 MODEL_PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8080
+if not (1 <= MODEL_PORT <= 65535):
+    raise SystemExit("invalid model port: %d" % MODEL_PORT)
 SOCK_PATH = os.path.join(SOCK_DIR, "relay.sock")
 
 
@@ -1061,7 +1115,9 @@ class Handler(socketserver.BaseRequestHandler):
     def handle(self):
         # mirrored networking shares the Windows loopback, so the Strata endpoint is 127.0.0.1
         try:
+            self.request.settimeout(300)
             up = socket.create_connection(("127.0.0.1", MODEL_PORT), timeout=10)
+            up.settimeout(300)
         except Exception:
             return
 
@@ -1097,13 +1153,18 @@ class Server(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
 
-os.makedirs(SOCK_DIR, exist_ok=True)
+os.makedirs(SOCK_DIR, mode=0o700, exist_ok=True)
+os.chmod(SOCK_DIR, 0o700)
 try:
     os.unlink(SOCK_PATH)
 except OSError:
     pass
 
-server = Server(SOCK_PATH, Handler)
+old_umask = os.umask(0o077)
+try:
+    server = Server(SOCK_PATH, Handler)
+finally:
+    os.umask(old_umask)
 os.chmod(SOCK_PATH, 0o600)
 server.serve_forever()
 '''
@@ -1120,7 +1181,9 @@ WSL_NSPAWN_WRAPPER = (
     "--bind=%(relay)s:%(relay)s)\n"
     "extras=()\n"
     "if [ -s '%(extras)s' ]; then\n"
-    "  while IFS= read -r line; do extras+=(\"$(printf '%%s' \"$line\" | base64 -d)\"); done < '%(extras)s'\n"
+    "  while IFS= read -r line; do\n"
+    "    if [ -n \"$line\" ]; then extras+=(\"$(printf '%%s' \"$line\" | base64 -d)\"); fi\n"
+    "  done < '%(extras)s'\n"
     "fi\n"
     "exec systemd-nspawn \"${base[@]}\" \"${extras[@]}\" -- \"$@\"\n"
 )
@@ -1133,7 +1196,7 @@ WSL_NSPAWN_WRAPPER = (
 # its --chdir= needs systemd 257, so the working directory is set inside this script instead.
 WSL_LAUNCHER_SH = '''#!/bin/sh
 cd "$2" || exit 1
-socat TCP-LISTEN:"$1",fork,reuseaddr UNIX-CONNECT:/run/strata-coder-wsl/relay.sock &
+socat TCP-LISTEN:"$1",bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/run/strata-coder-wsl/relay.sock &
 SPID=$!
 sleep 1
 runuser -u sandbox -- env HOME=/home/sandbox opencode --standalone
@@ -1143,10 +1206,10 @@ exit $RC
 '''
 
 WSL_PROBE_SH = '''#!/bin/sh
-socat TCP-LISTEN:"$1",fork,reuseaddr UNIX-CONNECT:/run/strata-coder-wsl/relay.sock &
+socat TCP-LISTEN:"$1",bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/run/strata-coder-wsl/relay.sock &
 SPID=$!
 sleep 1
-python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:$1/v1/models', timeout=10).read(64)"
+python3 -c "import sys, urllib.request; urllib.request.urlopen('http://127.0.0.1:%d/v1/models' % int(sys.argv[1]), timeout=10).read(64)" "$1"
 RC=$?
 kill $SPID 2>/dev/null
 exit $RC
@@ -1179,6 +1242,8 @@ import threading
 
 SOCK_DIR = sys.argv[1]
 PORT = int(sys.argv[2])
+if not (1 <= PORT <= 65535):
+    raise SystemExit("invalid port: %d" % PORT)
 SOCK_PATH = os.path.join(SOCK_DIR, "strata.sock")
 
 
@@ -1199,25 +1264,32 @@ def pump(src, dst):
 
 
 def bridge(client):
+    upstream = None
     try:
+        client.settimeout(300)
         upstream = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         upstream.settimeout(30)
         upstream.connect(SOCK_PATH)
-        upstream.settimeout(None)
+        upstream.settimeout(300)
+        t1 = threading.Thread(target=pump, args=(client, upstream), daemon=True)
+        t2 = threading.Thread(target=pump, args=(upstream, client), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
     except OSError:
-        client.close()
-        return
-    t1 = threading.Thread(target=pump, args=(client, upstream), daemon=True)
-    t2 = threading.Thread(target=pump, args=(upstream, client), daemon=True)
-    t1.start()
-    t2.start()
-    t1.join()
-    t2.join()
-    client.close()
-    upstream.close()
+        pass
+    finally:
+        for sock in (client, upstream):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
 
-os.makedirs(SOCK_DIR, exist_ok=True)
+os.makedirs(SOCK_DIR, mode=0o700, exist_ok=True)
+os.chmod(SOCK_DIR, 0o700)
 server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 server.bind(("127.0.0.1", PORT))
