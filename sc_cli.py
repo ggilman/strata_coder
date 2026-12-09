@@ -1033,8 +1033,10 @@ def prompt_setup_params(spec, state):
     selected_context = default_context
 
     if not state["context_specified"]:
-        selected_context = prompt_choice(menu.QUESTIONS["context"], menu.context_options(),
-                                         default_context)
+        selected_context = prompt_choice(
+            menu.QUESTIONS["context"],
+            menu.context_options(sc_data.variant_trained_context(selected)),
+            default_context)
 
     selected_kv = default_kv
 

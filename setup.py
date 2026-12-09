@@ -55,14 +55,26 @@ YESNO_INPUT = "  y or n (Enter keeps %s): "
 PATH_INPUT = " type a new path, or press Enter to keep the default: "
 PORT_INPUT = " type a port, or press Enter to keep the default: "
 
-CONTEXT_CHOICES = [4096, 8192, 16384, 32768, 65536, 131072, 204800, 262144, 393216, 524288]
-TRAINED_CONTEXT = 262144
+CONTEXT_CHOICES = [4096, 8192, 16384, 32768, 65536, 131072, 204800, 262144, 393216, 524288,
+                   1048576]
+TRAINED_CONTEXT = 262144  # fallback only; the real limit is per model in sc_data
 KV_CHOICES = ["int8", "k8v4", "q4_0"]
 KV_LABELS = {"int8": "int8 (8-bit, default)", "k8v4": "k8v4 (8-bit K, 4-bit V)",
              "q4_0": "q4_0 (4-bit, smallest)"}
 
 
-def context_label(tokens):
+def trained_context_text(tokens):
+    try:
+        tokens = int(tokens)
+    except (ValueError, TypeError):
+        tokens = 0
+
+    if tokens >= 1048576 and tokens % 1048576 == 0:
+        return "%dM" % (tokens // 1048576)
+    return "%dK" % (tokens // 1024)
+
+
+def context_label(tokens, trained=None):
     try:
         tokens = int(tokens)
     except (ValueError, TypeError):
@@ -71,20 +83,23 @@ def context_label(tokens):
     if tokens <= 0:
         return "0 (Strata recommendation)"
 
+    if trained is None:
+        trained = TRAINED_CONTEXT
+
     label = "%dk (%d tokens)" % (tokens // 1024, tokens)
 
-    if tokens > TRAINED_CONTEXT:
+    if tokens > trained:
         label += " (past trained, YaRN)"
 
     return label
 
 
-def context_options():
+def context_options(trained=None):
     options = [{"value": 0, "name": "0", "label": context_label(0)}]
 
     for tokens in CONTEXT_CHOICES:
         options.append({"value": tokens, "name": "%dk" % (tokens // 1024),
-                        "label": context_label(tokens)})
+                        "label": context_label(tokens, trained)})
 
     return options
 
@@ -172,7 +187,10 @@ def engine_info_text():
     ])
 
 
-def context_info_text():
+def context_info_text(trained=None):
+    if trained is None:
+        trained = TRAINED_CONTEXT
+
     return "\n".join([
         "Context size",
         "",
@@ -190,9 +208,9 @@ def context_info_text():
         "  - time: a long prompt must first be read (a 32K prompt takes about 10-20 seconds "
         "depending on the variant); the speed of answers afterwards does not change.",
         "",
-        "The models were trained on 256K tokens. Past that Strata stretches them with YaRN: "
-        "it works, but very long contexts answer weaker. Most coding work fits comfortably "
-        "in 64K-128K.",
+        "The selected model was trained on %s tokens. Past that Strata stretches it with "
+        "YaRN: it works, but very long contexts answer weaker. Most coding work fits "
+        "comfortably in 64K-128K." % trained_context_text(trained),
     ])
 
 
@@ -476,8 +494,9 @@ def variant_info_text(sc, variant, grade, note, ram_gb, is_best, fastest, peers,
                     variant["arena_gb"]))
     lines.append("Needs about %d GB RAM; this PC has %s GB."
                  % (variant["min_ram_gb"], ram_gb))
-    lines.append("Trained context: %d tokens (%dk); beyond that Strata stretches it with "
-                 "YaRN and answers get weaker." % (TRAINED_CONTEXT, TRAINED_CONTEXT // 1024))
+    trained = sc.variant_trained_context(variant)
+    lines.append("Trained context: %d tokens (%s); beyond that Strata stretches it with "
+                 "YaRN and answers get weaker." % (trained, trained_context_text(trained)))
 
     nudge = speed_nudge(variant, peers, ram_gb).strip()
 
@@ -695,16 +714,19 @@ def run_setup_gui(sc, overrides=None):
 
     context_values = {}
     context_labels = []
+    context_tokens = []
 
     for tokens in [0] + CONTEXT_CHOICES:
         label = context_label(tokens)
         context_values[label] = tokens
         context_labels.append(label)
+        context_tokens.append(tokens)
 
     if default_context not in context_values.values():
         label = "%d (saved custom value)" % default_context
         context_values[label] = default_context
         context_labels.insert(0, label)
+        context_tokens.insert(0, default_context)
 
     default_context_label = next(
         (l for l in context_labels if context_values[l] == default_context), context_labels[0])
@@ -853,11 +875,52 @@ def run_setup_gui(sc, overrides=None):
     context_var = tk.StringVar(value=default_context_label)
     context_row = ttk.Frame(body)
     context_row.grid(row=4, column=1, sticky="w")
-    ttk.Combobox(context_row, textvariable=context_var, values=context_labels,
-                 state="readonly", width=34).pack(side="left")
+    context_combo = ttk.Combobox(context_row, textvariable=context_var,
+                                 values=context_labels, state="readonly", width=34)
+    context_combo.pack(side="left")
+
+    def selected_trained_context():
+        """the trained context of the currently picked variant (per-model)."""
+        try:
+            return sc.variant_trained_context(variant_rows[selected_index()])
+        except Exception:
+            return TRAINED_CONTEXT
+
+    def update_context_labels(*_args):
+        """the '(past trained, YaRN)' notes depend on the picked variant's model."""
+        trained = selected_trained_context()
+        new_labels = []
+
+        for index, tokens in enumerate(context_tokens):
+            if "(saved custom value)" in context_labels[index]:
+                new_labels.append(context_labels[index])
+            else:
+                new_labels.append(context_label(tokens, trained))
+
+        if new_labels == context_labels:
+            return
+
+        current = context_var.get()
+        context_combo.configure(values=new_labels)
+
+        if current in context_labels:
+            context_var.set(new_labels[context_labels.index(current)])
+
+        context_labels[:] = new_labels
+
+        # keep the label -> token map in sync, or on_ok() no longer finds the
+        # changed labels (e.g. the YaRN suffix drops when a Qwen4 variant is
+        # picked) and OK rejects a perfectly good pick with "Pick a context size"
+        context_values.clear()
+        context_values.update(dict(zip(context_labels, context_tokens)))
+
     ttk.Button(context_row, text="\u24d8", width=4,
-               command=lambda: info_popup("Context size", context_info_text())).pack(
+               command=lambda: info_popup("Context size",
+                                          context_info_text(selected_trained_context()))).pack(
         side="left", padx=(6, 0))
+
+    variant_list.bind("<<ListboxSelect>>", update_context_labels)
+    update_context_labels()
 
     add_label("KV cache:", 5)
     kv_var = tk.StringVar(value=default_kv_label)

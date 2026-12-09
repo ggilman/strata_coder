@@ -47,6 +47,9 @@ if _SC_SELF_DIR not in sys.path:
 
 from sc_data import (
     VARIANTS,
+    TRAINED_CONTEXT_BY_FAMILY,
+    DEFAULT_TRAINED_CONTEXT,
+    variant_trained_context,
     OFFLINE_RECONSTRUCT_TEXT,
     OFFLINE_DENY_COMMANDS,
     SANDBOX_APT_PACKAGES,

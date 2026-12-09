@@ -386,6 +386,27 @@ VARIANTS = [
     },
 ]
 
+# native trained context per model family, in tokens. Qwen3.8-Flash-Next and
+# its derivatives (the Swift 1.5, Coder and Unsloth builds keep the base
+# architecture) train on a 262,144-token window and stretch past it with YaRN;
+# Qwen4-35B-A3B is native 1,048,576. Sources: the Qwen3.8-Flash-Next and
+# Qwen4-35B-A3B model cards (Hugging Face), checked 2026-12.
+TRAINED_CONTEXT_BY_FAMILY = {
+    "qwen": 262144,
+    "swift": 262144,
+    "coder": 262144,
+    "unsloth": 262144,
+    "qwen4-35b-a3b": 1048576,
+}
+DEFAULT_TRAINED_CONTEXT = 262144
+
+
+def variant_trained_context(variant):
+    """The variant's model's native trained context in tokens; the engine
+    stretches past it with YaRN (weaker answers)."""
+    family = (variant or {}).get("family")
+    return TRAINED_CONTEXT_BY_FAMILY.get(family, DEFAULT_TRAINED_CONTEXT)
+
 OFFLINE_RECONSTRUCT_TEXT = r'''#!/usr/bin/env python3
 """reconstruct.py - reconstitute the offline Strata Coder bundle.
 
