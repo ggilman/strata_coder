@@ -22,7 +22,7 @@ def read_json(path):
     if not path:
         return None
     try:
-        if not os.path.isfile(path):
+        if sc_console._is_symlink_or_reparse(path) or not os.path.isfile(path):
             return None
         with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
             return json.load(handle)
@@ -30,15 +30,27 @@ def read_json(path):
         sc_console.write_warn("could not parse %s (%s); ignoring its contents" % (path, exc))
         return None
 def write_text_file(path, text):
+    if sc_console._is_symlink_or_reparse(path):
+        raise OSError("refusing to write through symlink or reparse point: %s" % path)
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
+        if sc_console._is_symlink_or_reparse(parent):
+            raise OSError("refusing to write in symlinked directory: %s" % parent)
+    if sc_console._is_symlink_or_reparse(path):
+        raise OSError("refusing to write through symlink or reparse point: %s" % path)
     with open(path, "w", encoding="utf-8", errors="replace", newline="\n") as handle:
         handle.write(text)
 def update_profile_block(path, begin, end, block, strip_pattern=None):
+    if sc_console._is_symlink_or_reparse(path):
+        sc_console.write_warn("refusing to update symlinked profile file: %s" % path)
+        return
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
+        if sc_console._is_symlink_or_reparse(parent):
+            sc_console.write_warn("refusing to update profile in symlinked directory: %s" % parent)
+            return
 
     text = ""
     try:
@@ -216,9 +228,13 @@ def _verify_sha256(out_file, expected_sha256, url):
 def download_file(url, out_file, expected_sha256=None):
     url = _validate_http_url(url)
     expected_norm = str(expected_sha256).strip().lower() if expected_sha256 else None
+    if sc_console._is_symlink_or_reparse(out_file):
+        raise RuntimeError("refusing to download into symlink or reparse point: %s" % out_file)
     parent = os.path.dirname(out_file)
     if parent:
         os.makedirs(parent, exist_ok=True)
+        if sc_console._is_symlink_or_reparse(parent):
+            raise RuntimeError("refusing to download into symlinked directory: %s" % parent)
 
     remote_size = None
     if os.path.isfile(out_file):
@@ -247,6 +263,8 @@ def download_file(url, out_file, expected_sha256=None):
                 pass
 
     tmp_file = out_file + ".part"
+    if sc_console._is_symlink_or_reparse(tmp_file):
+        _safe_remove(tmp_file)
     tmp_size = 0
     if os.path.isfile(tmp_file):
         try:

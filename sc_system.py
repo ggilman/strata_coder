@@ -256,7 +256,8 @@ def find_local_models(saved):
     folders = []
 
     for root in roots:
-        for current, _dirs, files in os.walk(root):
+        for current, _dirs, files in os.walk(root, followlinks=False):
+            _dirs[:] = [d for d in _dirs if not os.path.islink(os.path.join(current, d))]
             # .strata counts too: Qwen4's Compact/Balanced/Ultra builds are not GGUF
             if not any(name.lower().endswith((".gguf", ".strata")) for name in files):
                 continue
@@ -308,8 +309,19 @@ def get_smart_app_control_blocks(since_epoch):
     if not sc_paths.IS_WINDOWS:
         return []
 
-    tail = re.sub(r"^[A-Za-z]:", "", sc_paths.APP_DIR).rstrip("\\/").replace("\\", "/")
-    if not tail or tail == "/":
+    watch_dirs = [sc_paths.APP_DIR]
+    comp_dir = strata_components_dir()
+    if comp_dir and comp_dir not in watch_dirs:
+        watch_dirs.append(comp_dir)
+
+    watch_entries = []
+    for base_dir in watch_dirs:
+        if not base_dir or not isinstance(base_dir, str):
+            continue
+        tail = re.sub(r"^[A-Za-z]:", "", base_dir).rstrip("\\/").replace("\\", "/")
+        if tail and tail != "/":
+            watch_entries.append((base_dir, os.path.normcase(os.path.abspath(base_dir)), tail))
+    if not watch_entries:
         return []
 
     try:
@@ -336,21 +348,21 @@ def get_smart_app_control_blocks(since_epoch):
     except (OSError, subprocess.SubprocessError, ValueError):
         return []
 
-    app_dir_norm = os.path.normcase(os.path.abspath(sc_paths.APP_DIR))
     blocks = []
     for line in lines:
         match = re.search(r"attempted to load (.+?) that did not meet", line)
         if not match:
             continue
         file_path = match.group(1).replace("\\", "/")
-        index = file_path.lower().find(tail.lower())
-        if index >= 0:
-            remainder = file_path[index + len(tail):].strip("/")
-            candidate = os.path.normpath(os.path.join(sc_paths.APP_DIR, remainder)) if remainder else os.path.normpath(sc_paths.APP_DIR)
-            if os.path.normcase(os.path.abspath(candidate)) != app_dir_norm and not path_is_under(candidate, sc_paths.APP_DIR):
-                continue
-            if candidate not in blocks:
-                blocks.append(candidate)
+        for base_dir, base_dir_norm, tail in watch_entries:
+            index = file_path.lower().find(tail.lower())
+            if index >= 0:
+                remainder = file_path[index + len(tail):].strip("/")
+                candidate = os.path.normpath(os.path.join(base_dir, remainder)) if remainder else os.path.normpath(base_dir)
+                if os.path.normcase(os.path.abspath(candidate)) != base_dir_norm and not path_is_under(candidate, base_dir):
+                    continue
+                if candidate not in blocks:
+                    blocks.append(candidate)
 
     return blocks
 def assert_not_blocked_by_smart_app_control(since_epoch):
@@ -540,8 +552,85 @@ def strata_components_dir():
     if sc_paths.IS_WINDOWS:
         base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
         return os.path.join(base, "Strata", "components")
+    if sys.platform == "darwin":
+        return os.path.join(os.path.expanduser("~"), "Library", "Application Support", "Strata", "components")
     base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
     return os.path.join(base, "strata", "components")
+def is_component_package_intact(pkg_dir):
+    manifest_path = os.path.join(pkg_dir, "engine-component.json")
+    if not os.path.isdir(pkg_dir) or not os.path.isfile(manifest_path):
+        return False
+    manifest = sc_util.read_json(manifest_path)
+    if not isinstance(manifest, dict):
+        return False
+    entrypoint = manifest.get("entrypoint")
+    if isinstance(entrypoint, str) and entrypoint.strip():
+        ep_path = os.path.join(pkg_dir, entrypoint.replace("/", os.sep))
+        if not path_is_under(ep_path, pkg_dir) or not os.path.isfile(ep_path):
+            return False
+    files = manifest.get("files")
+    if isinstance(files, list):
+        for item in files:
+            if not isinstance(item, dict):
+                return False
+            rel = item.get("path")
+            if not isinstance(rel, str) or not rel.strip():
+                return False
+            fpath = os.path.join(pkg_dir, rel.replace("/", os.sep))
+            if not path_is_under(fpath, pkg_dir) or not os.path.isfile(fpath):
+                return False
+            expected_bytes = item.get("bytes")
+            if isinstance(expected_bytes, int) and expected_bytes >= 0:
+                try:
+                    if os.path.getsize(fpath) != expected_bytes:
+                        return False
+                except OSError:
+                    return False
+    return True
+def prune_broken_strata_components(root=None):
+    removed = []
+    search_bases = []
+    comp_root = strata_components_dir()
+    if comp_root and os.path.isdir(comp_root):
+        search_bases.append((comp_root, os.path.join(comp_root, "engine")))
+        shapes_dir = os.path.join(comp_root, "shapes")
+        if os.path.isdir(shapes_dir):
+            try:
+                for entry in os.scandir(shapes_dir):
+                    if entry.is_dir(follow_symlinks=False):
+                        search_bases.append((comp_root, os.path.join(entry.path, "engine")))
+            except OSError:
+                pass
+    if root and os.path.isdir(root):
+        feed_root = os.path.join(root, "engine-feed")
+        if os.path.isdir(feed_root):
+            search_bases.append((feed_root, os.path.join(feed_root, "engine")))
+            feed_shapes = os.path.join(feed_root, "shapes")
+            if os.path.isdir(feed_shapes):
+                try:
+                    for entry in os.scandir(feed_shapes):
+                        if entry.is_dir(follow_symlinks=False):
+                            search_bases.append((feed_root, os.path.join(entry.path, "engine")))
+                except OSError:
+                    pass
+    for allowed_root, eng_base in search_bases:
+        if not path_is_under(eng_base, allowed_root) or not os.path.isdir(eng_base):
+            continue
+        try:
+            entries = list(os.scandir(eng_base))
+        except OSError:
+            continue
+        for entry in entries:
+            if not entry.is_dir(follow_symlinks=False) or entry.name.startswith("."):
+                continue
+            pkg_dir = entry.path
+            if not path_is_under(pkg_dir, eng_base):
+                continue
+            manifest_path = os.path.join(pkg_dir, "engine-component.json")
+            if os.path.isfile(manifest_path) and not is_component_package_intact(pkg_dir):
+                shutil.rmtree(pkg_dir, ignore_errors=True)
+                removed.append(pkg_dir)
+    return removed
 def resolve_strata_config_exe(config, root=None):
     if not isinstance(config, dict):
         return None
@@ -589,6 +678,8 @@ def resolve_strata_config_exe(config, root=None):
         pkg_dir = os.path.join(search_base, entry)
         manifest_path = os.path.join(pkg_dir, "engine-component.json")
         if not os.path.isdir(pkg_dir) or not os.path.isfile(manifest_path):
+            continue
+        if not is_component_package_intact(pkg_dir):
             continue
         manifest = sc_util.read_json(manifest_path)
         if not isinstance(manifest, dict):

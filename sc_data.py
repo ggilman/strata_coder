@@ -450,9 +450,14 @@ def roots(base):
         app_root = base
         roaming = base
         home = base
+        comp_dir = os.path.join(app_root, "Strata" if WINDOWS else "strata", "components")
+    else:
+        comp_dir = (os.environ.get("STRATA_COMPONENTS_DIR")
+                    or os.path.join(app_root, "Strata" if WINDOWS else "strata", "components"))
 
     return {
         "app": os.path.join(app_root, "strata-coder"),
+        "components": comp_dir,
         "scripts": os.path.join(home, "Documents", "strata_coder"),
         "models": os.path.join(home, "ai-models", "models"),
         "strata_settings": os.path.join(roaming, "Strata" if WINDOWS else "strata",
@@ -543,6 +548,9 @@ def reconstitute(zf, where, manifest):
                          or name.startswith(skip + os.sep)):
                 continue
             target = os.path.join(where["app"], name[len("strata/"):])
+        elif name.startswith("components/"):
+            target = os.path.join(where["components"], name[len("components/"):])
+            base_allowed = where["components"]
         elif name.startswith("opencode/") or name.startswith("ripgrep/"):
             target = os.path.join(where["app"], name[len(name.split("/", 1)[0]) + 1:])
         elif name.startswith("sandbox/"):
@@ -573,7 +581,9 @@ def reconstitute(zf, where, manifest):
             shutil.copyfileobj(source, out)
 
         if not WINDOWS and (name.endswith(".exe") or name.endswith("/opencode")
-                            or name.endswith("/rg") or name.endswith("/strata")):
+                            or name.endswith("/rg") or name.endswith("/strata")
+                            or name.endswith("/strata-q4-lite") or name.endswith("/strata-inkling")
+                            or name.endswith("/strata-hy4") or name.endswith("/strata-ling32")):
             os.chmod(target, 0o755)
 
 
@@ -583,6 +593,9 @@ def fix_copied_settings(where, manifest, new_root):
 
     if old.get("app_dir") and old["app_dir"] != where["app"]:
         pairs.append((old["app_dir"], where["app"]))
+
+    if old.get("components_dir") and old["components_dir"] != where["components"]:
+        pairs.append((old["components_dir"], where["components"]))
 
     if new_root and old.get("strata_root") and old["strata_root"] != new_root:
         pairs.append((old["strata_root"], new_root))
@@ -726,7 +739,8 @@ def fix_copied_settings(where, manifest, new_root):
 
         tok_dir = parsed.get("tokenizer")
         if isinstance(tok_dir, str) and tok_dir:
-            if not os.path.isfile(os.path.join(tok_dir, "vocab.json")):
+            if not (os.path.isfile(os.path.join(tok_dir, "vocab.json"))
+                    or os.path.isfile(os.path.join(tok_dir, "tokenizer.json"))):
                 missing = True
 
         cfg_args = parsed.get("args") if isinstance(parsed.get("args"), list) else []
@@ -749,7 +763,8 @@ def fix_copied_settings(where, manifest, new_root):
             if flag == "--pack":
                 if not (os.path.isfile(os.path.join(val, "native_experts.txt"))
                         or os.path.isfile(os.path.join(val, "index.txt"))
-                        or os.path.isfile(os.path.join(val, "tokenizer", "vocab.json"))):
+                        or os.path.isfile(os.path.join(val, "tokenizer", "vocab.json"))
+                        or os.path.isfile(os.path.join(val, "tokenizer", "tokenizer.json"))):
                     missing = True
             elif flag == "--mtp":
                 if not os.path.isdir(val):
@@ -764,13 +779,13 @@ def fix_copied_settings(where, manifest, new_root):
                 stack.extend(current.values())
             elif isinstance(current, list):
                 stack.extend(current)
-            elif isinstance(current, str) and current.lower().endswith(".gguf"):
+            elif isinstance(current, str) and current.lower().endswith((".gguf", ".strata")):
                 if not os.path.isfile(current):
                     missing = True
 
         if missing:
             os.remove(config_path)
-            note("the copied model config points at GGUF files that are not present - removed "
+            note("the copied model config points at GGUF/Strata files that are not present - removed "
                  "so the first scode run reconfigures offline from the model folder")
         elif changed:
             with open(config_path, "w", encoding="utf-8") as handle:
@@ -783,22 +798,24 @@ def place_models(here, where):
     src_root = os.path.join(here, "models")
     placed = 0
 
-    if not os.path.isdir(src_root):
+    if not os.path.isdir(src_root) or os.path.islink(src_root):
         return placed
 
     os.makedirs(where["models"], exist_ok=True)
 
     for entry in sorted(os.listdir(src_root)):
         src = os.path.join(src_root, entry)
+        if os.path.islink(src):
+            continue
 
         if os.path.isdir(src):
-            if not any(name.lower().endswith(".gguf")
+            if not any(name.lower().endswith((".gguf", ".strata"))
                        for _current, _dirs, files in os.walk(src) for name in files):
                 continue
 
             if place_folder(src, os.path.join(where["models"], entry), "model %s" % entry):
                 placed += 1
-        elif entry.lower().endswith(".gguf"):
+        elif entry.lower().endswith((".gguf", ".strata")):
             target = os.path.join(where["models"], entry)
 
             if os.path.isfile(target):

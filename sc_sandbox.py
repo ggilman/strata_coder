@@ -1099,30 +1099,73 @@ def ensure_strata_sandbox_image(backend, tool, strata_version):
 
     prune_old_strata_sandbox_images(tool, tag)
     return tag
-def find_linux_strata_engine_dir(strata_root):
-    if not sc_paths.IS_WINDOWS:
+def _parse_config_component_shape(strata_config):
+    if not isinstance(strata_config, dict):
+        return None, "strata"
+    exe = str(strata_config.get("exe") or "").strip()
+    if not exe.startswith("component:"):
+        return None, "strata"
+    spec = exe[len("component:"):].strip()
+    comp_name, _, program = spec.partition("/")
+    comp_name = comp_name.strip()
+    program = program.strip()
+    if program.lower().endswith(".exe"):
+        program = program[:-4]
+    req_bin = program if program else "strata"
+    if comp_name in ("", "strata-engine"):
+        return None, req_bin
+    if comp_name == "strata-inkling":
+        return "inkling2", (program or "strata-inkling")
+    if comp_name.startswith("strata-"):
+        shape = comp_name[len("strata-"):].replace("-", "_")
+        if shape and re.match(r"^[a-z][a-z0-9_]{1,21}[a-z0-9]$", shape) and "__" not in shape:
+            default_bin = {"hy4": "strata-hy4", "inkling2": "strata-inkling", "ling32": "strata-ling32"}.get(shape, "strata")
+            return shape, (program or default_bin)
+    return None, req_bin
+def find_linux_strata_engine_dir(strata_root, strata_config=None):
+    shape, req_bin = _parse_config_component_shape(strata_config)
+    comp_dir = sc_system.strata_components_dir()
+
+    if not sc_paths.IS_WINDOWS and not shape:
         native_dir = os.path.join(strata_root, "engine")
-        if os.path.isfile(os.path.join(native_dir, "strata")):
+        if os.path.isfile(os.path.join(native_dir, req_bin)):
             return native_dir
 
-    linux_dir = os.path.join(strata_root, "engine-linux")
-    if os.path.isfile(os.path.join(linux_dir, "strata")):
-        return linux_dir
+    if not shape:
+        linux_dir = os.path.join(strata_root, "engine-linux")
+        if os.path.isfile(os.path.join(linux_dir, req_bin)):
+            return linux_dir
 
-    feed_engine_dir = os.path.join(strata_root, "engine-feed", "engine")
-    if os.path.isdir(feed_engine_dir):
+    search_roots = []
+    if shape:
+        if strata_root:
+            search_roots.append(os.path.join(strata_root, "engine-feed", "shapes", shape, "engine"))
+        if not sc_paths.IS_WINDOWS and comp_dir:
+            search_roots.append(os.path.join(comp_dir, "shapes", shape, "engine"))
+    else:
+        if strata_root:
+            search_roots.append(os.path.join(strata_root, "engine-feed", "engine"))
+        if not sc_paths.IS_WINDOWS and comp_dir:
+            search_roots.append(os.path.join(comp_dir, "engine"))
+
+    for feed_engine_dir in search_roots:
+        if not os.path.isdir(feed_engine_dir):
+            continue
         candidates = sorted(
             glob.glob(os.path.join(feed_engine_dir, "*-linux-x86_64-*")),
             key=lambda p: os.path.getmtime(p),
             reverse=True,
         )
         for cand in candidates:
-            if os.path.isfile(os.path.join(cand, "strata")):
+            if (os.path.isfile(os.path.join(cand, req_bin))
+                    and os.path.isfile(os.path.join(cand, "strata"))
+                    and sc_system.is_component_package_intact(cand)):
                 return cand
 
     return None
-def ensure_linux_strata_engine(strata_root):
-    existing = find_linux_strata_engine_dir(strata_root)
+def ensure_linux_strata_engine(strata_root, strata_config=None):
+    sc_system.prune_broken_strata_components(strata_root)
+    existing = find_linux_strata_engine_dir(strata_root, strata_config)
     if existing:
         sc_console.write_skip("Linux Strata engine is ready (%s)" % existing)
         return existing
@@ -1131,6 +1174,7 @@ def ensure_linux_strata_engine(strata_root):
     if not os.path.isfile(python):
         sc_console.fail("Strata Python environment was not found: %s" % python)
 
+    shape, req_bin = _parse_config_component_shape(strata_config)
     sc_console.write_info("fetching the Linux x86_64 Strata engine for container isolation from the signed feed")
 
     fetch_script = (
@@ -1138,8 +1182,9 @@ def ensure_linux_strata_engine(strata_root):
         "from pathlib import Path\n"
         "sys.path.insert(0, %r)\n"
         "from strata_cli import update_cmd\n"
-        "from strata_control import engine_component as ec, feed as feedmod, signing, updater\n"
+        "from strata_control import engine_component as ec, feed as feedmod, shape_engine, signing, updater\n"
         "root = Path(%r)\n"
+        "shape = %r\n"
         "store = root / 'engine-feed'\n"
         "store.mkdir(parents=True, exist_ok=True)\n"
         "state = updater.State(store)\n"
@@ -1150,20 +1195,28 @@ def ensure_linux_strata_engine(strata_root):
         "source = os.environ.get(update_cmd.ENV_FEED) or state.data.get('feed_source') or update_cmd.DEFAULT_FEED\n"
         "ctx = updater.Context(components=store, source=source, trusted=trusted, hardware=hw, environ=dict(os.environ))\n"
         "feed = updater.open_feed(ctx, state)\n"
-        "pkg, reasons = feedmod.select_engine([p for p in feed.engine], hw)\n"
+        "pool = list(feed.shape_engine(shape)) if shape else list(feed.engine)\n"
+        "pkg, reasons = feedmod.select_engine(pool, hw)\n"
         "if pkg is None:\n"
         "    raise SystemExit('no linux-x86_64 engine in feed: ' + '; '.join(reasons))\n"
-        "dest = store / 'engine' / updater.folder_name(pkg)\n"
+        "if shape:\n"
+        "    dest = store / 'shapes' / shape / 'engine' / updater.folder_name(pkg)\n"
+        "else:\n"
+        "    dest = store / 'engine' / updater.folder_name(pkg)\n"
         "if not (dest / 'strata').is_file():\n"
-        "    archive = updater._download(ctx, 'engine', pkg.url, pkg.size, pkg.sha256, pkg.label, feed)\n"
-        "    stage_root, comp = updater.stage_engine(ctx, feed, pkg, archive)\n"
+        "    dl_kind = ('shape:' + shape) if shape else 'engine'\n"
+        "    archive = updater._download(ctx, dl_kind, pkg.url, pkg.size, pkg.sha256, pkg.label, feed)\n"
+        "    if shape:\n"
+        "        stage_root, comp = shape_engine.stage_shape(ctx, feed, shape, pkg, archive)\n"
+        "    else:\n"
+        "        stage_root, comp = updater.stage_engine(ctx, feed, pkg, archive)\n"
         "    dest.parent.mkdir(parents=True, exist_ok=True)\n"
         "    if dest.exists():\n"
         "        shutil.rmtree(dest, ignore_errors=True)\n"
         "    shutil.move(str(comp.root), str(dest))\n"
         "    shutil.rmtree(stage_root, ignore_errors=True)\n"
         "print(str(dest))\n"
-    ) % (strata_root, strata_root)
+    ) % (strata_root, strata_root, shape)
 
     proc = subprocess.run([python, "-c", fetch_script],
                           cwd=strata_root, capture_output=True, text=True, errors="replace")
@@ -1174,9 +1227,9 @@ def ensure_linux_strata_engine(strata_root):
              % (" | ".join(detail) if detail else "unknown error"),
              "Check network access or switch Strata isolation to none with: scode -Setup -StrataIsolation none")
 
-    engine_dir = find_linux_strata_engine_dir(strata_root)
+    engine_dir = find_linux_strata_engine_dir(strata_root, strata_config)
     if not engine_dir:
-        sc_console.fail("the Linux Strata engine download completed, but the 'strata' binary was not found.")
+        sc_console.fail("the Linux Strata engine download completed, but the %r binary was not found." % req_bin)
 
     sc_console.write_ok("Linux Strata engine ready: %s" % engine_dir)
     return engine_dir
@@ -1200,7 +1253,7 @@ def _rel_posix_path(child, parent):
     return posix_rel
 STRATA_CONFIG_PATH_FLAGS = frozenset((
     "--native", "--pack", "--ple-gguf", "--native-dense-gguf",
-    "--embd-gguf", "--expert-profile", "--mtp", "--model", "--tokenizer",
+    "--embd-gguf", "--expert-profile", "--mtp", "--q4-mtp", "--model", "--tokenizer",
 ))
 def prepare_isolated_strata_config(strata_root, tag, strata_config, engine_dir, runtime_dir, log_in_container):
     os.makedirs(runtime_dir, exist_ok=True)
@@ -1271,6 +1324,12 @@ def prepare_isolated_strata_config(strata_root, tag, strata_config, engine_dir, 
         if cand:
             _register_dir(cand)
 
+    raw_qwen4_mtp = strata_config.get("qwen4_mtp")
+    if isinstance(raw_qwen4_mtp, str) and raw_qwen4_mtp:
+        cand = _resolve_candidate(raw_qwen4_mtp, is_known_path=True)
+        if cand:
+            _register_dir(cand)
+
     for idx, item in enumerate(raw_args):
         if not isinstance(item, str):
             continue
@@ -1289,13 +1348,19 @@ def prepare_isolated_strata_config(strata_root, tag, strata_config, engine_dir, 
 
     # Re-map with consolidated extra_dirs
     rewritten = dict(strata_config)
-    rewritten["exe"] = "/strata-engine/strata"
+    raw_exe = str(strata_config.get("exe") or "")
+    use_q4_lite = ("strata-q4-lite" in raw_exe
+                   and os.path.isfile(os.path.join(engine_dir, "strata-q4-lite")))
+    rewritten["exe"] = "/strata-engine/strata-q4-lite" if use_q4_lite else "/strata-engine/strata"
     rewritten["cwd"] = "/strata"
     rewritten["lib_dirs"] = ["/strata-engine"]
     rewritten["log"] = log_in_container
 
     if isinstance(raw_tokenizer, str) and raw_tokenizer:
         rewritten["tokenizer"] = _map_path(raw_tokenizer, is_known_path=True)
+
+    if isinstance(raw_qwen4_mtp, str) and raw_qwen4_mtp:
+        rewritten["qwen4_mtp"] = _map_path(raw_qwen4_mtp, is_known_path=True)
 
     mapped_args = []
     for idx, item in enumerate(raw_args):
@@ -1366,7 +1431,7 @@ def start_strata_container_server(backend_name, image_tag, strata_root, tag, str
 
     stop_strata_containers()
 
-    engine_dir = ensure_linux_strata_engine(strata_root)
+    engine_dir = ensure_linux_strata_engine(strata_root, strata_config)
     runtime_dir = os.path.join(sc_paths.SANDBOX_DIR, "strata-run")
     container_cfg_path, mounts = prepare_isolated_strata_config(
         strata_root, tag, strata_config, engine_dir, runtime_dir, "/strata-run/engine.log"
@@ -1394,8 +1459,9 @@ def start_strata_container_server(backend_name, image_tag, strata_root, tag, str
         image_tag,
         "sh", "-c",
         "cp /strata-engine/strata /tmp/strata && chmod +x /tmp/strata && "
+        "if [ -f /strata-engine/strata-q4-lite ]; then cp /strata-engine/strata-q4-lite /tmp/strata-q4-lite && chmod +x /tmp/strata-q4-lite; fi && "
         "if [ -f /strata-engine/strata-vision ]; then cp /strata-engine/strata-vision /tmp/strata-vision && chmod +x /tmp/strata-vision; fi && "
-        "sed 's|\"/strata-engine/strata\"|\"/tmp/strata\"|g' \"$1\" > /tmp/strata-config.json && "
+        "sed -e 's|\"/strata-engine/strata-q4-lite\"|\"/tmp/strata-q4-lite\"|g' -e 's|\"/strata-engine/strata\"|\"/tmp/strata\"|g' \"$1\" > /tmp/strata-config.json && "
         "export LD_LIBRARY_PATH=/strata-engine:${LD_LIBRARY_PATH:-} && "
         "exec python3 /strata/serve/server.py --engine strata --config /tmp/strata-config.json --port \"$2\" --host 0.0.0.0",
         "strata-container-init",
@@ -1596,7 +1662,7 @@ def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, serve
     stop_strata_wsl()
 
     safe_tag = sc_util.sanitize_version_tag(tag) or "default"
-    engine_dir = ensure_linux_strata_engine(strata_root)
+    engine_dir = ensure_linux_strata_engine(strata_root, strata_config)
     runtime_dir = os.path.join(sc_paths.WSL_DIR, "strata-run")
     container_cfg_path, mounts = prepare_isolated_strata_config(
         strata_root, safe_tag, strata_config, engine_dir, runtime_dir, "/strata-run/engine.log"
@@ -1607,6 +1673,7 @@ def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, serve
         "mkdir -p '%(rootfs)s/strata-engine-bin'\n"
         "cp -f '%(eng)s/'* '%(rootfs)s/strata-engine-bin/' 2>/dev/null || true\n"
         "chmod +x '%(rootfs)s/strata-engine-bin/strata'\n"
+        "[ -f '%(rootfs)s/strata-engine-bin/strata-q4-lite' ] && chmod +x '%(rootfs)s/strata-engine-bin/strata-q4-lite' || true\n"
         "[ -f '%(rootfs)s/strata-engine-bin/strata-vision' ] && chmod +x '%(rootfs)s/strata-engine-bin/strata-vision' || true\n"
         "[ -x '%(rootfs)s/strata-engine-bin/strata' ]\n"
     ) % {"rootfs": sc_data.WSL_ROOTFS, "eng": wsl_wslpath_quoted(engine_dir)}
@@ -1618,7 +1685,10 @@ def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, serve
     # Point exe and lib_dirs to /strata-engine-bin inside rootfs so bind-mounted drvfs noexec/chmod never blocks execution
     rewritten_path = os.path.join(runtime_dir, "strata-%s-isolated.json" % safe_tag)
     rewritten_cfg = sc_util.read_json(rewritten_path) or {}
-    rewritten_cfg["exe"] = "/strata-engine-bin/strata"
+    if rewritten_cfg.get("exe") == "/strata-engine/strata-q4-lite":
+        rewritten_cfg["exe"] = "/strata-engine-bin/strata-q4-lite"
+    else:
+        rewritten_cfg["exe"] = "/strata-engine-bin/strata"
     rewritten_cfg["lib_dirs"] = ["/strata-engine-bin", "/usr/lib/wsl/lib"]
     sc_util.write_text_file(rewritten_path, json.dumps(rewritten_cfg, indent=2))
 

@@ -207,8 +207,22 @@ def build_offline_bundle(selection):
                 if _same_or_under(dest, strata_source) or _same_or_under(strata_source, dest):
                     sc_console.fail("the bundle folder cannot overlap with the Strata install folder: %s" % dest)
 
-                engine_present = bool(sc_util.find_matching_file(strata_source,
-                                                         "strata.exe" if sc_paths.IS_WINDOWS else "strata"))
+                comp_dir = sc_system.strata_components_dir()
+                if comp_dir and os.path.isdir(comp_dir):
+                    if _same_or_under(dest, comp_dir) or _same_or_under(comp_dir, dest):
+                        sc_console.fail("the bundle folder cannot overlap with the Strata components folder: %s" % dest)
+                sc_system.prune_broken_strata_components(strata_source)
+                engine_names = (
+                    ("strata.exe", "strata-q4-lite.exe", "strata-inkling.exe", "strata-hy4.exe", "strata-ling32.exe")
+                    if sc_paths.IS_WINDOWS else
+                    ("strata", "strata-q4-lite", "strata-inkling", "strata-hy4", "strata-ling32")
+                )
+                engine_present = any(
+                    bool(sc_util.find_matching_file(search_dir, eng_name))
+                    for search_dir in (strata_source, comp_dir)
+                    if search_dir and os.path.isdir(search_dir)
+                    for eng_name in engine_names
+                )
 
                 if not engine_present:
                     sc_console.write_warn("the copied Strata install has no engine file on this PC - the bundle "
@@ -421,6 +435,9 @@ def build_offline_bundle(selection):
 
         if strata_source:
             tools_gb += sc_system.get_folder_gb(strata_source)
+            comp_dir_for_size = sc_system.strata_components_dir()
+            if comp_dir_for_size and os.path.isdir(comp_dir_for_size):
+                tools_gb += sc_system.get_folder_gb(comp_dir_for_size)
 
         for source in (opencode_source, rg_source):
             if source and os.path.isfile(source):
@@ -558,6 +575,7 @@ def build_offline_bundle(selection):
                 file_entries.append((img["arcname"], img["path"]))
 
         strata_install = sc_install.strata_install_dir(strata_source) if strata_source else None
+        strata_comp_dir = sc_system.strata_components_dir() if strata_source else None
 
         manifest = {
             "version": 1,
@@ -580,6 +598,7 @@ def build_offline_bundle(selection):
             "models": model_reports,
             "paths": {
                 "app_dir": sc_paths.APP_DIR,
+                "components_dir": strata_comp_dir,
                 "strata_root": strata_source,
                 "model_dir": configured_model_dir,
                 "strata_settings": sc_paths.STRATA_SETTINGS_PATH,
@@ -605,6 +624,24 @@ def build_offline_bundle(selection):
                         arc = arc_root if rel == "." else arc_root + "/" + rel.replace(os.sep, "/")
 
                         for name in files:
+                            full_path = os.path.join(current, name)
+                            if not os.path.islink(full_path) and os.path.isfile(full_path):
+                                handle.write(full_path, arc + "/" + name)
+
+                if strata_comp_dir and os.path.isdir(strata_comp_dir) and not os.path.islink(strata_comp_dir):
+                    for current, _dirs, files in os.walk(strata_comp_dir):
+                        _dirs[:] = [
+                            d for d in _dirs
+                            if not os.path.islink(os.path.join(current, d))
+                            and d != "partial"
+                            and not _same_or_under(os.path.join(current, d), dest)
+                        ]
+                        rel = os.path.relpath(current, strata_comp_dir)
+                        arc = "components" if rel == "." else "components/" + rel.replace(os.sep, "/")
+
+                        for name in files:
+                            if name == "update.lock":
+                                continue
                             full_path = os.path.join(current, name)
                             if not os.path.islink(full_path) and os.path.isfile(full_path):
                                 handle.write(full_path, arc + "/" + name)

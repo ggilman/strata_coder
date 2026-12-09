@@ -180,11 +180,15 @@ def _open_lock_handle(path):
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
+        if _is_symlink_or_reparse(parent):
+            raise OSError("refusing to open lock file in symlink directory: %s" % parent)
     if _is_symlink_or_reparse(path):
         raise OSError("refusing to open symlink lock file: %s" % path)
     flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(path, flags, 0o600)
     try:
+        if _is_symlink_or_reparse(path):
+            raise OSError("refusing to open symlink lock file: %s" % path)
         if hasattr(os, "set_inheritable"):
             os.set_inheritable(fd, False)
         return os.fdopen(fd, "r+", encoding="utf-8")

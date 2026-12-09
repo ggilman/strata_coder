@@ -92,17 +92,34 @@ def delete_strata_engine(root, data_dir):
     failed = []
 
     engine_names = set(
-        ("strata.exe", "strata-q4-lite.exe", "strata", "strata-q4-lite")
-        if sc_paths.IS_WINDOWS else ("strata", "strata-q4-lite")
+        ("strata.exe", "strata-q4-lite.exe", "strata-inkling.exe", "strata-hy4.exe", "strata-ling32.exe",
+         "strata", "strata-q4-lite", "strata-inkling", "strata-hy4", "strata-ling32")
+        if sc_paths.IS_WINDOWS else
+        ("strata", "strata-q4-lite", "strata-inkling", "strata-hy4", "strata-ling32")
     )
     targets = []
+    pkg_dirs_to_remove = []
     seen = set()
+    seen_dirs = set()
 
-    for base in (root, strata_install_dir(root), data_dir, sc_system.strata_components_dir()):
+    comp_dir = sc_system.strata_components_dir()
+    norm_comp_dir = _norm_compare_path(comp_dir) if comp_dir else None
+
+    for base in (root, strata_install_dir(root), data_dir, comp_dir):
         if not base or not isinstance(base, str) or not os.path.isdir(base) or os.path.islink(base):
             continue
+        is_comp_base = bool(norm_comp_dir and _norm_compare_path(base) == norm_comp_dir)
         for current_dir, dirs, files in os.walk(base, followlinks=False):
             dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(current_dir, d))]
+            if "engine-component.json" in files:
+                norm_parent = os.path.normcase(current_dir)
+                if is_comp_base or "engine-feed" in norm_parent:
+                    norm_dir = _norm_compare_path(current_dir)
+                    if norm_dir and norm_dir not in seen_dirs and sc_util._is_within_directory(base, current_dir):
+                        seen_dirs.add(norm_dir)
+                        pkg_dirs_to_remove.append(current_dir)
+                    dirs[:] = []
+                    continue
             for name in files:
                 if name not in engine_names:
                     continue
@@ -122,6 +139,14 @@ def delete_strata_engine(root, data_dir):
                     continue
                 seen.add(norm_path)
                 targets.append(path)
+                for companion in ("engine-component.json", "BUILD.json"):
+                    comp_path = os.path.join(current_dir, companion)
+                    norm_comp = _norm_compare_path(comp_path)
+                    if (norm_comp and norm_comp not in seen
+                            and os.path.isfile(comp_path) and not os.path.islink(comp_path)
+                            and sc_util._is_within_directory(base, comp_path)):
+                        seen.add(norm_comp)
+                        targets.append(comp_path)
 
     for path in targets:
         try:
@@ -129,6 +154,15 @@ def delete_strata_engine(root, data_dir):
             deleted.append(path)
         except OSError as exc:
             failed.append("%s (%s)" % (path, exc.strerror or exc))
+
+    for pkg_dir in pkg_dirs_to_remove:
+        try:
+            shutil.rmtree(pkg_dir)
+            deleted.append(pkg_dir)
+        except OSError as exc:
+            failed.append("%s (%s)" % (pkg_dir, exc.strerror or exc))
+
+    sc_system.prune_broken_strata_components(root or strata_install_dir(root))
 
     return deleted, failed
 
@@ -310,6 +344,7 @@ def install_strata_code(version):
 
 
 def invoke_strata_setup(root, arguments):
+    sc_system.prune_broken_strata_components(root)
     script = strata_setup_script(root)
     if not script or not os.path.isfile(script):
         sc_console.write_warn("Strata setup script was not found: %s" % (script or root))
