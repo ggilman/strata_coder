@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 import re
+import secrets
 import socket
 import subprocess
 import time
@@ -11,6 +12,7 @@ import urllib
 import urllib.error
 import urllib.request
 import sc_data
+import sc_paths
 import sc_util
 from sc_paths import IS_WINDOWS
 
@@ -61,6 +63,78 @@ def _read_json_bounded(response):
     return json.loads(raw.decode("utf-8", errors="replace"))
 
 
+# --------------------------------------------------------------------------------------------
+# the Strata server API key. Strata serves plain HTTP, so protecting every /v1 endpoint with
+# a key is the safer choice: the first run suggests generating one and records the answer in
+# a small setting next to the key. The key lives in APP_DIR (outside the repository, so it
+# can never be committed); Strata accepts it via --api-key or $STRATA_API_KEY, and clients
+# send it back as "Authorization: Bearer <key>" (or x-api-key).
+# --------------------------------------------------------------------------------------------
+
+# hex letters only: never a comma (Strata splits a key value on commas) and never a header-unsafe byte
+_API_KEY_RE = re.compile(r"[0-9a-f]{32,128}\Z")
+
+
+def _safe_api_key(value):
+    text = str(value or "").strip()
+    return text if _API_KEY_RE.match(text) else None
+
+
+def load_api_key():
+    """the stored API key, or None when no usable key exists on disk"""
+    try:
+        with open(sc_paths.API_KEY_PATH, "r", encoding="ascii") as handle:
+            return _safe_api_key(handle.read())
+    except (OSError, ValueError):
+        return None
+
+
+def generate_api_key():
+    return secrets.token_hex(32)
+
+
+def save_api_key(api_key):
+    """write the key to APP_DIR with owner-only permissions; True when stored"""
+    safe = _safe_api_key(api_key)
+    if not safe:
+        return False
+    try:
+        os.makedirs(sc_paths.APP_DIR, exist_ok=True)
+        with open(sc_paths.API_KEY_PATH, "w", encoding="ascii") as handle:
+            handle.write(safe + "\n")
+        if not IS_WINDOWS:
+            os.chmod(sc_paths.API_KEY_PATH, 0o600)
+        return True
+    except OSError:
+        return False
+
+
+def api_key_headers():
+    """the Authorization header for the stored key, or {} when no key exists"""
+    api_key = load_api_key()
+    return {"Authorization": "Bearer %s" % api_key} if api_key else {}
+
+
+def load_api_key_choice():
+    """the recorded use-api-key choice: True, False, or None when never answered"""
+    saved = sc_util.read_json(sc_paths.API_KEY_SETTING_PATH)
+    if not isinstance(saved, dict):
+        return None
+    choice = saved.get("useApiKey")
+    return bool(choice) if isinstance(choice, bool) else None
+
+
+def save_api_key_choice(use_api_key):
+    """record the use-api-key choice so the first-run prompt never repeats"""
+    try:
+        os.makedirs(sc_paths.APP_DIR, exist_ok=True)
+        sc_util.write_text_file(sc_paths.API_KEY_SETTING_PATH,
+                                json.dumps({"useApiKey": bool(use_api_key)}, indent=2))
+        return True
+    except OSError:
+        return False
+
+
 def strata_health(server_port):
     port = _valid_port(server_port)
     if port is None:
@@ -82,6 +156,8 @@ def strata_models(server_port):
         return []
     try:
         request = urllib.request.Request("http://127.0.0.1:%d/v1/models" % port)
+        for name, value in api_key_headers().items():
+            request.add_header(name, value)
         with _LOCAL_OPENER.open(request, timeout=10) as response:
             body = _read_json_bounded(response)
         if not isinstance(body, dict):
@@ -124,7 +200,8 @@ def strata_chat_completion(server_port, model_id):
             "http://127.0.0.1:%d/v1/chat/completions" % port,
             data=body, method="POST")
         request.add_header("Content-Type", "application/json")
-        request.add_header("Authorization", "Bearer local")
+        for name, value in api_key_headers().items():
+            request.add_header(name, value)
         with _LOCAL_OPENER.open(request, timeout=180) as response:
             return True, None, _read_json_bounded(response)
     except Exception as exc:

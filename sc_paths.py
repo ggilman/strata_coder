@@ -35,6 +35,11 @@ else:
 OPENCODE_DIR = os.path.join(APP_DIR, "opencode")
 OPENCODE_EXE = os.path.join(OPENCODE_DIR, "opencode.exe" if IS_WINDOWS else "opencode")
 OPENCODE_CFG = os.path.join(APP_DIR, "opencode.json")
+# the Strata server API key: stored in APP_DIR (never in the repository, so it can never
+# be committed); OpenCode and every probe send it as a Bearer key. The recorded yes/no
+# choice from the first-run prompt sits next to it in a small JSON setting.
+API_KEY_PATH = os.path.join(APP_DIR, "api_key")
+API_KEY_SETTING_PATH = os.path.join(APP_DIR, "api_key_setting.json")
 STATE_PATH = os.path.join(APP_DIR, "state.json")
 SETUP_PATH = os.path.join(APP_DIR, "setup.json")
 DOWNLOAD_DIR = os.path.join(APP_DIR, "downloads")

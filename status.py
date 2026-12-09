@@ -259,11 +259,28 @@ _NO_PROXY_OPENER = urllib.request.build_opener(
     _NoRedirectHandler(),
 )
 
+# the Strata API key, read once through the loaded strata-coder.py compat surface
+# (the key file lives in APP_DIR; the server requires it on /v1 endpoints when it exists)
+_API_KEY_CACHE = {}
+
+
+def _api_key_headers():
+    if "headers" not in _API_KEY_CACHE:
+        try:
+            module = sys.modules.get("strata_coder_cli")
+            headers = module.api_key_headers() if module is not None else {}
+            _API_KEY_CACHE["headers"] = headers if isinstance(headers, dict) else {}
+        except Exception:
+            _API_KEY_CACHE["headers"] = {}
+    return _API_KEY_CACHE["headers"]
+
 
 def _fetch_json_dict(url, timeout=5):
     if not isinstance(url, str) or not url.startswith("http://127.0.0.1:"):
         raise ValueError("status URL must target 127.0.0.1")
     request = urllib.request.Request(url)
+    for name, value in _api_key_headers().items():
+        request.add_header(name, value)
     with _NO_PROXY_OPENER.open(request, timeout=timeout) as response:
         raw = response.read(MAX_STATUS_BYTES + 1)
     if len(raw) > MAX_STATUS_BYTES:

@@ -1,2 +1,6 @@
 __pycache__/
 *.pyc
+
+# local secrets — these live in the user app data folder, never commit a copy
+api_key
+opencode.json

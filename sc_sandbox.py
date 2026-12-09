@@ -613,10 +613,15 @@ def ensure_sandbox_image(backend, tool, avx2):
     prune_old_sandbox_images(tool, tag)
 
     return tag
-def sandbox_models_reachable(backend, tool, tag, url):
-    rc, _lines = sc_util.run_native(tool, [
-        "run", "--rm", "--network", sc_data.SANDBOX_NETWORK] + host_gateway_arguments(backend) +
-        ["--entrypoint", "wget", tag, "-q", "-O", "-", url])
+def sandbox_models_reachable(backend, tool, tag, url, api_key=None):
+    arguments = (
+        ["run", "--rm", "--network", sc_data.SANDBOX_NETWORK] + host_gateway_arguments(backend) +
+        ["--entrypoint", "wget", tag, "-q", "-O", "-"]
+    )
+    if api_key:
+        arguments.append("--header=Authorization: Bearer %s" % api_key)
+    arguments.append(url)
+    rc, _lines = sc_util.run_native(tool, arguments)
 
     return rc == 0
 def start_sandbox_relay(backend, tool, port):
@@ -687,12 +692,15 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
     relay_started = False
     base_url = "http://host.docker.internal"
     probe_port = port
+    api_key = sc_server.load_api_key()
 
     if sandbox_models_reachable(backend, tool, tag,
-                                "http://%s:%d/v1/models" % (sc_data.STRATA_SANDBOX_CONTAINER, port)):
+                                "http://%s:%d/v1/models" % (sc_data.STRATA_SANDBOX_CONTAINER, port),
+                                api_key):
         base_url = "http://%s" % sc_data.STRATA_SANDBOX_CONTAINER
         probe_port = port
-    elif not sandbox_models_reachable(backend, tool, tag, "http://host.docker.internal:%d/v1/models" % port):
+    elif not sandbox_models_reachable(backend, tool, tag, "http://host.docker.internal:%d/v1/models" % port,
+                                      api_key):
         sc_console.write_info("the internal network resolves no outside names (normal); "
                    "routing the model connection through the socat relay")
 
@@ -707,7 +715,8 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
         probe_port = sc_data.SANDBOX_RELAY_PORT
 
         if not sandbox_models_reachable(backend, tool, tag,
-                                        "http://%s:%d/v1/models" % (sc_data.SANDBOX_RELAY, sc_data.SANDBOX_RELAY_PORT)):
+                                        "http://%s:%d/v1/models" % (sc_data.SANDBOX_RELAY, sc_data.SANDBOX_RELAY_PORT),
+                                        api_key):
             sc_util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_RELAY])
             sc_console.fail("the Strata server refused the sandboxed connection through the relay.",
                  "A server started before the sandbox was turned on listens only on 127.0.0.1 and lacks the "
@@ -1003,8 +1012,8 @@ def wsl_start_relay(wsl, distro, port):
              % (sc_data.WSL_RELAY_UNIT, distro))
 def wsl_nspawn_base(wsl, distro):
     return [wsl, "-d", distro, "-u", "root", "--", "bash", sc_data.WSL_NSPAWN_SCRIPT]
-def wsl_models_reachable(wsl, distro, port):
-    probe = wsl_nspawn_base(wsl, distro) + [sc_data.WSL_PROBE_PATH, str(port)]
+def wsl_models_reachable(wsl, distro, port, api_key=None):
+    probe = wsl_nspawn_base(wsl, distro) + [sc_data.WSL_PROBE_PATH, str(port)] + ([api_key] if api_key else [])
     proc = subprocess.run(probe, capture_output=True, text=True, errors="replace")
     return proc.returncode == 0
 def wsl_write_extras(wsl, distro, extras):
@@ -1046,7 +1055,7 @@ def run_opencode_wsl(handle, port, open_code_json):
     wsl_start_relay(wsl, distro, port)
 
     try:
-        if not wsl_models_reachable(wsl, distro, port):
+        if not wsl_models_reachable(wsl, distro, port, sc_server.load_api_key()):
             sc_console.fail("the WSL sandbox could not reach the Strata endpoint through the relay.",
                  "the WSL sandbox needs mirrored networking so WSL shares the Windows loopback: put "
                  "[wsl2] and networkingMode=mirrored into %USERPROFILE%\\.wslconfig, run wsl --shutdown, "
@@ -1476,6 +1485,12 @@ def start_strata_container_server(backend_name, image_tag, strata_root, tag, str
         "-e", "STRATA_ALLOWED_HOSTS=" + allowed_hosts,
     ]
 
+    # the server reads $STRATA_API_KEY and requires it on every /v1 endpoint
+    api_key = sc_server.load_api_key()
+
+    if api_key:
+        arguments += ["-e", "STRATA_API_KEY=" + api_key]
+
     for host_path, container_path, read_only in mounts:
         spec = "%s:%s%s" % (host_path, container_path, ":ro" if read_only else "")
         arguments += ["-v", spec]
@@ -1722,6 +1737,13 @@ def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, serve
         "--setenv=PATH=/usr/lib/wsl/lib:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "--setenv=STRATA_ALLOWED_HOSTS=localhost,127.0.0.1,host.docker.internal,%s" % sc_data.SANDBOX_RELAY,
     ]
+
+    # the server reads $STRATA_API_KEY and requires it on every /v1 endpoint
+    api_key = sc_server.load_api_key()
+
+    if api_key:
+        extras.append("--setenv=STRATA_API_KEY=%s" % api_key)
+
     for host_path, container_path, read_only in mounts:
         if container_path == "/strata-engine":
             continue

@@ -19,7 +19,7 @@ side-by-side** in one folder — `strata-coder.py` inserts its own folder on
 | `sc_install.py` | ripgrep/Strata install, drift check, setup & model-tuning invocations |
 | `sc_sandbox.py` | OpenCode/Strata isolation: docker/podman, WSL nspawn, relays, teardown, proxy sinkhole |
 | `sc_system.py` | machine probing (CPU/RAM/disk/GPU), variant policy, GGUF metadata, install discovery |
-| `sc_server.py` | strata server: health/models/chat, port & process discovery, wait-ready |
+| `sc_server.py` | strata server: API key storage, health/models/chat, port & process discovery, wait-ready |
 | `sc_util.py` | JSON/files, downloads + sha256 verification, archive extraction, GitHub releases |
 | `sc_console.py` | output (write_*, boxes, transcript log), lock files, terminal mouse reset |
 | `sc_paths.py` | filesystem layout constants (`APP_DIR`, `STATE_PATH`, ...) |

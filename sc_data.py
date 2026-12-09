@@ -1256,7 +1256,7 @@ WSL_PROBE_SH = '''#!/bin/sh
 socat TCP-LISTEN:"$1",bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/run/strata-coder-wsl/relay.sock &
 SPID=$!
 sleep 1
-python3 -c "import sys, urllib.request; urllib.request.urlopen('http://127.0.0.1:%d/v1/models' % int(sys.argv[1]), timeout=10).read(64)" "$1"
+python3 -c "import sys, urllib.request; key = sys.argv[2] if len(sys.argv) > 2 else ''; hdr = {'Authorization': 'Bearer ' + key} if key else {}; urllib.request.urlopen(urllib.request.Request('http://127.0.0.1:%d/v1/models' % int(sys.argv[1]), headers=hdr), timeout=10).read(64)" "$1" "$2"
 RC=$?
 kill $SPID 2>/dev/null
 exit $RC

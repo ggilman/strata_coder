@@ -64,7 +64,7 @@ from sc_data import (
 )
 from sc_paths import (  # noqa: E402
     IS_WINDOWS, PROJECT_DIR, APP_DIR, STRATA_SETTINGS_PATH, OPENCODE_DIR, OPENCODE_EXE, OPENCODE_CFG, STATE_PATH, SETUP_PATH, DOWNLOAD_DIR, LOG_DIR, UNPACK_DIR, RG_DIR, RG_EXE, SANDBOX_DIR, WSL_DIR, RG_ASSET_FILTER, SCRIPT_PATH, MENU_PATH,
-    STATUS_PATH,
+    STATUS_PATH, API_KEY_PATH,
 )
 from sc_util import (  # noqa: E402
     read_json,
@@ -111,6 +111,12 @@ from sc_server import (  # noqa: E402
     _process_exists_win,
     server_port,
     wait_strata_ready,
+    load_api_key,
+    generate_api_key,
+    save_api_key,
+    api_key_headers,
+    load_api_key_choice,
+    save_api_key_choice,
 )
 
 from sc_system import (  # noqa: E402
@@ -2166,6 +2172,38 @@ def main():
         # Start Strata
         # --------------------------------------------------------------------------------------------
 
+        # Strata serves plain HTTP, so protecting its /v1 endpoints with an API key is the
+        # safer choice. The first run suggests it and records the answer, so the question is
+        # only ever asked once: with the setting on, the key is generated (if needed) and
+        # handed to the server, OpenCode, and every probe; with it off, no key is used. The
+        # key lives in APP_DIR (outside the repository, so it can never be committed).
+        use_api_key = load_api_key_choice()
+
+        if use_api_key is None:
+            use_api_key = prompt_yes_no("For security purposes, it is best to protect the local "
+                                        "Strata server with an API key, since it speaks plain "
+                                        "HTTP. Would you like to generate a random API key and "
+                                        "use it?", True)
+            save_api_key_choice(use_api_key)
+
+        api_key = None
+
+        if use_api_key:
+            api_key = load_api_key()
+
+            if not api_key:
+                api_key = generate_api_key()
+
+                if save_api_key(api_key):
+                    write_ok("generated an API key and stored it in " + API_KEY_PATH
+                             + " (it stays on this PC and is never committed to git)")
+                else:
+                    api_key = None
+                    write_warn("the API key could not be stored in %s" % API_KEY_PATH)
+        else:
+            write_ok("continuing without an API key: anyone who can reach the port can use "
+                     "the model. your choice is recorded, so you will not be asked again")
+
         server_log = os.path.join(LOG_DIR, "server.log")
 
         if not server_running:
@@ -2252,6 +2290,7 @@ def main():
                     server_process = subprocess.Popen(
                         [python, os.path.join(strata_root, "serve", "server.py"),
                          "--engine", "strata", "--config", strata_config_path, "--port", str(port)] +
+                        (["--api-key", api_key] if api_key else []) +
                         host_bind_args,
                         cwd=strata_root,
                         stdin=subprocess.DEVNULL,
@@ -2377,7 +2416,7 @@ def main():
                     "name": "Strata (local)",
                     "options": {
                         "baseURL": "http://127.0.0.1:%d/v1" % port,
-                        "apiKey": "local",
+                        "apiKey": api_key or "local",
                     },
                     "models": {
                         model_id: {
