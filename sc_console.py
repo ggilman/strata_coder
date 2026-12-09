@@ -332,6 +332,15 @@ def _pad(text, width):
 
     return text + " " * (width - len(text))
 
+def _wrap_title(title, width):
+    # Wrap a box title like _wrap does, but keep the leading indent of the
+    # original text on every line so callers that pass " header" keep their margin.
+    title = _clean_server_text(str(title))
+    stripped = title.lstrip(" ")
+    indent = len(title) - len(stripped)
+    lines = _wrap(stripped, max(1, int(width or 1) - indent))
+    return [" " * indent + line for line in lines]
+
 def _wrap(text, width):
     text = _clean_server_text(text)
     width = max(1, int(width or 1))
@@ -391,7 +400,9 @@ def build_box(title, rows, width=None, border_color=None):
     lines = [_hrule(glyphs, inner, "top", border_color)]
 
     if title is not None:
-        lines.append(_vrow(glyphs, title, inner, (BOLD + CYAN) if COLOR_ON else None, border_color))
+        for line in _wrap_title(title, inner):
+            lines.append(_vrow(glyphs, line, inner, (BOLD + CYAN) if COLOR_ON else None, border_color))
+
         lines.append(_hrule(glyphs, inner, "mid", border_color))
 
     for row in (rows or []):
