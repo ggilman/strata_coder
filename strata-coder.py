@@ -2359,7 +2359,9 @@ def main():
         # handed to the server, OpenCode, and every probe; with it off, no key is used. The
         # key lives in APP_DIR (outside the repository, so it can never be committed). When
         # the key is on, rotation is suggested once too (best practice: every 90 days) and
-        # recorded; -RotateApiKey regenerates the key on demand.
+        # recorded; -RotateApiKey regenerates the key on demand. When a rotation changes the
+        # key while a server from an earlier session is still running, that server is
+        # stopped and started again below so it enforces the new key (old key = 401s).
         settings = load_api_key_settings()
         use_api_key = settings.get("useApiKey")
 
@@ -2402,6 +2404,14 @@ def main():
 
                 if fresh:
                     api_key = fresh
+
+                    if server_running:
+                        # the running server still enforces the old key, so every client
+                        # using the new one would get 401: stop it and let the startup
+                        # below bring it back with the new key
+                        write_info("stopping the running server so it picks up the new key")
+                        stop_strata_servers(port)
+                        server_running = False
 
                     if state["rotate_api_key"]:
                         write_ok("rotated the API key; the new key is stored in " + API_KEY_PATH)
