@@ -1,14 +1,15 @@
 # the interactive face of strata-coder: prompts, menus, aliases, and the
 # detached-GUI glue
 
+import codecs
 import ctypes
 import importlib
+import importlib.util
 import json
 import os
 import re
 import shlex
 import subprocess
-import sys
 import sys
 import sc_console
 import sc_data
@@ -21,10 +22,50 @@ if sys.platform == "win32":
     import msvcrt
     import winreg
 else:
-    import fcntl
     import select
     import termios
     import tty
+
+def _win_process_map():
+    if not sc_paths.IS_WINDOWS:
+        return {}
+    try:
+        kernel32 = ctypes.windll.kernel32
+        snap = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if snap == ctypes.c_void_p(-1).value or snap == -1 or snap == 0:
+            return {}
+        h_snap = ctypes.c_void_p(snap)
+        try:
+            class _PROCESSENTRY32W(ctypes.Structure):
+                _fields_ = [
+                    ("dwSize", ctypes.c_uint32),
+                    ("cntUsage", ctypes.c_uint32),
+                    ("th32ProcessID", ctypes.c_uint32),
+                    ("th32DefaultHeapID", ctypes.c_size_t),
+                    ("th32ModuleID", ctypes.c_uint32),
+                    ("cntThreads", ctypes.c_uint32),
+                    ("th32ParentProcessID", ctypes.c_uint32),
+                    ("pcPriClassBase", ctypes.c_long),
+                    ("dwFlags", ctypes.c_uint32),
+                    ("szExeFile", ctypes.c_wchar * 260),
+                ]
+
+            entry = _PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+            procs = {}
+            if kernel32.Process32FirstW(h_snap, ctypes.byref(entry)):
+                while True:
+                    procs[int(entry.th32ProcessID)] = (
+                        str(entry.szExeFile or "").strip().lower(),
+                        int(entry.th32ParentProcessID),
+                    )
+                    if not kernel32.Process32NextW(h_snap, ctypes.byref(entry)):
+                        break
+            return procs
+        finally:
+            kernel32.CloseHandle(h_snap)
+    except Exception:
+        return {}
 
 def get_calling_shell():
     if os.environ.get("MSYSTEM"):
@@ -33,12 +74,21 @@ def get_calling_shell():
     if not sc_paths.IS_WINDOWS:
         wanted = ("bash", "zsh", "sh", "dash", "ksh", "fish")
         pid = os.getpid()
+        visited = set()
         for _ in range(6):
+            if pid <= 1 or pid in visited:
+                break
+            visited.add(pid)
             try:
-                with open("/proc/%d/stat" % pid) as handle:
-                    fields = handle.read().rsplit(") ", 1)[1].split()
+                with open("/proc/%d/stat" % pid, "r", encoding="utf-8", errors="replace") as handle:
+                    raw_stat = handle.read()
+                if ") " not in raw_stat:
+                    break
+                fields = raw_stat.rsplit(") ", 1)[1].split()
+                if len(fields) < 2:
+                    break
                 ppid = int(fields[1])
-                with open("/proc/%d/comm" % pid) as handle:
+                with open("/proc/%d/comm" % pid, "r", encoding="utf-8", errors="replace") as handle:
                     name = handle.read().strip().lower().lstrip("-")
                 if name in wanted:
                     return "zsh" if name == "zsh" else "bash"
@@ -48,49 +98,81 @@ def get_calling_shell():
             except (OSError, IndexError, ValueError):
                 break
 
-        shell = os.path.basename(os.environ.get("SHELL") or "")
+        shell = os.path.basename(os.environ.get("SHELL") or "").strip().lower().lstrip("-")
         if shell in wanted:
             return "zsh" if shell == "zsh" else "bash"
         return "bash"
 
+    procs = _win_process_map()
+    if procs:
+        my_pid = os.getpid()
+        pid = my_pid
+        visited = set()
+        for _ in range(8):
+            if pid <= 0 or pid in visited or pid not in procs:
+                break
+            visited.add(pid)
+            name, ppid = procs[pid]
+            if name in ("bash.exe", "sh.exe"):
+                return "bash"
+            if name == "cmd.exe":
+                return "cmd"
+            if name in ("powershell.exe", "pwsh.exe") and pid != my_pid:
+                return "powershell"
+            if ppid <= 0 or ppid == pid:
+                break
+            pid = ppid
+
     try:
-        pid = os.getpid()
+        my_pid = os.getpid()
+        pid = my_pid
+        visited = set()
         for _ in range(6):
+            if pid <= 0 or pid in visited:
+                break
+            visited.add(pid)
             proc = subprocess.run(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
                  "(Get-CimInstance Win32_Process -Filter \"ProcessId = %d\") | "
-                 "ForEach-Object { $_.Name + \"`t\" + $_.ParentProcessId }" % pid],
-                capture_output=True, text=True, errors="replace",
+                 "ForEach-Object { $_.Name + \"`t\" + $_.ParentProcessId }" % int(pid)],
+                capture_output=True, text=True, errors="replace", timeout=5,
             )
-            line = (proc.stdout or "").strip()
-            if not line:
+            lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if "\t" in ln]
+            if not lines:
                 break
-            parts = line.split("\t")
+            parts = lines[-1].split("\t")
             name = parts[0].strip().lower()
             if name in ("bash.exe", "sh.exe"):
                 return "bash"
             if name == "cmd.exe":
                 return "cmd"
-            if name in ("powershell.exe", "pwsh.exe") and pid != os.getpid():
+            if name in ("powershell.exe", "pwsh.exe") and pid != my_pid:
                 return "powershell"
             if len(parts) < 2 or not parts[1].strip().isdigit():
                 break
-            pid = int(parts[1])
+            pid = int(parts[1].strip())
     except Exception:
         pass
 
     return "cmd"
+
+def _has_control_chars(value):
+    text = str(value or "")
+    return any(ord(ch) < 32 or (0x7F <= ord(ch) <= 0x9F) for ch in text)
+
 def _bash_block():
     python_cmd = sys.executable
+    script_cmd = sc_paths.SCRIPT_PATH
     if sc_paths.IS_WINDOWS:
         python_cmd = python_cmd.replace("\\", "/")
+        script_cmd = script_cmd.replace("\\", "/")
 
     printf_off = "".join(seq.replace("\x1b", "\\033") for seq in sc_console.mouse_off_sequences())
 
     lines = [
         "# BEGIN strata-coder scode",
         "SCODE_PY=%s" % shlex.quote(python_cmd),
-        "SCODE_CMD=%s" % shlex.quote(sc_paths.SCRIPT_PATH.replace("\\", "/") if sc_paths.IS_WINDOWS else sc_paths.SCRIPT_PATH),
+        "SCODE_CMD=%s" % shlex.quote(script_cmd),
         "unset -f scode 2>/dev/null",
         "scode() {",
         '    "$SCODE_PY" "$SCODE_CMD" "$@"',
@@ -102,24 +184,43 @@ def _bash_block():
     ]
     return "\n".join(lines)
 def _ps_quote(value):
-    return "'" + str(value).replace("'", "''") + "'"
+    text = str(value)
+    for quote_char in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
+        text = text.replace(quote_char, quote_char + quote_char)
+    return "'" + text + "'"
 def _strip_legacy_block(path, begin, end):
     if not os.path.isfile(path):
         return
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+        with open(path, "r", encoding="utf-8", errors="surrogateescape") as handle:
             text = handle.read()
     except OSError:
         return
     pattern = r"(?ms)^[ \t]*" + re.escape(begin) + r".*?^[ \t]*" + re.escape(end) + r"[ \t]*\r?\n?"
     new_text = re.sub(pattern, "", text)
     if new_text != text:
-        sc_util.write_text_file(path, new_text)
+        try:
+            with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as handle:
+                handle.write(new_text)
+        except OSError:
+            pass
 def install_scode_alias(shell):
+    shell = (shell or "").strip().lower()
+    if shell not in ("bash", "zsh", "powershell", "cmd"):
+        sc_console.fail("unknown alias target '%s'" % shell, "Valid targets: cmd, powershell, bash, zsh.")
+
     sc_console.write_info("adding the scode shortcut to " + shell)
+
+    if _has_control_chars(sys.executable) or _has_control_chars(sc_paths.SCRIPT_PATH):
+        sc_console.write_warn("the scode shortcut for %s was skipped: the Python or script path contains "
+                   "control characters" % shell)
+        return
 
     if shell in ("bash", "zsh"):
         home = os.environ.get("HOME") or os.path.expanduser("~")
+        if _has_control_chars(home):
+            sc_console.write_warn("the scode shortcut for %s was skipped: HOME contains control characters" % shell)
+            return
 
         if shell == "bash":
             profile_file = os.path.join(home, ".bash_profile" if sc_paths.IS_WINDOWS else ".bashrc")
@@ -137,13 +238,14 @@ def install_scode_alias(shell):
             proc = subprocess.run(
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
                  "$PROFILE.CurrentUserCurrentHost"],
-                capture_output=True, text=True, errors="replace",
+                capture_output=True, text=True, errors="replace", timeout=10,
             )
-            profile_file = (proc.stdout or "").strip()
+            lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+            profile_file = lines[-1] if (proc.returncode == 0 and lines) else ""
         except Exception:
             profile_file = ""
 
-        if not profile_file:
+        if not profile_file or _has_control_chars(profile_file) or not os.path.isabs(profile_file):
             sc_console.fail("could not locate the PowerShell profile to add scode.")
 
         begin = "# >>> strata-coder scode >>>"
@@ -162,9 +264,24 @@ def install_scode_alias(shell):
         macro_dir = os.path.join(user_profile, "bin")
         macro_file = os.path.join(macro_dir, "cmd_macros.doskey")
 
-        if '"' in sys.executable or '"' in sc_paths.SCRIPT_PATH or '"' in macro_file:
+        cmd_paths = (sys.executable, sc_paths.SCRIPT_PATH, macro_file)
+        if any('"' in p for p in cmd_paths):
             sc_console.write_warn("the scode shortcut for cmd was skipped: a path contains a \" character, "
                        "which DOSKEY macros cannot hold")
+            return
+
+        if any(_has_control_chars(p) or any(ch in p for ch in "&|<>^%!$") for p in cmd_paths):
+            sc_console.write_warn("the scode shortcut for cmd was skipped: a path contains special CMD or "
+                       "DOSKEY characters (& | < > ^ % ! $)")
+            return
+
+        enc = _oem_encoding()
+        try:
+            for p in cmd_paths:
+                p.encode(enc)
+        except UnicodeEncodeError:
+            sc_console.write_warn("the scode shortcut for cmd was skipped: a path contains characters outside "
+                       "the console OEM code page (%s)" % enc)
             return
 
         os.makedirs(macro_dir, exist_ok=True)
@@ -172,7 +289,7 @@ def install_scode_alias(shell):
         lines = []
         if os.path.isfile(macro_file):
             try:
-                with open(macro_file, "r", encoding=_oem_encoding(), errors="replace") as handle:
+                with open(macro_file, "r", encoding=enc, errors="replace") as handle:
                     lines = [ln for ln in handle.read().splitlines()
                              if not re.match(r"^\s*(scode|s2code)=", ln)]
             except OSError:
@@ -180,27 +297,28 @@ def install_scode_alias(shell):
 
         lines.append('scode="%s" "%s" $*' % (sys.executable, sc_paths.SCRIPT_PATH))
 
-        with open(macro_file, "w", encoding=_oem_encoding(), newline="") as handle:
+        with open(macro_file, "w", encoding=enc, newline="") as handle:
             handle.write("\r\n".join(lines) + "\r\n")
         sc_console.write_ok("updated the DOSKEY macro: " + macro_file)
 
         loader = 'doskey /macrofile="%s"' % macro_file
         try:
-            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                                 r"Software\Microsoft\Command Processor", 0,
-                                 winreg.KEY_READ | winreg.KEY_WRITE)
+            key = winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER,
+                                     r"Software\Microsoft\Command Processor", 0,
+                                     winreg.KEY_READ | winreg.KEY_WRITE)
             try:
                 try:
                     old, _ = winreg.QueryValueEx(key, "AutoRun")
                 except OSError:
                     old = None
 
-                if old is None or not str(old).strip():
+                old_str = str(old).replace("\r", " ").replace("\n", " ").strip() if isinstance(old, str) else ""
+                if not old_str:
                     new = loader
-                elif macro_file.lower() in str(old).lower():
-                    new = old
+                elif macro_file.lower() in old_str.lower():
+                    new = old_str
                 else:
-                    new = str(old) + " & " + loader
+                    new = old_str + " & " + loader
 
                 winreg.SetValueEx(key, "AutoRun", 0, winreg.REG_EXPAND_SZ, new)
             finally:
@@ -209,16 +327,20 @@ def install_scode_alias(shell):
         except Exception as exc:
             sc_console.write_warn("the DOSKEY macro was created, but the CMD AutoRun entry could not be "
                        "updated (%s)." % exc)
-    else:
-        sc_console.fail("unknown alias target '%s'" % shell, "Valid targets: cmd, powershell, bash, zsh.")
 
     sc_console.write_info("open a new shell window to pick up the shortcut")
 def _oem_encoding():
-    try:
-        cp = ctypes.windll.kernel32.GetOEMCP()
-        return "cp%d" % cp
-    except Exception:
-        return "ascii"
+    if sc_paths.IS_WINDOWS:
+        try:
+            cp = int(ctypes.windll.kernel32.GetOEMCP())
+            if cp > 0:
+                name = "cp%d" % cp
+                codecs.lookup(name)
+                return name
+        except Exception:
+            pass
+        return "mbcs"
+    return "utf-8"
 def show_help():
     sc_console._emit(None, """strata-coder - OpenCode launch and setup utility
 
@@ -292,11 +414,15 @@ def load_companion(path, module_name, purpose):
     if module_name in _COMPANION_MODS:
         return _COMPANION_MODS[module_name]
 
-    if not os.path.exists(path):
+    if not os.path.isfile(path):
         sc_console.fail("%s must sit next to strata-coder.py %s." % (os.path.basename(path), purpose),
              "Restore %s next to strata-coder.py and run again." % os.path.basename(path))
 
     spec = importlib.util.spec_from_file_location(module_name, path)
+    if spec is None or spec.loader is None:
+        sc_console.fail("could not load %s %s." % (os.path.basename(path), purpose),
+             "Restore %s next to strata-coder.py and run again." % os.path.basename(path))
+
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     _COMPANION_MODS[module_name] = module
@@ -326,34 +452,48 @@ def is_available():
 
     _enable_dpi_awareness()
 
+    root = None
     try:
         root = tk.Tk()
+        root.withdraw()
     except Exception:
         return False
-
-    try:
-        root.destroy()
-    except Exception:
-        pass
+    finally:
+        if root is not None:
+            try:
+                root.destroy()
+            except Exception:
+                pass
 
     return True
 def spawn_detached_gui(script_path, env_vars=None, extra_args=None):
-    env = dict(os.environ)
+    raw_env = dict(os.environ)
 
     if env_vars:
-        env.update(env_vars)
+        for k, v in env_vars.items():
+            if k is not None and v is not None:
+                raw_env[str(k)] = str(v)
+
+    env = {
+        str(k): str(v)
+        for k, v in raw_env.items()
+        if "\x00" not in str(k) and "=" not in str(k) and "\x00" not in str(v)
+    }
+
+    safe_args = [str(a).replace("\x00", "") for a in (extra_args or ())]
 
     options = {"env": env,
                "stdin": subprocess.DEVNULL,
                "stdout": subprocess.DEVNULL,
-               "stderr": subprocess.DEVNULL}
+               "stderr": subprocess.DEVNULL,
+               "close_fds": True}
 
     if os.name == "nt":
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
     else:
         options["start_new_session"] = True
 
-    subprocess.Popen([sys.executable, script_path] + list(extra_args or ()), **options)
+    subprocess.Popen([sys.executable, str(script_path).replace("\x00", "")] + safe_args, **options)
 SESSION_HOLD_ENV = "STRATA_SESSION_HOLD"
 def session_hold_gui():
     """The detached child of a run whose Start OpenCode switch is off: this process is
@@ -368,98 +508,102 @@ def session_hold_gui():
         payload = {}
 
     port = sc_util.get_int_setting(payload.get("port"), 0)
+    if not (sc_data.PORT_MIN <= port <= sc_data.PORT_MAX):
+        port = 0
 
     if port:
         sc_console.write_info("holding the Strata session on port %d" % port)
 
     try:
-        import tkinter as tk
-        from tkinter import ttk
+        try:
+            import tkinter as tk
+            from tkinter import ttk
 
-        _enable_dpi_awareness()
+            _enable_dpi_awareness()
 
-        root = tk.Tk()
-        root.title("Strata Coder")
-        root.resizable(False, False)
-        root.protocol("WM_DELETE_WINDOW", root.destroy)
-        root.bind("<Escape>", lambda _event: root.destroy())
+            root = tk.Tk()
+            root.title("Strata Coder")
+            root.resizable(False, False)
+            root.protocol("WM_DELETE_WINDOW", root.destroy)
+            root.bind("<Escape>", lambda _event: root.destroy())
 
-        body = ttk.Frame(root, padding=16)
-        body.pack(fill="both", expand=True)
+            body = ttk.Frame(root, padding=16)
+            body.pack(fill="both", expand=True)
 
-        header_font = ("Segoe UI", 11, "bold") if sc_paths.IS_WINDOWS else ("Sans", 11, "bold")
-        code_font = ("Consolas", 10) if sc_paths.IS_WINDOWS else ("Monospace", 10)
+            header_font = ("Segoe UI", 11, "bold") if sc_paths.IS_WINDOWS else ("Sans", 11, "bold")
+            code_font = ("Consolas", 10) if sc_paths.IS_WINDOWS else ("Monospace", 10)
 
-        ttk.Label(body, text="Strata Server Running", font=header_font).pack(
-            anchor="w", pady=(0, 6))
+            ttk.Label(body, text="Strata Server Running", font=header_font).pack(
+                anchor="w", pady=(0, 6))
 
-        if port:
-            endpoint = "http://127.0.0.1:%d/v1" % port
-            ttk.Label(body, text="OpenAI / Anthropic compatible API endpoint:").pack(anchor="w")
-            ttk.Label(body, text=endpoint, font=code_font, foreground="#107c10").pack(
-                anchor="w", pady=(2, 6))
-            ttk.Label(body, text="Click Close when finished to stop the server and free RAM/VRAM.",
-                      foreground="#555555").pack(anchor="w", pady=(0, 12))
-        else:
-            endpoint = None
-            ttk.Label(body, text="Strata is running.\nClick Close when finished to stop the server.").pack(
-                anchor="w", pady=(0, 12))
+            if port:
+                endpoint = "http://127.0.0.1:%d/v1" % port
+                ttk.Label(body, text="OpenAI / Anthropic compatible API endpoint:").pack(anchor="w")
+                ttk.Label(body, text=endpoint, font=code_font, foreground="#107c10").pack(
+                    anchor="w", pady=(2, 6))
+                ttk.Label(body, text="Click Close when finished to stop the server and free RAM/VRAM.",
+                          foreground="#555555").pack(anchor="w", pady=(0, 12))
+            else:
+                endpoint = None
+                ttk.Label(body, text="Strata is running.\nClick Close when finished to stop the server.").pack(
+                    anchor="w", pady=(0, 12))
 
-        btn_row = ttk.Frame(body)
-        btn_row.pack(fill="x")
+            btn_row = ttk.Frame(body)
+            btn_row.pack(fill="x")
 
-        if endpoint:
-            copy_after = {"id": None}
+            if endpoint:
+                copy_after = {"id": None}
 
-            def copy_endpoint():
-                try:
-                    root.clipboard_clear()
-                    root.clipboard_append(endpoint)
-                    root.update_idletasks()
-                    copy_btn.configure(text="Copied!")
-                    if copy_after["id"] is not None:
-                        try:
-                            root.after_cancel(copy_after["id"])
-                        except Exception:
-                            pass
-                    copy_after["id"] = root.after(
-                        1500, lambda: copy_btn.configure(text="Copy Endpoint"))
-                except Exception:
-                    pass
+                def copy_endpoint():
+                    try:
+                        root.clipboard_clear()
+                        root.clipboard_append(endpoint)
+                        root.update_idletasks()
+                        copy_btn.configure(text="Copied!")
+                        if copy_after["id"] is not None:
+                            try:
+                                root.after_cancel(copy_after["id"])
+                            except Exception:
+                                pass
+                        copy_after["id"] = root.after(
+                            1500, lambda: copy_btn.configure(text="Copy Endpoint"))
+                    except Exception:
+                        pass
 
-            copy_btn = ttk.Button(btn_row, text="Copy Endpoint", width=15, command=copy_endpoint)
-            copy_btn.pack(side="left", padx=(0, 6))
+                copy_btn = ttk.Button(btn_row, text="Copy Endpoint", width=15, command=copy_endpoint)
+                copy_btn.pack(side="left", padx=(0, 6))
 
-        if os.path.isfile(sc_paths.STATUS_PATH):
-            def open_status():
-                extra = [str(port)] if port else None
-                spawn_detached_gui(sc_paths.STATUS_PATH, {"STRATA_STATUS_GUI_CHILD": "1"}, extra)
+            if os.path.isfile(sc_paths.STATUS_PATH):
+                def open_status():
+                    extra = [str(port)] if port else None
+                    spawn_detached_gui(sc_paths.STATUS_PATH, {"STRATA_STATUS_GUI_CHILD": "1"}, extra)
 
-            ttk.Button(btn_row, text="Open Status", width=13, command=open_status).pack(
-                side="left", padx=(0, 6))
+                ttk.Button(btn_row, text="Open Status", width=13, command=open_status).pack(
+                    side="left", padx=(0, 6))
 
-        close_btn = ttk.Button(btn_row, text="Close", width=10, command=root.destroy)
-        close_btn.pack(side="right")
-        close_btn.focus_set()
+            close_btn = ttk.Button(btn_row, text="Close", width=10, command=root.destroy)
+            close_btn.pack(side="right")
+            close_btn.focus_set()
 
-        root.mainloop()
-    except Exception as exc:
-        sc_console.write_warn("the hold window failed (%s)" % exc)
+            root.mainloop()
+        except Exception as exc:
+            sc_console.write_warn("the hold window failed (%s)" % exc)
+    finally:
+        sc_console.write_step("Closing the session window")
 
-    sc_console.write_step("Closing the session window")
-
-    if sc_sandbox.stop_strata_servers(port) == 0:
-        sc_console.write_skip("no Strata server process was found")
+        if sc_sandbox.stop_strata_servers(port) == 0:
+            sc_console.write_skip("no Strata server process was found")
 def _interactive_available():
     try:
-        return sys.stdin.isatty() and sys.stdout.isatty()
-    except (ValueError, AttributeError):
+        return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
+    except (ValueError, AttributeError, OSError):
         return False
 def _encodable(text):
     try:
-        text.encode(sys.stdout.encoding or "ascii")
+        encoding = getattr(sys.stdout, "encoding", None) or "ascii"
+        str(text).encode(encoding)
         return True
-    except (UnicodeEncodeError, LookupError):
+    except (UnicodeEncodeError, LookupError, TypeError, AttributeError):
         return False
 def _read_key():
     if sc_paths.IS_WINDOWS:
@@ -471,7 +615,7 @@ def _read_key():
                 return {"H": "up", "P": "down", "K": "left", "M": "right",
                         "I": "pgup", "Q": "pgdn"}.get(ch)
 
-            if ch == "\r":
+            if ch in ("\r", "\n"):
                 return "enter"
 
             if ch == "\x1b":
@@ -480,20 +624,43 @@ def _read_key():
             if ch == "\x03":
                 return "intr"
 
-            if ch == "\x1a":
+            if ch in ("\x1a", "\x04"):
                 return "eof"
 
             return ch
         except KeyboardInterrupt:
             return "intr"
+        except (EOFError, OSError):
+            return "eof"
 
-    fd = sys.stdin.fileno()
-    saved = termios.tcgetattr(fd)
+    try:
+        fd = sys.stdin.fileno()
+        saved = termios.tcgetattr(fd)
+    except (OSError, ValueError, AttributeError, termios.error):
+        return "eof"
 
     try:
         tty.setcbreak(fd)
         raw = os.read(fd, 1)
-        ch = raw.decode("utf-8", "replace") if raw else ""
+        if not raw:
+            return "eof"
+
+        b0 = raw[0]
+        extra = 0
+        if (b0 & 0xE0) == 0xC0:
+            extra = 1
+        elif (b0 & 0xF0) == 0xE0:
+            extra = 2
+        elif (b0 & 0xF8) == 0xF0:
+            extra = 3
+        while extra > 0 and select.select([fd], [], [], 0.02)[0]:
+            more = os.read(fd, 1)
+            if not more:
+                break
+            raw += more
+            extra -= 1
+
+        ch = raw.decode("utf-8", "replace")
 
         if ch == "" or ch == "\x04":
             return "eof"
@@ -509,27 +676,48 @@ def _read_key():
                 return "esc"
 
             head = os.read(fd, 1).decode("utf-8", "replace")
-            tail = ""
             if head in ("[", "O") and select.select([fd], [], [], 0.2)[0]:
-                tail = os.read(fd, 1).decode("utf-8", "replace")
-                if tail in ("5", "6") and select.select([fd], [], [], 0.05)[0]:
-                    tilde = os.read(fd, 1).decode("utf-8", "replace")
-                    if tilde == "~":
-                        return "pgup" if tail == "5" else "pgdn"
+                seq = ""
+                for _ in range(8):
+                    nxt = os.read(fd, 1).decode("utf-8", "replace")
+                    if not nxt:
+                        break
+                    seq += nxt
+                    if "@" <= nxt <= "~":
+                        break
+                    if not select.select([fd], [], [], 0.05)[0]:
+                        break
 
-            return {"A": "up", "B": "down", "C": "right", "D": "left",
-                    "H": "pgup", "F": "pgdn"}.get(tail)
+                if seq in ("5~", "6~"):
+                    return "pgup" if seq == "5~" else "pgdn"
+
+                final = seq[-1:] if seq else ""
+                if len(seq) == 1 or ";" in seq:
+                    return {"A": "up", "B": "down", "C": "right", "D": "left",
+                            "H": "pgup", "F": "pgdn"}.get(final)
+            return None
 
         return ch
+    except KeyboardInterrupt:
+        return "intr"
+    except OSError:
+        return "eof"
     finally:
-        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        try:
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        except (OSError, termios.error):
+            pass
 def _interactive_choice(header, ordered, default_index, default_value, legend=None):
+    if not ordered:
+        return default_value
+
     menu = load_setup()
     arrows = "\u2191\u2193" if _encodable("\u2191\u2193") else "up/down"
     width = sc_console.box_width()
     inner = width - 2
-    cursor = default_index if default_index is not None else 0
-    footer = menu.PICK_HINT.replace("up/down", arrows)
+    cursor = default_index if (default_index is not None and 0 <= default_index < len(ordered)) else 0
+    footer = sc_console._clean_server_text(menu.PICK_HINT.replace("up/down", arrows))
+    safe_header = sc_console._clean_server_text(header)
     result = default_value
     done = False
     drawn = 0
@@ -548,7 +736,8 @@ def _interactive_choice(header, ordered, default_index, default_value, legend=No
                 prefix = ">" + prefix[1:]
 
             indent = " " * len(prefix)
-            wrapped = sc_console._wrap(option["label"], inner - len(prefix) - len(star))
+            safe_label = sc_console._clean_server_text(option.get("label", ""))
+            wrapped = sc_console._wrap(safe_label, inner - len(prefix) - len(star))
             color = option.get("color") if sc_console.COLOR_ON else None
 
             if is_cursor and sc_console.COLOR_ON:
@@ -562,11 +751,11 @@ def _interactive_choice(header, ordered, default_index, default_value, legend=No
         rows.append(None)
 
         for line in _legend_lines(legend):
-            rows.append((line, sc_console.GRAY if sc_console.COLOR_ON else None))
+            rows.append((sc_console._clean_server_text(line), sc_console.GRAY if sc_console.COLOR_ON else None))
 
         rows.append((footer, sc_console.GRAY if sc_console.COLOR_ON else None))
 
-        block = "\033[K\n".join(sc_console.build_box(" " + header, rows, width)) + "\033[K\n"
+        block = "\033[K\n".join(sc_console.build_box(" " + safe_header, rows, width)) + "\033[K\n"
 
         if drawn:
             sys.stdout.write("\033[%dA" % drawn)
@@ -589,20 +778,24 @@ def _interactive_choice(header, ordered, default_index, default_value, legend=No
             cursor = (cursor - 5) % len(ordered)
         elif key == "pgdn":
             cursor = (cursor + 5) % len(ordered)
-        elif key and key.isdigit() and 1 <= int(key) <= len(ordered):
+        elif key and key.isascii() and key.isdigit() and 1 <= int(key) <= len(ordered):
             cursor = int(key) - 1
         elif key == "enter":
             result = ordered[cursor]["value"]
-            footer = menu.PICKED_FMT % (ordered[cursor].get("name") or str(result))
+            picked_name = sc_console._clean_server_text(ordered[cursor].get("name") or str(result))
+            footer = sc_console._clean_server_text(menu.PICKED_FMT % picked_name)
             done = True
         elif key in ("esc", "intr", "eof"):
-            footer = menu.KEEP_DEFAULT
+            footer = sc_console._clean_server_text(menu.KEEP_DEFAULT)
             done = True
 
     return result
 def _legend_lines(legend):
     return [] if not legend else (list(legend) if isinstance(legend, (list, tuple)) else [legend])
 def prompt_choice(header, options, default_value, legend=None):
+    if not options:
+        return default_value
+
     menu = load_setup()
     ordered = select_ordered_default(options, default_value)
     default_index = next(
@@ -613,6 +806,7 @@ def prompt_choice(header, options, default_value, legend=None):
 
     width = sc_console.box_width()
     inner = width - 2
+    safe_header = sc_console._clean_server_text(header)
 
     rows = []
 
@@ -621,7 +815,8 @@ def prompt_choice(header, options, default_value, legend=None):
         star = "   * default" if is_default else ""
         prefix = " %d. " % number
         indent = " " * len(prefix)
-        wrapped = sc_console._wrap(option["label"], inner - len(prefix) - len(star))
+        safe_label = sc_console._clean_server_text(option.get("label", ""))
+        wrapped = sc_console._wrap(safe_label, inner - len(prefix) - len(star))
         color = option.get("color") if sc_console.COLOR_ON else None
 
         if is_default and sc_console.COLOR_ON:
@@ -634,23 +829,24 @@ def prompt_choice(header, options, default_value, legend=None):
 
         rows.append(("", None))
 
-    rows.pop()
+    if rows:
+        rows.pop()
     rows.append(None)
 
     for line in _legend_lines(legend):
-        rows.append((line, sc_console.GRAY if sc_console.COLOR_ON else None))
+        rows.append((sc_console._clean_server_text(line), sc_console.GRAY if sc_console.COLOR_ON else None))
 
-    rows.append((menu.TEXT_HINT, sc_console.GRAY if sc_console.COLOR_ON else None))
+    rows.append((sc_console._clean_server_text(menu.TEXT_HINT), sc_console.GRAY if sc_console.COLOR_ON else None))
 
     print()
-    print("\n".join(sc_console.build_box(" " + header, rows, width)))
+    print("\n".join(sc_console.build_box(" " + safe_header, rows, width)))
 
-    default_hint = str(default_index + 1) if default_index is not None else str(default_value)
+    default_hint = str(default_index + 1) if default_index is not None else sc_console._clean_server_text(default_value)
 
     while True:
         try:
             answer = input(menu.PICK_INPUT % (len(ordered), default_hint))
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
             answer = ""
 
         answer = answer.strip()
@@ -674,24 +870,31 @@ def prompt_choice(header, options, default_value, legend=None):
 
     return default_value
 def select_ordered_default(options, default_value):
+    if not options:
+        return []
     default_option = next((o for o in options if o["value"] == default_value), None) or options[0]
     return [default_option] + [o for o in options if o["value"] != default_option["value"]]
 def prompt_text(header, default):
+    safe_header = sc_console._clean_server_text(header)
+    safe_default = sc_console._clean_server_text(default)
     print()
-    print("\n".join(sc_console.build_box(" " + header, sc_console._default_rows(default))))
+    print("\n".join(sc_console.build_box(" " + safe_header, sc_console._default_rows(safe_default))))
 
     try:
-        return input(load_setup().PATH_INPUT).strip()
-    except EOFError:
+        raw = input(load_setup().PATH_INPUT)
+    except (EOFError, KeyboardInterrupt):
         return default
+    return sc_console._clean_server_text(raw).strip()
 def prompt_port(header, default_port):
+    safe_header = sc_console._clean_server_text(header)
     while True:
         print()
-        print("\n".join(sc_console.build_box(" " + header, sc_console._default_rows(str(default_port)))))
+        print("\n".join(sc_console.build_box(" " + safe_header,
+                                             sc_console._default_rows(sc_console._clean_server_text(default_port)))))
 
         try:
             answer = input(load_setup().PORT_INPUT).strip()
-        except EOFError:
+        except (EOFError, KeyboardInterrupt):
             answer = ""
 
         if answer == "":
@@ -713,9 +916,10 @@ def prompt_yes_no(message, default):
 
     yes_color = (sc_console.BOLD + sc_console.GREEN) if (default and sc_console.COLOR_ON) else None
     no_color = (sc_console.BOLD + sc_console.GREEN) if (not default and sc_console.COLOR_ON) else None
+    safe_message = sc_console._clean_server_text(message)
 
     print()
-    print("\n".join(sc_console.build_box(" " + message, [
+    print("\n".join(sc_console.build_box(" " + safe_message, [
         ("  Y. yes", yes_color),
         ("  n. no", no_color),
     ])))
@@ -724,13 +928,13 @@ def prompt_yes_no(message, default):
 
     try:
         answer = input(load_setup().YESNO_INPUT % default_answer)
-    except EOFError:
+    except (EOFError, KeyboardInterrupt):
         answer = ""
 
     if answer.strip() == "":
         return default
 
-    return answer.strip().upper() == "Y"
+    return answer.strip().upper().startswith("Y")
 def prompt_setup_params(spec, state):
     menu = load_setup()
     saved = sc_util.read_json(sc_paths.SETUP_PATH)
@@ -782,7 +986,7 @@ def prompt_setup_params(spec, state):
         variant_options = []
 
         for v in variant_rows:
-            grade, _note = sc_system.grade_variant(v, spec["ram_gb"])
+            grade, _note = sc_system.grade_variant(v, spec["ram_gb"], vram_mib)
             present = sc_system.variant_present(v, default_data_dir, saved)
             variant_options.append({
                 "value": v,
