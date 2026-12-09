@@ -89,6 +89,23 @@ def load_api_key():
         return None
 
 
+def protect_private_file(path):
+    """owner-only protection for a file that carries the API key (or a copy of it).
+    POSIX files get 0o600 at write time; on Windows the inherited folder ACLs are
+    stripped and only the current user is granted access. Best effort: a failure
+    here never blocks a run, it just leaves the file at its default protection."""
+    if not IS_WINDOWS or not path:
+        return
+    user = os.environ.get("USERNAME") or ""
+    if not user or "\\" in user:
+        return
+    try:
+        subprocess.run(["icacls", path, "/inheritance:r", "/grant:r", "%s:F" % user],
+                       capture_output=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def generate_api_key():
     return secrets.token_hex(32)
 
@@ -104,6 +121,8 @@ def save_api_key(api_key):
             handle.write(safe + "\n")
         if not IS_WINDOWS:
             os.chmod(sc_paths.API_KEY_PATH, 0o600)
+        else:
+            protect_private_file(sc_paths.API_KEY_PATH)
         return True
     except OSError:
         return False
@@ -115,24 +134,38 @@ def api_key_headers():
     return {"Authorization": "Bearer %s" % api_key} if api_key else {}
 
 
-def load_api_key_choice():
-    """the recorded use-api-key choice: True, False, or None when never answered"""
+# best practice for a long-lived local key: rotate it every 90 days (or sooner by
+# order); the first-run prompt offers this and the answer is recorded once
+API_KEY_ROTATE_DEFAULT_DAYS = 90
+
+
+def load_api_key_settings():
+    """the recorded API-key settings (useApiKey, rotateDays, createdAt), {} when unknown"""
     saved = sc_util.read_json(sc_paths.API_KEY_SETTING_PATH)
-    if not isinstance(saved, dict):
-        return None
-    choice = saved.get("useApiKey")
-    return bool(choice) if isinstance(choice, bool) else None
+    return saved if isinstance(saved, dict) else {}
 
 
-def save_api_key_choice(use_api_key):
-    """record the use-api-key choice so the first-run prompt never repeats"""
+def save_api_key_settings(**updates):
+    """merge updates into the recorded settings so choices survive across runs"""
+    merged = load_api_key_settings()
+    merged.update(updates)
     try:
         os.makedirs(sc_paths.APP_DIR, exist_ok=True)
         sc_util.write_text_file(sc_paths.API_KEY_SETTING_PATH,
-                                json.dumps({"useApiKey": bool(use_api_key)}, indent=2))
+                                json.dumps(merged, indent=2))
+        protect_private_file(sc_paths.API_KEY_SETTING_PATH)
         return True
     except OSError:
         return False
+
+
+def rotate_api_key(now=None):
+    """generate a fresh key, store it with a new creation time; the key or None"""
+    fresh = generate_api_key()
+    if not save_api_key(fresh):
+        return None
+    save_api_key_settings(createdAt=int(time.time() if now is None else now))
+    return fresh
 
 
 def strata_health(server_port):

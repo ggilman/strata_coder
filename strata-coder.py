@@ -64,7 +64,7 @@ from sc_data import (
 )
 from sc_paths import (  # noqa: E402
     IS_WINDOWS, PROJECT_DIR, APP_DIR, STRATA_SETTINGS_PATH, OPENCODE_DIR, OPENCODE_EXE, OPENCODE_CFG, STATE_PATH, SETUP_PATH, DOWNLOAD_DIR, LOG_DIR, UNPACK_DIR, RG_DIR, RG_EXE, SANDBOX_DIR, WSL_DIR, RG_ASSET_FILTER, SCRIPT_PATH, MENU_PATH,
-    STATUS_PATH, API_KEY_PATH,
+    STATUS_PATH, API_KEY_PATH, MODEL_INTEGRITY_PATH,
 )
 from sc_util import (  # noqa: E402
     read_json,
@@ -115,8 +115,11 @@ from sc_server import (  # noqa: E402
     generate_api_key,
     save_api_key,
     api_key_headers,
-    load_api_key_choice,
-    save_api_key_choice,
+    load_api_key_settings,
+    save_api_key_settings,
+    rotate_api_key,
+    protect_private_file,
+    API_KEY_ROTATE_DEFAULT_DAYS,
 )
 
 from sc_system import (  # noqa: E402
@@ -959,6 +962,7 @@ def parse_args():
     parser.add_argument("-Stop", dest="stop", action="store_true")
     parser.add_argument("-Status", dest="status", action="store_true")
     parser.add_argument("-Setup", dest="setup", action="store_true")
+    parser.add_argument("-RotateApiKey", dest="rotate_api_key", action="store_true")
     parser.add_argument("-Isolation", dest="isolation", choices=ISOLATION_CHOICES)
     parser.add_argument("-StrataIsolation", dest="strata_isolation", choices=STRATA_ISOLATION_CHOICES)
     parser.add_argument("-Alias", dest="alias", action="store_true")
@@ -1059,6 +1063,178 @@ def first_mount_with_space(need_gb, exclude):
     return best
 
 
+# ----------------------------------------------------------------------------------------------------
+# Model file integrity: record sha256 fingerprints of the model's GGUF shards once, then
+# re-check them on later runs. A file whose size and mtime are unchanged is trusted without
+# a re-hash (a multi-GB model costs nothing per run); a changed file is re-hashed and a
+# mismatch stops the run before the server ever loads it.
+# ----------------------------------------------------------------------------------------------------
+
+def _model_shard_paths(variant, data_dir):
+    """the GGUF shard files of the configured model found under data_dir (any depth,
+    skipping symlinks and reparse points)"""
+    pattern = model_shard_filter(variant["model"], False, variant_shard_prefix(variant))
+    found = []
+
+    for root_dir, dir_names, file_names in os.walk(data_dir):
+        dir_names[:] = [d for d in dir_names
+                        if not sc_console._is_symlink_or_reparse(os.path.join(root_dir, d))]
+
+        for name in file_names:
+            if fnmatch.fnmatch(name, pattern):
+                path = os.path.join(root_dir, name)
+
+                if os.path.isfile(path) and not sc_console._is_symlink_or_reparse(path):
+                    found.append(path)
+
+    return sorted(found)
+
+
+def check_model_integrity(variant, data_dir):
+    manifest = read_json(MODEL_INTEGRITY_PATH)
+    recorded = manifest.get("files") if isinstance(manifest, dict) else None
+
+    if not isinstance(recorded, dict):
+        recorded = {}
+
+    shards = _model_shard_paths(variant, data_dir)
+
+    if not shards:
+        return
+
+    current = {os.path.abspath(path): path for path in shards}
+    had_entries = bool(recorded)
+    pruned = False
+
+    # drop fingerprints of files that are no longer on disk (model swapped or deleted)
+    for stale in [key for key in recorded if key not in current]:
+        recorded.pop(stale, None)
+        pruned = True
+
+    to_hash = []
+    trusted = 0
+
+    for key, path in sorted(current.items()):
+        entry = recorded.get(key)
+
+        try:
+            st = os.stat(path)
+        except OSError:
+            st = None
+
+        if (isinstance(entry, dict) and st is not None
+                and entry.get("size") == st.st_size
+                and abs(float(entry.get("mtime") or 0) - st.st_mtime) < 1e-6):
+            trusted += 1
+            continue
+
+        to_hash.append((key, path, entry))
+
+    changed = False
+
+    for key, path, entry in to_hash:
+        try:
+            digest = sha256_of(path)
+        except OSError as exc:
+            write_warn("could not fingerprint the model file %s (%s)" % (path, exc))
+            continue
+
+        if isinstance(entry, dict) and entry.get("sha256") and entry["sha256"] != digest:
+            fail("the model file %s does not match the sha256 fingerprint recorded when it "
+                 "was downloaded; it may be corrupted or altered." % path,
+                 "Delete the file and run again to download it afresh.")
+
+        try:
+            st = os.stat(path)
+        except OSError:
+            st = None
+
+        recorded[key] = {"size": st.st_size if st else 0,
+                         "mtime": st.st_mtime if st else 0,
+                         "sha256": digest}
+        changed = True
+
+    if not had_entries:
+        write_ok("recorded sha256 fingerprints of %d model files in %s"
+                 % (len(recorded), MODEL_INTEGRITY_PATH))
+    elif not to_hash:
+        write_ok("model files match their recorded sha256 fingerprints (%d files)" % trusted)
+    else:
+        write_ok("model files re-verified: sha256 fingerprints match (%d files)" % len(shards))
+
+    if changed or pruned or len(recorded) != len(current):
+        try:
+            os.makedirs(APP_DIR, exist_ok=True)
+            write_text_file(MODEL_INTEGRITY_PATH, json.dumps({"files": recorded}, indent=2))
+        except OSError as exc:
+            write_warn("could not save the model fingerprints (%s)" % exc)
+
+
+# ----------------------------------------------------------------------------------------------------
+# Incident bundle: on an unexpected failure, save the context needed to investigate what
+# ran, with the API key redacted so the bundle itself never carries the secret
+# ----------------------------------------------------------------------------------------------------
+
+def write_incident_bundle(reason):
+    try:
+        os.makedirs(LOG_DIR, exist_ok=True)
+
+        path = os.path.join(LOG_DIR, "incident-%s.log" % time.strftime("%Y%m%d-%H%M%S"))
+        api_key = load_api_key()
+
+        lines = ["strata-coder incident bundle",
+                 "reason: %s" % reason,
+                 "time: %s" % time.strftime("%Y-%m-%d %H:%M:%S"),
+                 "version: %s" % CODER_VERSION,
+                 "project: %s" % PROJECT_DIR,
+                 ""]
+
+        state_json = read_json(STATE_PATH)
+
+        if isinstance(state_json, dict):
+            lines.append("state:")
+
+            for key in sorted(state_json):
+                lines.append("  %s: %s" % (key, state_json[key]))
+
+            lines.append("")
+
+        transcript = getattr(sc_console, "TRANSCRIPT_PATH", None)
+
+        if transcript:
+            lines.append("run log: %s" % transcript)
+            lines.append("")
+
+        for name in ("server.log", "server.prev.log"):
+            log_path = os.path.join(LOG_DIR, name)
+
+            if not os.path.isfile(log_path):
+                continue
+
+            try:
+                with open(log_path, "r", encoding="utf-8", errors="replace") as handle:
+                    tail = handle.readlines()[-200:]
+            except OSError:
+                continue
+
+            lines.append("--- %s (last %d lines) ---" % (name, len(tail)))
+
+            for line in tail:
+                if api_key and api_key in line:
+                    line = line.replace(api_key, "[redacted]")
+
+                line = re.sub(r"STRATA_API_KEY=[0-9a-fA-F]+", "STRATA_API_KEY=[redacted]", line)
+                lines.append(line.rstrip("\n"))
+
+            lines.append("")
+
+        write_text_file(path, "\n".join(lines) + "\n")
+
+        return path
+    except Exception:
+        return None
+
+
 def main():
     if os.environ.get(SESSION_HOLD_ENV):
         session_hold_gui()
@@ -1092,6 +1268,7 @@ def main():
         "update": args.update,
         "check_only": args.check_only,
         "setup": args.setup,
+        "rotate_api_key": args.rotate_api_key,
     }
 
     if state["isolation"] == "wsl" and not IS_WINDOWS:
@@ -2168,6 +2345,10 @@ def main():
             close_session_resources()
             sys.exit(0)
 
+        # the model is configured and about to be served: make sure the shards on disk
+        # still match the sha256 fingerprints recorded when they were downloaded
+        check_model_integrity(variant, data_dir)
+
         # --------------------------------------------------------------------------------------------
         # Start Strata
         # --------------------------------------------------------------------------------------------
@@ -2176,31 +2357,73 @@ def main():
         # safer choice. The first run suggests it and records the answer, so the question is
         # only ever asked once: with the setting on, the key is generated (if needed) and
         # handed to the server, OpenCode, and every probe; with it off, no key is used. The
-        # key lives in APP_DIR (outside the repository, so it can never be committed).
-        use_api_key = load_api_key_choice()
+        # key lives in APP_DIR (outside the repository, so it can never be committed). When
+        # the key is on, rotation is suggested once too (best practice: every 90 days) and
+        # recorded; -RotateApiKey regenerates the key on demand.
+        settings = load_api_key_settings()
+        use_api_key = settings.get("useApiKey")
 
-        if use_api_key is None:
+        if not isinstance(use_api_key, bool):
             use_api_key = prompt_yes_no("For security purposes, it is best to protect the local "
                                         "Strata server with an API key, since it speaks plain "
                                         "HTTP. Would you like to generate a random API key and "
                                         "use it?", True)
-            save_api_key_choice(use_api_key)
+            save_api_key_settings(useApiKey=use_api_key)
+            settings["useApiKey"] = use_api_key
+
+        rotate_days = settings.get("rotateDays")
+
+        if not isinstance(rotate_days, int) or rotate_days < 0:
+            rotate_days = None
+
+        if use_api_key and rotate_days is None:
+            rotate = prompt_yes_no("The API key lasts as long as the file it lives in, so the "
+                                   "best practice is to rotate it every %d days: a key that "
+                                   "leaks quietly stops working. Enable automatic rotation?"
+                                   % API_KEY_ROTATE_DEFAULT_DAYS, True)
+            rotate_days = API_KEY_ROTATE_DEFAULT_DAYS if rotate else 0
+            save_api_key_settings(rotateDays=rotate_days)
 
         api_key = None
 
         if use_api_key:
             api_key = load_api_key()
+            created = settings.get("createdAt")
+            rotate_due = (isinstance(rotate_days, int) and rotate_days > 0
+                          and isinstance(created, (int, float)) and not isinstance(created, bool)
+                          and time.time() - float(created) >= rotate_days * 86400)
 
-            if not api_key:
-                api_key = generate_api_key()
+            if state["rotate_api_key"] and not api_key:
+                write_warn("-RotateApiKey needs an API key, but none is configured; a new one "
+                           "will be generated")
 
-                if save_api_key(api_key):
-                    write_ok("generated an API key and stored it in " + API_KEY_PATH
-                             + " (it stays on this PC and is never committed to git)")
+            if state["rotate_api_key"] or rotate_due or not api_key:
+                fresh = rotate_api_key()
+
+                if fresh:
+                    api_key = fresh
+
+                    if state["rotate_api_key"]:
+                        write_ok("rotated the API key; the new key is stored in " + API_KEY_PATH)
+                    elif rotate_due:
+                        write_ok("the API key passed its %d-day rotation window; generated a "
+                                 "new one, stored in %s" % (rotate_days, API_KEY_PATH))
+                    else:
+                        write_ok("generated an API key and stored it in " + API_KEY_PATH
+                                 + " (it stays on this PC and is never committed to git)")
                 else:
-                    api_key = None
-                    write_warn("the API key could not be stored in %s" % API_KEY_PATH)
+                    if not api_key:
+                        write_warn("the API key could not be stored in %s" % API_KEY_PATH)
+                    else:
+                        write_warn("the API key could not be stored in %s; keeping the existing "
+                                   "key" % API_KEY_PATH)
+            elif api_key and (not isinstance(created, (int, float)) or isinstance(created, bool)):
+                # a key that predates rotation tracking: start the window from now
+                save_api_key_settings(createdAt=int(time.time()))
         else:
+            if state["rotate_api_key"]:
+                write_warn("-RotateApiKey was ignored: no API key is configured")
+
             write_ok("continuing without an API key: anyone who can reach the port can use "
                      "the model. your choice is recorded, so you will not be asked again")
 
@@ -2454,6 +2677,9 @@ def main():
 
             if old_open_code_json.strip() != open_code_json.strip():
                 write_text_file(OPENCODE_CFG, open_code_json)
+                # the config carries the API key, so it gets the same owner-only
+                # protection as the key file itself
+                protect_private_file(OPENCODE_CFG)
                 write_ok("OpenCode config written: " + OPENCODE_CFG)
             else:
                 write_skip("OpenCode config is already current")
@@ -2605,8 +2831,12 @@ def main():
         while tb:
             line = " (line %d)" % tb.tb_lineno
             tb = tb.tb_next
-        fail("unexpected error: %s%s" % (exc, line),
-             "Run the script again. If the issue repeats, inspect the run log.")
+        reason = "unexpected error: %s%s" % (exc, line)
+        bundle = write_incident_bundle(reason)
+        hint = "Run the script again. If the issue repeats, inspect the run log."
+        if bundle:
+            hint += " Incident details were saved to %s" % bundle
+        fail(reason, hint)
 
 
 if __name__ == "__main__":

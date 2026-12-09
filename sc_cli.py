@@ -387,6 +387,9 @@ Options:
   -Status                    Live tokens/sec panel: a GUI window when the
                              machine can display one, otherwise refreshing
                              in place in this console (-NoGui forces it).
+  -RotateApiKey              Generate a fresh API key now (when the server
+                             uses one) and restart the rotation window; the
+                             manual way to rotate "sooner, by order".
   -Tune [thorough|quick]     Tune the chosen model with Strata's auto-tuner
                              (defaults to thorough) even if already configured.
    -Update                    Update strata-coder itself (git pull for a

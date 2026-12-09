@@ -550,7 +550,7 @@ def build_offline_bundle(selection):
                                  if n.startswith("sc_") and n.endswith(".py"))
         except OSError:
             pass
-        companions += ["setup.py", "status.py", "README.md", "CODE_STRUCTURE.md"]
+        companions += ["setup.py", "status.py", "README.md", "CODE_STRUCTURE.md", "SECURITY.md"]
 
         for name in companions:
             src = os.path.join(scripts_dir, name)

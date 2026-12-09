@@ -40,6 +40,9 @@ OPENCODE_CFG = os.path.join(APP_DIR, "opencode.json")
 # choice from the first-run prompt sits next to it in a small JSON setting.
 API_KEY_PATH = os.path.join(APP_DIR, "api_key")
 API_KEY_SETTING_PATH = os.path.join(APP_DIR, "api_key_setting.json")
+# sha256 fingerprints of the configured model's GGUF shards, recorded once after setup and
+# re-checked on later runs (size+mtime unchanged means no re-hash needed)
+MODEL_INTEGRITY_PATH = os.path.join(APP_DIR, "model_integrity.json")
 STATE_PATH = os.path.join(APP_DIR, "state.json")
 SETUP_PATH = os.path.join(APP_DIR, "setup.json")
 DOWNLOAD_DIR = os.path.join(APP_DIR, "downloads")
