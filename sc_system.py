@@ -25,11 +25,17 @@ if sys.platform == "win32":
 
 def spec_vram_mib(spec):
     """The biggest card's MB in a get_system_spec spec, None when the probe found none."""
-    return (spec.get("gpu") or {}).get("vram_mib")
+    if not isinstance(spec, dict):
+        return None
+    gpu = spec.get("gpu")
+    return gpu.get("vram_mib") if isinstance(gpu, dict) else None
 def grade_variant(variant, ram_gb, vram_mib=None):
     """('green' | 'yellow' | 'red', the reason) for this PC's RAM (and card, when given):
     green runs at full speed, yellow runs with a cost, red will not run."""
-    if ram_gb < variant["min_ram_gb"]:
+    ram_gb = float(ram_gb or 0)
+    min_ram_gb = float(variant.get("min_ram_gb") or 0)
+
+    if ram_gb < min_ram_gb:
         return "red", "not enough RAM on this PC"
 
     if variant.get("experimental"):
@@ -38,19 +44,23 @@ def grade_variant(variant, ram_gb, vram_mib=None):
     if variant.get("budget") and ram_gb < sc_data.SSD_BUDGET_RAM_GB:
         return "yellow", "part of the experts are read from the SSD (slower)"
 
-    if vram_mib and variant.get("min_vram_mib") and vram_mib < variant["min_vram_mib"]:
+    min_vram_mib = variant.get("min_vram_mib")
+    if vram_mib and min_vram_mib and vram_mib < min_vram_mib:
         return "yellow", ("the card's %d GB is below this build's %d GB: part of the model is "
                           "streamed from RAM (slower)"
-                          % (int(vram_mib // 1024), int(variant["min_vram_mib"] // 1024)))
+                          % (int(vram_mib // 1024), int(min_vram_mib // 1024)))
 
-    if ram_gb < variant["min_ram_gb"] + sc_data.TIGHT_HEADROOM_GB:
+    if ram_gb < min_ram_gb + sc_data.TIGHT_HEADROOM_GB:
         return "yellow", "tight on this PC"
 
     return "green", ""
 def pick_best_variant(candidates, ram_gb, vram_mib=None):
     """The best variant this PC can run: the highest quality one that fits without a warning;
     when every fitting variant carries a warning, the first fitting one in list order."""
-    fitting = [c for c in candidates if ram_gb >= c["min_ram_gb"]]
+    if not candidates:
+        return None
+    ram_gb = float(ram_gb or 0)
+    fitting = [c for c in candidates if ram_gb >= float(c.get("min_ram_gb") or 0)]
 
     if not fitting:
         return None
@@ -58,14 +68,15 @@ def pick_best_variant(candidates, ram_gb, vram_mib=None):
     comfortable = [c for c in fitting if grade_variant(c, ram_gb, vram_mib)[0] == "green"]
 
     if comfortable:
-        return max(comfortable, key=lambda c: c["quality"])
+        return max(comfortable, key=lambda c: c.get("quality", 0))
 
     return fitting[0]
 def variants_for(family, model):
     fam = str(family or "").strip().lower()
+    mod = str(model or "").strip().upper()
     return [v for v in sc_data.VARIANTS
             if (not fam or v["family"] == fam or v["family"].startswith(fam + "-"))
-            and (not model or v["model"].upper() == model.upper())]
+            and (not mod or v["model"].upper() == mod)]
 def pick_variant_default(family, model, saved, ram_gb, vram_mib=None):
     """The variant the -Family/-Model overrides point at, else the saved setup.json pair,
     else None: the caller picks its own final fallback."""
@@ -75,7 +86,7 @@ def pick_variant_default(family, model, saved, ram_gb, vram_mib=None):
         if candidates:
             return pick_best_variant(candidates, ram_gb, vram_mib) or candidates[0]
 
-    if saved and saved.get("family") and saved.get("model"):
+    if isinstance(saved, dict) and saved.get("family") and saved.get("model"):
         return next(
             (v for v in sc_data.VARIANTS
              if v["family"] == saved["family"] and v["model"] == saved["model"]),
@@ -83,10 +94,13 @@ def pick_variant_default(family, model, saved, ram_gb, vram_mib=None):
 
     return None
 def get_free_gb(path):
-    usage = shutil.disk_usage(sc_util.existing_ancestor(path))
-    return round(usage.free / (1024 ** 3), 1)
+    try:
+        usage = shutil.disk_usage(sc_util.existing_ancestor(path))
+        return round(usage.free / (1024 ** 3), 1)
+    except (OSError, ValueError, TypeError):
+        return 0.0
 def get_folder_gb(path):
-    if not os.path.isdir(path):
+    if not path or not isinstance(path, str) or not os.path.isdir(path):
         return 0
     total = 0
     for root, _dirs, files in os.walk(path):
@@ -120,17 +134,23 @@ def find_strata_roots():
     roots = []
     state_json = sc_util.read_json(sc_paths.STATE_PATH)
 
-    if state_json and state_json.get("StrataRoot"):
+    if isinstance(state_json, dict) and state_json.get("StrataRoot"):
         roots.append(state_json["StrataRoot"])
+
+    def _safe_mtime(path):
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return 0
 
     if os.path.isdir(sc_paths.APP_DIR):
         roots.extend(sorted((d for d in glob.glob(os.path.join(sc_paths.APP_DIR, "strata*"))
                              if os.path.isdir(d) and d != sc_paths.UNPACK_DIR),
-                            key=os.path.getmtime, reverse=True))
+                            key=_safe_mtime, reverse=True))
 
     settings = sc_util.read_json(sc_paths.STRATA_SETTINGS_PATH)
 
-    if settings and settings.get("installs"):
+    if isinstance(settings, dict) and isinstance(settings.get("installs"), list):
         roots.extend(settings["installs"])
 
     seen = set()
@@ -154,7 +174,7 @@ def variant_present(variant, data_dir=None, saved=None):
     for root in find_strata_roots():
         if test_strata_config(root, tag):
             config = sc_util.read_json(os.path.join(root, "strata-%s.json" % tag))
-            native = get_config_arg_value(config, "--native") if config else None
+            native = get_config_arg_value(config, "--native") if isinstance(config, dict) else None
 
             if not native or os.path.isfile(native):
                 return True
@@ -182,14 +202,18 @@ def variant_present(variant, data_dir=None, saved=None):
                         return True
 
     if saved is None:
-        saved = sc_util.read_json(sc_paths.SETUP_PATH) or {}
+        saved = sc_util.read_json(sc_paths.SETUP_PATH)
+    if not isinstance(saved, dict):
+        saved = {}
 
+    settings = sc_util.read_json(sc_paths.STRATA_SETTINGS_PATH)
+    settings_data_dir = settings.get("data_dir") if isinstance(settings, dict) else None
     search_dirs = []
 
     for candidate in (data_dir,
                       sc_util.default_model_folder(saved),
-                      (sc_util.read_json(sc_paths.STRATA_SETTINGS_PATH) or {}).get("data_dir")):
-        if candidate and os.path.isdir(candidate):
+                      settings_data_dir):
+        if isinstance(candidate, str) and candidate and os.path.isdir(candidate):
             norm = os.path.normpath(os.path.expanduser(candidate))
 
             if norm not in search_dirs:
@@ -215,11 +239,15 @@ def find_local_models(saved):
     """[(display name, folder path, size GB)] for model folders on this machine:
     the model folder plus Strata's last data_dir; any folder holding .gguf or .strata
     files counts as one model, subfolders under a recorded folder are part of its copy."""
+    if not isinstance(saved, dict):
+        saved = {}
+    settings = sc_util.read_json(sc_paths.STRATA_SETTINGS_PATH)
+    settings_data_dir = settings.get("data_dir") if isinstance(settings, dict) else None
     roots = []
 
     for candidate in (sc_util.default_model_folder(saved),
-                      (sc_util.read_json(sc_paths.STRATA_SETTINGS_PATH) or {}).get("data_dir")):
-        if candidate and os.path.isdir(candidate):
+                      settings_data_dir):
+        if isinstance(candidate, str) and candidate and os.path.isdir(candidate):
             candidate = os.path.normpath(candidate)
 
             if candidate not in roots:
@@ -284,22 +312,31 @@ def get_smart_app_control_blocks(since_epoch):
     if not tail or tail == "/":
         return []
 
+    try:
+        epoch_val = float(since_epoch or 0)
+        if not math.isfinite(epoch_val) or epoch_val < 0:
+            epoch_val = 0.0
+        filetime = int(epoch_val * 10000000 + 116444736000000000)
+    except (TypeError, ValueError, OverflowError):
+        return []
+
     script = (
         "Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-CodeIntegrity/Operational';"
         "Id=3077;StartTime=%s} -ErrorAction SilentlyContinue | "
         "ForEach-Object { ($_.Message -replace '\\r?\\n',' ') }"
-        % ("[datetime]::FromFileTimeUtc(%d)" % int(since_epoch * 10000000 + 116444736000000000))
+        % ("[datetime]::FromFileTimeUtc(%d)" % filetime)
     )
 
     try:
         proc = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-            capture_output=True, text=True, errors="replace",
+            capture_output=True, text=True, errors="replace", timeout=15,
         )
         lines = (proc.stdout or "").splitlines()
-    except Exception:
+    except (OSError, subprocess.SubprocessError, ValueError):
         return []
 
+    app_dir_norm = os.path.normcase(os.path.abspath(sc_paths.APP_DIR))
     blocks = []
     for line in lines:
         match = re.search(r"attempted to load (.+?) that did not meet", line)
@@ -310,6 +347,8 @@ def get_smart_app_control_blocks(since_epoch):
         if index >= 0:
             remainder = file_path[index + len(tail):].strip("/")
             candidate = os.path.normpath(os.path.join(sc_paths.APP_DIR, remainder)) if remainder else os.path.normpath(sc_paths.APP_DIR)
+            if os.path.normcase(os.path.abspath(candidate)) != app_dir_norm and not path_is_under(candidate, sc_paths.APP_DIR):
+                continue
             if candidate not in blocks:
                 blocks.append(candidate)
 
@@ -340,7 +379,7 @@ def _ram_gb():
             status.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
             if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
                 return 0
-            return round(status.ullTotalPhys / (1024 ** 3), 1)
+            return max(0.0, round(status.ullTotalPhys / (1024 ** 3), 1))
         except Exception:
             return 0
 
@@ -348,7 +387,7 @@ def _ram_gb():
         with open("/proc/meminfo") as handle:
             for line in handle:
                 if line.startswith("MemTotal:"):
-                    return round(int(line.split()[1]) * 1024 / (1024 ** 3), 1)
+                    return max(0.0, round(int(line.split()[1]) * 1024 / (1024 ** 3), 1))
     except (OSError, ValueError, IndexError):
         pass
     return 0
@@ -363,7 +402,7 @@ def _cpu_spec():
                 name = str(winreg.QueryValueEx(key, "ProcessorNameString")[0]).strip()
             finally:
                 winreg.CloseKey(key)
-        except OSError:
+        except (OSError, TypeError, ValueError):
             pass
         try:
             avx2 = bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(40))
@@ -411,7 +450,10 @@ def get_system_spec():
                 winreg.CloseKey(key)
             spec["os"] = (product + (" " + display if display else "")).strip()
         except (OSError, TypeError, ValueError):
-            spec["os"] = "Windows %s" % sys.getwindowsversion().major
+            try:
+                spec["os"] = "Windows %s" % sys.getwindowsversion().major
+            except Exception:
+                spec["os"] = "Windows"
     else:
         pretty = ""
         try:
@@ -447,15 +489,19 @@ def get_system_spec():
         ])
 
         gpus = []
-        for row in rows:
+        for row in (rows or []):
+            if not isinstance(row, str):
+                continue
             fields = [f.strip() for f in row.split(",")]
             if len(fields) >= 5:
-                vram = sc_util.get_int_setting(fields[2], 0)
+                vram = sc_util.get_int_setting(fields[2], 0) or 0
                 try:
                     compute = float(fields[4])
+                    if not math.isfinite(compute):
+                        compute = 0.0
                 except ValueError:
                     compute = 0.0
-                if vram:
+                if vram > 0:
                     gpus.append({
                         "index": fields[0],
                         "name": fields[1],
@@ -474,13 +520,13 @@ def get_system_spec():
             _rc, names = sc_util.run_native("powershell.exe", [
                 "-NoProfile", "-NonInteractive", "-Command",
                 "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }"])
-            spec["other_gpus"] = [n.strip() for n in names if n.strip()]
+            spec["other_gpus"] = [n.strip() for n in (names or []) if isinstance(n, str) and n.strip()]
         else:
             lspci = shutil.which("lspci")
             if lspci:
                 _rc, lines = sc_util.run_native(lspci, [])
-                for line in lines:
-                    if " VGA" in line or " 3D" in line or " Display" in line:
+                for line in (lines or []):
+                    if isinstance(line, str) and (" VGA" in line or " 3D" in line or " Display" in line):
                         spec["other_gpus"].append(line.split(": ", 1)[-1].strip())
 
     return spec
@@ -523,16 +569,23 @@ def resolve_strata_config_exe(config, root=None):
         search_base = os.path.join(comp_root, "shapes", "inkling2", "engine")
     elif comp_name.startswith("strata-"):
         shape = comp_name[len("strata-"):].replace("-", "_")
+        if not shape or not re.match(r"^[A-Za-z0-9_]+$", shape):
+            return None
         search_base = os.path.join(comp_root, "shapes", shape, "engine")
     else:
         return None
 
-    if not os.path.isdir(search_base):
+    if not path_is_under(search_base, comp_root) or not os.path.isdir(search_base):
+        return None
+
+    try:
+        entries = os.listdir(search_base)
+    except OSError:
         return None
 
     suffix = ".exe" if sc_paths.IS_WINDOWS else ""
     candidates = []
-    for entry in os.listdir(search_base):
+    for entry in entries:
         pkg_dir = os.path.join(search_base, entry)
         manifest_path = os.path.join(pkg_dir, "engine-component.json")
         if not os.path.isdir(pkg_dir) or not os.path.isfile(manifest_path):
@@ -546,7 +599,7 @@ def resolve_strata_config_exe(config, root=None):
             entrypoint = manifest.get("entrypoint")
             bin_name = entrypoint if (isinstance(entrypoint, str) and entrypoint) else ("strata" + suffix)
         bin_path = os.path.join(pkg_dir, bin_name)
-        if os.path.isfile(bin_path):
+        if path_is_under(bin_path, pkg_dir) and os.path.isfile(bin_path):
             candidates.append((str(manifest.get("version") or ""), pkg_dir, bin_path))
 
     if not candidates:
@@ -607,9 +660,11 @@ def test_strata_model_files(config, root=None):
 
     return True
 def test_strata_config(root, tag):
+    if not root or not isinstance(root, str) or not tag or not isinstance(tag, str):
+        return False
     config = sc_util.read_json(os.path.join(root, "strata-%s.json" % tag))
 
-    if not config or not config.get("exe"):
+    if not isinstance(config, dict) or not config.get("exe"):
         return False
 
     if not (resolve_strata_config_exe(config, root) and os.path.isfile(venv_python(root))):
@@ -617,26 +672,40 @@ def test_strata_config(root, tag):
 
     return test_strata_model_files(config, root)
 def test_strata_engine_missing(root, tag):
+    if not root or not isinstance(root, str) or not tag or not isinstance(tag, str):
+        return False
     config = sc_util.read_json(os.path.join(root, "strata-%s.json" % tag))
 
-    if not config or not config.get("exe"):
+    if not isinstance(config, dict) or not config.get("exe"):
         return False
 
     return resolve_strata_config_exe(config, root) is None
 def _read_exact(reader, size):
+    if size < 0:
+        raise ValueError("negative GGUF read size %d" % size)
+    if size == 0:
+        return b""
     data = reader.read(size)
     if len(data) != size:
         raise EOFError("unexpected end of GGUF file")
     return data
-def read_gguf_string(reader):
+def read_gguf_string(reader, budget=None):
     (length,) = struct.unpack("<Q", _read_exact(reader, 8))
 
     if length > 1048576:
         raise ValueError("GGUF string length %d is out of range" % length)
 
+    if budget is not None and len(budget) > 1:
+        budget[1] -= length
+        if budget[1] < 0:
+            raise ValueError("GGUF metadata byte budget exceeded")
+
     return _read_exact(reader, length).decode("utf-8", "replace")
 GGUF_VALUE_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
 def read_gguf_value(reader, value_type, depth=0, budget=None):
+    if depth < 0 or depth > 2:
+        raise ValueError("GGUF array nesting is too deep")
+
     if budget is not None:
         budget[0] -= 1
         if budget[0] < 0:
@@ -659,7 +728,7 @@ def read_gguf_value(reader, value_type, depth=0, budget=None):
     if value_type == 7:
         return _read_exact(reader, 1)[0] != 0
     if value_type == 8:
-        return read_gguf_string(reader)
+        return read_gguf_string(reader, budget=budget)
     if value_type == 9:
         (element_type,) = struct.unpack("<I", _read_exact(reader, 4))
         (count,) = struct.unpack("<Q", _read_exact(reader, 8))
@@ -670,10 +739,17 @@ def read_gguf_value(reader, value_type, depth=0, budget=None):
         if count > 1048576:
             raise ValueError("GGUF array count %d is out of range" % count)
 
+        if element_type not in GGUF_VALUE_SIZES and element_type not in (8, 9):
+            raise ValueError("unknown GGUF array element type %d" % element_type)
+
         element_size = GGUF_VALUE_SIZES.get(element_type, 0)
 
         if element_size > 0:
             skip = count * element_size
+            if budget is not None and len(budget) > 1:
+                budget[1] -= skip
+                if budget[1] < 0:
+                    raise ValueError("GGUF metadata byte budget exceeded")
             if skip > 0:
                 reader.seek(skip - 1, 1)
                 _read_exact(reader, 1)
@@ -691,6 +767,8 @@ def read_gguf_value(reader, value_type, depth=0, budget=None):
 
     raise ValueError("unknown GGUF value type %d" % value_type)
 def read_gguf_meta(path):
+    if not path or not isinstance(path, str):
+        return None
     meta = {}
 
     try:
@@ -705,27 +783,30 @@ def read_gguf_meta(path):
             if version < 2 or version > 3:
                 return None
 
-            _read_exact(reader, 8)
-            (n_kv,) = struct.unpack("<Q", _read_exact(reader, 8))
-
-            if n_kv > 1048576:
+            (n_tensors,) = struct.unpack("<Q", _read_exact(reader, 8))
+            if n_tensors > 1048576:
                 return None
 
-            budget = [2097152]
+            (n_kv,) = struct.unpack("<Q", _read_exact(reader, 8))
+
+            if n_kv > 65536:
+                return None
+
+            budget = [2097152, 33554432]
 
             for _ in range(n_kv):
-                key = read_gguf_string(reader)
+                key = read_gguf_string(reader, budget=budget)
                 (value_type,) = struct.unpack("<I", _read_exact(reader, 4))
                 meta[key] = read_gguf_value(reader, value_type, budget=budget)
-    except Exception:
+    except (OSError, EOFError, ValueError, struct.error, OverflowError, MemoryError):
         return None
 
     return meta
 def get_gguf_arch(meta):
-    if not meta:
+    if not isinstance(meta, dict) or not meta:
         return None
 
-    arch = str(meta.get("general.architecture", "")).strip()
+    arch = str(meta.get("general.architecture") or "").strip()
 
     return arch or None
 def get_kv_weights_per_token(meta):
@@ -734,10 +815,10 @@ def get_kv_weights_per_token(meta):
     if not arch:
         return None
 
-    layers = sc_util.get_int_setting(meta.get("%s.block_count" % arch), 0)
-    heads = sc_util.get_int_setting(meta.get("%s.attention.head_count" % arch), 0)
-    heads_kv = sc_util.get_int_setting(meta.get("%s.attention.head_count_kv" % arch), 0)
-    embd = sc_util.get_int_setting(meta.get("%s.embedding_length" % arch), 0)
+    layers = sc_util.get_int_setting(meta.get("%s.block_count" % arch), 0) or 0
+    heads = sc_util.get_int_setting(meta.get("%s.attention.head_count" % arch), 0) or 0
+    heads_kv = sc_util.get_int_setting(meta.get("%s.attention.head_count_kv" % arch), 0) or 0
+    embd = sc_util.get_int_setting(meta.get("%s.embedding_length" % arch), 0) or 0
 
     if layers <= 0 or heads <= 0 or heads_kv <= 0 or embd <= 0:
         return None
@@ -747,7 +828,7 @@ def get_kv_weights_per_token(meta):
     if head_dim <= 0:
         return None
 
-    interval = sc_util.get_int_setting(meta.get("%s.full_attention_interval" % arch), 1)
+    interval = sc_util.get_int_setting(meta.get("%s.full_attention_interval" % arch), 1) or 1
 
     if interval < 1:
         interval = 1
@@ -761,16 +842,26 @@ def get_gguf_trained_context(meta):
     if not arch:
         return 0
 
-    return sc_util.get_int_setting(meta.get("%s.context_length" % arch), 0)
+    ctx = sc_util.get_int_setting(meta.get("%s.context_length" % arch), 0) or 0
+    return max(0, ctx)
 def get_kv_bytes(kv_quant):
     return sc_data.KV_BYTES_PER_WEIGHT.get(str(kv_quant), sc_data.KV_BYTES_PER_WEIGHT["int8"])
 def get_kv_cache_gb(weights_per_token, tokens, kv_quant):
-    if not weights_per_token or tokens <= 0:
+    if not weights_per_token or weights_per_token <= 0 or tokens is None or tokens <= 0:
         return None
 
-    return round(weights_per_token * tokens * get_kv_bytes(kv_quant) / (1024 ** 3), 1)
+    bytes_per_weight = get_kv_bytes(kv_quant)
+    if not bytes_per_weight or bytes_per_weight <= 0:
+        return None
+
+    return round(weights_per_token * tokens * bytes_per_weight / (1024 ** 3), 1)
 def get_config_arg_value(config, name):
-    cfg_args = [str(a) for a in (config.get("args") or [])]
+    if not isinstance(config, dict):
+        return None
+    raw_args = config.get("args")
+    if not isinstance(raw_args, list):
+        return None
+    cfg_args = [str(a) for a in raw_args]
 
     for i, arg in enumerate(cfg_args):
         if arg == name and i + 1 < len(cfg_args):
@@ -778,14 +869,17 @@ def get_config_arg_value(config, name):
 
     return None
 def get_configured_context(root, tag):
+    if not root or not isinstance(root, str) or not tag or not isinstance(tag, str):
+        return 0
     config = sc_util.read_json(os.path.join(root, "strata-%s.json" % tag))
 
-    if not config or not config.get("args"):
+    if not isinstance(config, dict) or not config.get("args"):
         return 0
 
     raw_ctx = (get_config_arg_value(config, "--max-context")
                or get_config_arg_value(config, "--max-ctx"))
-    return sc_util.get_int_setting(raw_ctx, 0)
+    ctx = sc_util.get_int_setting(raw_ctx, 0) or 0
+    return max(0, ctx)
 def variant_shard_prefix(variant):
     """The name anchor for on-disk shard searches. Qwen4 reuses quant names (a Qwen4
     UD-Q4_K_XL and a Flash-Next UD-Q4_K_XL are different models), and the Flash-Next
@@ -815,9 +909,11 @@ def model_shard_filter(model, first_shard, prefix=""):
         return "*-%s-00001-of-*.gguf" % model
     return "*-%s-*-of-*.gguf" % model
 def count_matching(dir_path, pattern):
+    if not dir_path or not isinstance(dir_path, str):
+        return 0
     return len(glob.glob(os.path.join(dir_path, pattern)))
 def find_model_shard(directory, pattern):
-    if not directory or not os.path.isdir(directory):
+    if not directory or not isinstance(directory, str) or not os.path.isdir(directory):
         return None
 
     return sc_util.find_matching_file(directory, pattern)
@@ -841,23 +937,26 @@ def show_ram_stability(spec, variant, context_tokens, kv_quant, root, tag, data_
     configured = get_configured_context(root, tag)
 
     if configured <= 0:
-        configured = context_tokens
+        configured = int(context_tokens or 0)
 
     if configured <= 0:
-        configured = trained
+        configured = int(trained or 0)
 
-    estimated = float(variant["min_ram_gb"])
+    min_ram_gb = float(variant.get("min_ram_gb") or 0)
+    ram_gb = float((spec or {}).get("ram_gb") or 0)
+    estimated = min_ram_gb
     kv_gb = None
     kv_baseline_gb = None
 
-    if weights_per_token and configured > 0:
+    if weights_per_token and weights_per_token > 0 and configured > 0:
         baseline_context = trained if trained > 0 else configured
         kv_gb = get_kv_cache_gb(weights_per_token, configured, kv_quant)
         kv_baseline_gb = get_kv_cache_gb(weights_per_token, baseline_context, "int8")
-        estimated = round(variant["min_ram_gb"] + kv_gb - kv_baseline_gb, 1)
+        if kv_gb is not None and kv_baseline_gb is not None:
+            estimated = max(0.0, round(min_ram_gb + kv_gb - kv_baseline_gb, 1))
 
     sc_console.write_info("this PC has %s GB RAM; %s needs at least %s GB"
-               % (spec["ram_gb"], variant["model"], variant["min_ram_gb"]))
+               % (ram_gb, variant["model"], variant["min_ram_gb"]))
 
     if kv_gb is not None:
         sc_console.write_info("the %d-token context at %s KV uses about %s GB of it"
@@ -865,7 +964,7 @@ def show_ram_stability(spec, variant, context_tokens, kv_quant, root, tag, data_
     else:
         sc_console.write_info("the KV cache size could not be measured; the estimate uses the published minimum")
 
-    headroom = round(spec["ram_gb"] - estimated, 1)
+    headroom = round(ram_gb - estimated, 1)
 
     sc_console.write_info("estimated peak use at full context: about %s GB" % estimated)
 
@@ -877,20 +976,24 @@ def show_ram_stability(spec, variant, context_tokens, kv_quant, root, tag, data_
         sc_console._emit(sc_console.RED, "    warn  headroom of about %s GB: the server may run out of RAM and crash" % headroom)
         sc_console._emit(sc_console.RED, "          lower the context, pick q4_0 KV, or choose a smaller variant")
 
-    if headroom < sc_data.COMFORTABLE_HEADROOM_GB and weights_per_token and kv_baseline_gb is not None:
+    if headroom < sc_data.COMFORTABLE_HEADROOM_GB and weights_per_token and weights_per_token > 0 and kv_baseline_gb is not None:
         bytes_per_weight = get_kv_bytes(kv_quant)
+        denom = weights_per_token * (bytes_per_weight or 0)
 
-        fit_tokens = int(
-            ((spec["ram_gb"] - sc_data.COMFORTABLE_HEADROOM_GB - variant["min_ram_gb"] + kv_baseline_gb)
-             * (1024 ** 3)) // (weights_per_token * bytes_per_weight))
+        if denom > 0:
+            fit_tokens = int(
+                ((ram_gb - sc_data.COMFORTABLE_HEADROOM_GB - min_ram_gb + kv_baseline_gb)
+                 * (1024 ** 3)) // denom)
 
-        if 0 < fit_tokens < configured:
-            fit_tokens = (fit_tokens // 1024) * 1024
+            if 0 < fit_tokens < configured:
+                fit_tokens = (fit_tokens // 1024) * 1024
 
-            if fit_tokens > 0:
-                sc_console.write_info("a context of %d tokens or less keeps about %d GB of headroom"
-                           % (fit_tokens, sc_data.COMFORTABLE_HEADROOM_GB))
+                if fit_tokens > 0:
+                    sc_console.write_info("a context of %d tokens or less keeps about %d GB of headroom"
+                               % (fit_tokens, sc_data.COMFORTABLE_HEADROOM_GB))
 def path_is_under(path, parent):
+    if not path or not parent or not isinstance(path, str) or not isinstance(parent, str):
+        return False
     path = os.path.normcase(os.path.abspath(path))
     parent = os.path.normcase(os.path.abspath(parent))
 
