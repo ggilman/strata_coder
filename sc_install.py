@@ -36,17 +36,20 @@ def delete_strata_engine(root, data_dir):
     deleted = []
     failed = []
 
-    engine_names = ("strata.exe", "strata") if sc_paths.IS_WINDOWS else ("strata",)
+    engine_names = (
+        ("strata.exe", "strata-q4-lite.exe", "strata", "strata-q4-lite")
+        if sc_paths.IS_WINDOWS else ("strata", "strata-q4-lite")
+    )
     targets = []
 
-    for base in (root, data_dir):
+    for base in (root, data_dir, sc_system.strata_components_dir()):
         if not base or not os.path.isdir(base):
             continue
         for name in engine_names:
             for path in glob.glob(os.path.join(base, "**", name), recursive=True):
                 if not os.path.isfile(path) or path in targets:
                     continue
-                if name == "strata" and sc_paths.IS_WINDOWS:
+                if not name.endswith(".exe") and sc_paths.IS_WINDOWS:
                     norm_parent = os.path.normcase(os.path.dirname(path))
                     if "engine" not in norm_parent and "linux" not in norm_parent:
                         continue
@@ -68,7 +71,8 @@ def test_setup_drift(root, tag, context_tokens, kv_quant, data_dir):
     if not config or not config.get("args"):
         return False
 
-    current_context = sc_system.get_config_arg_value(config, "--max-context")
+    current_context = (sc_system.get_config_arg_value(config, "--max-context")
+                       or sc_system.get_config_arg_value(config, "--max-ctx"))
     current_kv = sc_system.get_config_arg_value(config, "--kv")
 
     if context_tokens and str(current_context) != str(context_tokens):
@@ -96,6 +100,12 @@ def test_setup_drift(root, tag, context_tokens, kv_quant, data_dir):
 
     if native and data_dir:
         if not os.path.isfile(native) or not sc_system.path_is_under(native, data_dir):
+            return True
+
+    model_file = resolve_cfg_path(sc_system.get_config_arg_value(config, "--model"))
+
+    if model_file and data_dir:
+        if not os.path.isfile(model_file) or not sc_system.path_is_under(model_file, data_dir):
             return True
 
     pack = resolve_cfg_path(sc_system.get_config_arg_value(config, "--pack"))

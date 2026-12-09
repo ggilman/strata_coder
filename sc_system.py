@@ -487,6 +487,74 @@ def get_system_spec():
 def venv_python(root):
     return os.path.join(root, ".venv", "Scripts" if sc_paths.IS_WINDOWS else "bin",
                         "python.exe" if sc_paths.IS_WINDOWS else "python")
+def strata_components_dir():
+    explicit = os.environ.get("STRATA_COMPONENTS_DIR")
+    if explicit:
+        return os.path.expanduser(explicit)
+    if sc_paths.IS_WINDOWS:
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), "AppData", "Local")
+        return os.path.join(base, "Strata", "components")
+    base = os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    return os.path.join(base, "strata", "components")
+def resolve_strata_config_exe(config, root=None):
+    if not isinstance(config, dict):
+        return None
+    exe = config.get("exe")
+    if not isinstance(exe, str) or not exe.strip():
+        return None
+    exe = exe.strip()
+    if not exe.startswith("component:"):
+        expanded = os.path.expanduser(exe)
+        if not os.path.isabs(expanded) and (config.get("cwd") or root):
+            expanded = os.path.abspath(os.path.join(config.get("cwd") or root, expanded))
+        return expanded if os.path.isfile(expanded) else None
+
+    spec = exe[len("component:"):].strip()
+    comp_name, _, program = spec.partition("/")
+    comp_name = comp_name.strip()
+    program = program.strip()
+    if program.lower().endswith(".exe"):
+        program = program[:-4]
+
+    comp_root = strata_components_dir()
+    if comp_name in ("", "strata-engine"):
+        search_base = os.path.join(comp_root, "engine")
+    elif comp_name == "strata-inkling":
+        search_base = os.path.join(comp_root, "shapes", "inkling2", "engine")
+    elif comp_name.startswith("strata-"):
+        shape = comp_name[len("strata-"):].replace("-", "_")
+        search_base = os.path.join(comp_root, "shapes", shape, "engine")
+    else:
+        return None
+
+    if not os.path.isdir(search_base):
+        return None
+
+    suffix = ".exe" if sc_paths.IS_WINDOWS else ""
+    candidates = []
+    for entry in os.listdir(search_base):
+        pkg_dir = os.path.join(search_base, entry)
+        manifest_path = os.path.join(pkg_dir, "engine-component.json")
+        if not os.path.isdir(pkg_dir) or not os.path.isfile(manifest_path):
+            continue
+        manifest = sc_util.read_json(manifest_path)
+        if not isinstance(manifest, dict):
+            continue
+        if program:
+            bin_name = program + suffix
+        else:
+            entrypoint = manifest.get("entrypoint")
+            bin_name = entrypoint if (isinstance(entrypoint, str) and entrypoint) else ("strata" + suffix)
+        bin_path = os.path.join(pkg_dir, bin_name)
+        if os.path.isfile(bin_path):
+            candidates.append((str(manifest.get("version") or ""), pkg_dir, bin_path))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (
+        tuple(int(n) for n in re.findall(r"\d+", item[0])), item[1]
+    ))
+    return candidates[-1][2]
 def test_strata_model_files(config, root=None):
     if not isinstance(config, dict):
         return False
@@ -513,7 +581,7 @@ def test_strata_model_files(config, root=None):
     if not isinstance(args, list) or not args:
         return False
 
-    for flag in ("--native", "--ple-gguf", "--native-dense-gguf", "--embd-gguf", "--expert-profile"):
+    for flag in ("--native", "--model", "--q4-mtp", "--ple-gguf", "--native-dense-gguf", "--embd-gguf", "--expert-profile"):
         val = resolve_path(get_config_arg_value(config, flag))
         if val and not os.path.isfile(val):
             return False
@@ -526,8 +594,15 @@ def test_strata_model_files(config, root=None):
                 or os.path.isfile(os.path.join(pack, "index.txt"))):
             return False
 
+    if not any(get_config_arg_value(config, f) for f in ("--native", "--pack", "--model")):
+        return False
+
     mtp = resolve_path(get_config_arg_value(config, "--mtp"))
     if mtp and not os.path.isdir(mtp):
+        return False
+
+    qwen4_mtp = resolve_path(config.get("qwen4_mtp"))
+    if qwen4_mtp and not os.path.isfile(qwen4_mtp):
         return False
 
     return True
@@ -537,7 +612,7 @@ def test_strata_config(root, tag):
     if not config or not config.get("exe"):
         return False
 
-    if not (os.path.isfile(config["exe"]) and os.path.isfile(venv_python(root))):
+    if not (resolve_strata_config_exe(config, root) and os.path.isfile(venv_python(root))):
         return False
 
     return test_strata_model_files(config, root)
@@ -547,7 +622,7 @@ def test_strata_engine_missing(root, tag):
     if not config or not config.get("exe"):
         return False
 
-    return not os.path.isfile(config["exe"])
+    return resolve_strata_config_exe(config, root) is None
 def _read_exact(reader, size):
     data = reader.read(size)
     if len(data) != size:
@@ -708,7 +783,9 @@ def get_configured_context(root, tag):
     if not config or not config.get("args"):
         return 0
 
-    return sc_util.get_int_setting(get_config_arg_value(config, "--max-context"), 0)
+    raw_ctx = (get_config_arg_value(config, "--max-context")
+               or get_config_arg_value(config, "--max-ctx"))
+    return sc_util.get_int_setting(raw_ctx, 0)
 def variant_shard_prefix(variant):
     """The name anchor for on-disk shard searches. Qwen4 reuses quant names (a Qwen4
     UD-Q4_K_XL and a Flash-Next UD-Q4_K_XL are different models), and the Flash-Next
