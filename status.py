@@ -131,7 +131,7 @@ def bar_grade(pct):
 
 
 def load_cli():
-    if not os.path.exists(CLI_PATH):
+    if not os.path.isfile(CLI_PATH):
         raise SystemExit("strata-coder.py must sit next to this script: %s" % HERE)
     try:
         entries = os.listdir(HERE)

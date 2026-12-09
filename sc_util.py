@@ -358,7 +358,13 @@ def _validate_archive_member_path(destination, member_name):
         raise RuntimeError("unsafe path outside destination in archive: %s" % raw)
     return target
 def extract_archive(archive, destination):
+    if sc_console._is_symlink_or_reparse(destination):
+        raise RuntimeError("refusing to extract into symlink or reparse point: %s" % destination)
     os.makedirs(destination, exist_ok=True)
+    for current, dirs, files in os.walk(destination, followlinks=False):
+        for name in list(dirs) + list(files):
+            if sc_console._is_symlink_or_reparse(os.path.join(current, name)):
+                raise RuntimeError("refusing to extract into directory containing symlinks: %s" % destination)
     if archive.lower().endswith(".zip"):
         with zipfile.ZipFile(archive) as zf:
             for member in zf.infolist():
@@ -401,12 +407,19 @@ def get_downloaded_file(url, zip_path, stage, file_filter, expected_sha256=None)
 
     return staged
 def find_matching_file(root, pattern):
-    for current, _dirs, files in os.walk(root):
+    if not root or sc_console._is_symlink_or_reparse(root):
+        return None
+    for current, _dirs, files in os.walk(root, followlinks=False):
+        _dirs[:] = [d for d in _dirs if not sc_console._is_symlink_or_reparse(os.path.join(current, d))]
         for name in files:
-            if fnmatch.fnmatch(name, pattern):
-                return os.path.join(current, name)
+            candidate = os.path.join(current, name)
+            if sc_console._is_symlink_or_reparse(candidate):
+                continue
+            if fnmatch.fnmatch(name, pattern) and _is_within_directory(root, candidate):
+                return candidate
     return None
 SAFE_REPO_RE = re.compile(r"[A-Za-z0-9._-]+/[A-Za-z0-9._-]+\Z")
+_MAX_API_RESPONSE_BYTES = 10 * 1024 * 1024
 def _validate_repository(repository):
     repo = str(repository or "").strip()
     if not SAFE_REPO_RE.match(repo) or ".." in repo:
@@ -419,7 +432,10 @@ def get_latest_release(repository, timeout=30, quiet=False):
             "https://api.github.com/repos/%s/releases/latest" % repo)
         request.add_header("User-Agent", "strata-coder")
         with _urlopen(request, timeout=timeout) as response:
-            raw = response.read().decode("utf-8", errors="replace")
+            raw_bytes = response.read(_MAX_API_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > _MAX_API_RESPONSE_BYTES:
+                raise RuntimeError("GitHub release response exceeds size limit")
+            raw = raw_bytes.decode("utf-8", errors="replace")
             return json.loads(raw)
     except Exception as exc:
         if not quiet:
@@ -520,8 +536,13 @@ def self_update_code(tag):
         entries = []
 
     for name in entries:
+        src_py = os.path.join(source, name)
+        dst_py = os.path.join(sc_paths.SC_DIR, name)
+        if sc_console._is_symlink_or_reparse(src_py) or sc_console._is_symlink_or_reparse(dst_py):
+            sc_console.write_warn("refusing to replace symlinked file %s during self update" % name)
+            continue
         try:
-            shutil.copy2(os.path.join(source, name), os.path.join(sc_paths.SC_DIR, name))
+            shutil.copy2(src_py, dst_py)
             changed = True
         except OSError as exc:
             sc_console.write_warn("could not replace %s (%s); the self update is "
@@ -538,7 +559,10 @@ def get_release_by_tag(repository, tag):
             "https://api.github.com/repos/%s/releases/tags/%s" % (repo, urllib.parse.quote(str(tag or ""), safe="")))
         request.add_header("User-Agent", "strata-coder")
         with _urlopen(request, timeout=30) as response:
-            raw = response.read().decode("utf-8", errors="replace")
+            raw_bytes = response.read(_MAX_API_RESPONSE_BYTES + 1)
+            if len(raw_bytes) > _MAX_API_RESPONSE_BYTES:
+                raise RuntimeError("GitHub release response exceeds size limit")
+            raw = raw_bytes.decode("utf-8", errors="replace")
             return json.loads(raw)
     except Exception:
         return None
@@ -587,7 +611,13 @@ def install_tool_from_release(repo, release, asset_filter, exe_name, dest_exe, s
         return None
 
     try:
-        os.makedirs(os.path.dirname(dest_exe), exist_ok=True)
+        dest_dir = os.path.dirname(dest_exe)
+        if dest_dir:
+            os.makedirs(dest_dir, exist_ok=True)
+            if sc_console._is_symlink_or_reparse(dest_dir):
+                raise OSError("refusing to install into symlinked directory: %s" % dest_dir)
+        if sc_console._is_symlink_or_reparse(dest_exe):
+            raise OSError("refusing to overwrite symlink or reparse point: %s" % dest_exe)
         try:
             os.replace(staged_exe, dest_exe)
         except OSError:
@@ -608,12 +638,19 @@ def install_tool_from_release(repo, release, asset_filter, exe_name, dest_exe, s
 
     return release
 def show_log_tail(path, lines=25):
-    if path and os.path.isfile(path):
+    if path and not sc_console._is_symlink_or_reparse(path) and os.path.isfile(path):
         sc_console._emit(sc_console.DARKGRAY, "    --- last %d lines of %s ---" % (lines, path))
         try:
-            with open(path, "r", encoding="utf-8", errors="replace") as handle:
-                content = handle.read().splitlines()
+            with open(path, "rb") as handle:
+                try:
+                    handle.seek(0, os.SEEK_END)
+                    size = handle.tell()
+                    handle.seek(max(0, size - 65536), os.SEEK_SET)
+                except OSError:
+                    pass
+                raw = handle.read(65536).decode("utf-8", errors="replace")
+            content = raw.splitlines()
             for line in content[-lines:]:
-                sc_console._emit(None, "    | " + line)
+                sc_console._emit(None, "    | " + sc_console._clean_server_text(line))
         except Exception:
             pass

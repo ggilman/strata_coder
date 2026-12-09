@@ -277,8 +277,12 @@ def wait_strata_ready(process, server_port, check_alive=None):
             return True
 
         if process:
-            if process.poll() is not None:
-                return False
+            if hasattr(process, "poll"):
+                if process.poll() is not None:
+                    return False
+            elif isinstance(process, dict) and process.get("pid") is not None:
+                if _process_command(process.get("pid")) is None:
+                    return False
         elif check_alive is not None:
             if not check_alive():
                 return False

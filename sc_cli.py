@@ -189,7 +189,7 @@ def _ps_quote(value):
         text = text.replace(quote_char, quote_char + quote_char)
     return "'" + text + "'"
 def _strip_legacy_block(path, begin, end):
-    if not os.path.isfile(path):
+    if sc_console._is_symlink_or_reparse(path) or not os.path.isfile(path):
         return
     try:
         with open(path, "r", encoding="utf-8", errors="surrogateescape") as handle:
@@ -199,6 +199,8 @@ def _strip_legacy_block(path, begin, end):
     pattern = r"(?ms)^[ \t]*" + re.escape(begin) + r".*?^[ \t]*" + re.escape(end) + r"[ \t]*\r?\n?"
     new_text = re.sub(pattern, "", text)
     if new_text != text:
+        if sc_console._is_symlink_or_reparse(path):
+            return
         try:
             with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as handle:
                 handle.write(new_text)
@@ -285,6 +287,9 @@ def install_scode_alias(shell):
             return
 
         os.makedirs(macro_dir, exist_ok=True)
+        if sc_console._is_symlink_or_reparse(macro_dir) or sc_console._is_symlink_or_reparse(macro_file):
+            sc_console.write_warn("the scode shortcut for cmd was skipped: %s is a symlink or reparse point" % macro_file)
+            return
 
         lines = []
         if os.path.isfile(macro_file):
@@ -297,6 +302,9 @@ def install_scode_alias(shell):
 
         lines.append('scode="%s" "%s" $*' % (sys.executable, sc_paths.SCRIPT_PATH))
 
+        if sc_console._is_symlink_or_reparse(macro_file):
+            sc_console.write_warn("the scode shortcut for cmd was skipped: %s is a symlink or reparse point" % macro_file)
+            return
         with open(macro_file, "w", encoding=enc, newline="") as handle:
             handle.write("\r\n".join(lines) + "\r\n")
         sc_console.write_ok("updated the DOSKEY macro: " + macro_file)
@@ -414,7 +422,7 @@ def load_companion(path, module_name, purpose):
     if module_name in _COMPANION_MODS:
         return _COMPANION_MODS[module_name]
 
-    if not os.path.isfile(path):
+    if sc_console._is_symlink_or_reparse(path) or not os.path.isfile(path):
         sc_console.fail("%s must sit next to strata-coder.py %s." % (os.path.basename(path), purpose),
              "Restore %s next to strata-coder.py and run again." % os.path.basename(path))
 
@@ -424,6 +432,7 @@ def load_companion(path, module_name, purpose):
              "Restore %s next to strata-coder.py and run again." % os.path.basename(path))
 
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     _COMPANION_MODS[module_name] = module
 
@@ -554,6 +563,13 @@ def session_hold_gui():
             if endpoint:
                 copy_after = {"id": None}
 
+                def _restore_copy_btn():
+                    try:
+                        if copy_btn.winfo_exists():
+                            copy_btn.configure(text="Copy Endpoint")
+                    except Exception:
+                        pass
+
                 def copy_endpoint():
                     try:
                         root.clipboard_clear()
@@ -565,8 +581,7 @@ def session_hold_gui():
                                 root.after_cancel(copy_after["id"])
                             except Exception:
                                 pass
-                        copy_after["id"] = root.after(
-                            1500, lambda: copy_btn.configure(text="Copy Endpoint"))
+                        copy_after["id"] = root.after(1500, _restore_copy_btn)
                     except Exception:
                         pass
 
@@ -1002,10 +1017,16 @@ def prompt_setup_params(spec, state):
     selected_data_dir = default_data_dir
 
     if not state["data_dir_specified"]:
-        answer = prompt_text(menu.QUESTIONS["dataDir"], default_data_dir)
-
-        if answer.strip() != "":
-            selected_data_dir = os.path.abspath(os.path.expanduser(answer.strip()))
+        while True:
+            answer = prompt_text(menu.QUESTIONS["dataDir"], default_data_dir)
+            if answer.strip() == "":
+                break
+            candidate_dir = os.path.abspath(os.path.expanduser(answer.strip()))
+            if os.path.isfile(candidate_dir):
+                sc_console.write_warn("That path is an existing file, not a folder: %s" % candidate_dir)
+                continue
+            selected_data_dir = candidate_dir
+            break
 
     selected_context = default_context
 

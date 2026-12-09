@@ -1982,8 +1982,16 @@ def main():
                      "Run the script again to download a fresh copy.")
 
             os.makedirs(OPENCODE_DIR, exist_ok=True)
+            if sc_console._is_symlink_or_reparse(OPENCODE_DIR) or sc_console._is_symlink_or_reparse(OPENCODE_EXE):
+                shutil.rmtree(stage, ignore_errors=True)
+                fail("refusing to install opencode into a symlink or reparse point: %s" % OPENCODE_EXE)
 
             old_exe = OPENCODE_EXE + ".old"
+            if sc_console._is_symlink_or_reparse(old_exe):
+                try:
+                    os.remove(old_exe)
+                except OSError:
+                    pass
 
             if os.path.isfile(old_exe):
                 try:
@@ -2077,7 +2085,9 @@ def main():
             strata_sandbox_tag = ensure_strata_sandbox_image(
                 strata_sandbox_backend, strata_tool, strata_version
             )
-            ensure_linux_strata_engine(strata_root)
+            ensure_linux_strata_engine(
+                strata_root, read_json(os.path.join(strata_root, "strata-%s.json" % tag))
+            )
 
         # --------------------------------------------------------------------------------------------
         # WSL sandbox preparation (systemd-nspawn inside a WSL 2 distro; no container engine)
@@ -2126,7 +2136,9 @@ def main():
             ensure_wsl_strata_rootfs(
                 strata_wsl_handle["wsl"], strata_wsl_handle["distro"], spec["avx2"]
             )
-            ensure_linux_strata_engine(strata_root)
+            ensure_linux_strata_engine(
+                strata_root, read_json(os.path.join(strata_root, "strata-%s.json" % tag))
+            )
 
         # --------------------------------------------------------------------------------------------
         # -Setup stops here
@@ -2170,10 +2182,15 @@ def main():
                 fail("Strata model configuration was not found or is invalid: %s" % strata_config_path)
 
             os.makedirs(LOG_DIR, exist_ok=True)
+            prev_server_log = os.path.join(LOG_DIR, "server.prev.log")
+            if (sc_console._is_symlink_or_reparse(LOG_DIR)
+                    or sc_console._is_symlink_or_reparse(server_log)
+                    or sc_console._is_symlink_or_reparse(prev_server_log)):
+                fail("refusing to write server log through a symlink or reparse point in %s" % LOG_DIR)
 
             if os.path.isfile(server_log):
                 try:
-                    shutil.move(server_log, os.path.join(LOG_DIR, "server.prev.log"))
+                    shutil.move(server_log, prev_server_log)
                 except OSError:
                     pass
 

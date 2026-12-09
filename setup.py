@@ -493,13 +493,20 @@ def variant_info_text(sc, variant, grade, note, ram_gb, is_best, fastest, peers,
 # ----------------------------------------------------------------------------------------------------
 
 def load_cli():
-    if not os.path.exists(CLI_PATH):
+    if not os.path.isfile(CLI_PATH):
         raise SystemExit("strata-coder.py must sit next to this script: %s" % HERE)
-    if not any(n.startswith("sc_") and n.endswith(".py") for n in os.listdir(HERE)):
+    try:
+        entries = os.listdir(HERE)
+    except OSError:
+        entries = []
+    if not any(n.startswith("sc_") and n.endswith(".py") for n in entries):
         raise SystemExit("the sc_*.py companion modules must sit next to this script: %s" % HERE)
 
     spec = importlib.util.spec_from_file_location("strata_coder_cli", CLI_PATH)
+    if spec is None or spec.loader is None:
+        raise SystemExit("could not load strata-coder.py from: %s" % CLI_PATH)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     try:
         spec.loader.exec_module(module)
     except ImportError as exc:
@@ -1100,6 +1107,10 @@ def run_setup_gui(sc, overrides=None):
             messagebox.showerror("Strata Coder setup", "The model folder cannot be empty.")
             return
 
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in data_dir):
+            messagebox.showerror("Strata Coder setup", "The model folder path cannot contain control characters.")
+            return
+
         data_dir = os.path.abspath(os.path.expanduser(data_dir))
 
         if os.path.isfile(data_dir):
@@ -1349,6 +1360,10 @@ def run_make_offline_gui(sc, prefill=None):
 
         if not dest:
             messagebox.showerror("Strata Coder offline bundle", "Pick the bundle folder.")
+            return
+
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in dest):
+            messagebox.showerror("Strata Coder offline bundle", "The bundle folder path cannot contain control characters.")
             return
 
         dest = os.path.abspath(os.path.expanduser(dest))

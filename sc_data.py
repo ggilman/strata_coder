@@ -247,7 +247,7 @@ VARIANTS = [
         "prompt_tok_s": 330,
         "quality_word": "best",
         "title": "Qwen4-35B-A3B Ultra (Strata .strata build, 28.1 GB, for a card of 32 GB or more)",
-        "repo": "strata-engine/Qwen4-35b-a3b-Strata",
+        "repo": "strata-engine/Qwen4-35B-A3B-Strata",
     },
     {
         "family": "qwen4-35b-a3b",
@@ -573,6 +573,8 @@ def reconstitute(zf, where, manifest):
 
         if parent:
             os.makedirs(parent, exist_ok=True)
+            if os.path.islink(parent) or not _within_dir(base_allowed, target):
+                raise SystemExit("unsafe symlinked directory in bundle target: %s" % target)
 
         if os.path.isfile(target) and not (name.startswith("sandbox/") or name.startswith("containers/")):
             continue
@@ -909,10 +911,13 @@ def write_state(where, manifest, new_root):
 
     state["DataDir"] = where["models"]
 
-    with open(os.path.join(where["app"], "state.json"), "w", encoding="utf-8") as handle:
+    state_file = os.path.join(where["app"], "state.json")
+    if os.path.islink(state_file):
+        raise RuntimeError("refusing to overwrite symlinked state.json: %s" % state_file)
+    with open(state_file, "w", encoding="utf-8") as handle:
         json.dump(state, handle, indent=2)
 
-    note("state written: %s" % os.path.join(where["app"], "state.json"))
+    note("state written: %s" % state_file)
 
 
 def load_container_images(where, manifest, base):
@@ -1170,7 +1175,11 @@ class Server(socketserver.ThreadingUnixStreamServer):
     daemon_threads = True
 
 
+if os.path.islink(SOCK_DIR):
+    raise SystemExit("refusing symlinked socket dir: %s" % SOCK_DIR)
 os.makedirs(SOCK_DIR, mode=0o700, exist_ok=True)
+if os.path.islink(SOCK_DIR):
+    raise SystemExit("refusing symlinked socket dir: %s" % SOCK_DIR)
 os.chmod(SOCK_DIR, 0o700)
 try:
     os.unlink(SOCK_PATH)
@@ -1257,8 +1266,8 @@ import socket
 import sys
 import threading
 
-SOCK_DIR = sys.argv[1]
-PORT = int(sys.argv[2])
+SOCK_DIR = sys.argv[1] if len(sys.argv) > 1 else "/run/strata-coder-wsl"
+PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 8080
 if not (1 <= PORT <= 65535):
     raise SystemExit("invalid port: %d" % PORT)
 SOCK_PATH = os.path.join(SOCK_DIR, "strata.sock")
@@ -1305,7 +1314,11 @@ def bridge(client):
                     pass
 
 
+if os.path.islink(SOCK_DIR):
+    raise SystemExit("refusing symlinked socket dir: %s" % SOCK_DIR)
 os.makedirs(SOCK_DIR, mode=0o700, exist_ok=True)
+if os.path.islink(SOCK_DIR):
+    raise SystemExit("refusing symlinked socket dir: %s" % SOCK_DIR)
 os.chmod(SOCK_DIR, 0o700)
 server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

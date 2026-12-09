@@ -442,6 +442,8 @@ def sandbox_opencode_version():
 def stage_sandbox_binaries(version, avx2):
     build = os.path.join(sc_paths.SANDBOX_DIR, "build")
     os.makedirs(build, exist_ok=True)
+    if sc_console._is_symlink_or_reparse(sc_paths.SANDBOX_DIR) or sc_console._is_symlink_or_reparse(build):
+        raise RuntimeError("refusing to stage sandbox binaries in symlinked directory: %s" % build)
 
     version = sc_util.sanitize_version_tag(version)
     stamp_value = "%s %s" % (version, "" if avx2 is None else str(bool(avx2)))
@@ -452,10 +454,14 @@ def stage_sandbox_binaries(version, avx2):
     except OSError:
         stale = True
 
-    if stale and version and os.path.isfile(os.path.join(build, "opencode")):
-        os.remove(os.path.join(build, "opencode"))
+    build_opencode = os.path.join(build, "opencode")
+    if sc_console._is_symlink_or_reparse(build_opencode) or (stale and version and os.path.isfile(build_opencode)):
+        try:
+            os.remove(build_opencode)
+        except OSError:
+            pass
 
-    if not os.path.isfile(os.path.join(build, "opencode")):
+    if not os.path.isfile(build_opencode):
         if not version:
             raise RuntimeError("could not determine the OpenCode release version")
         asset = "opencode-linux-x64-baseline.tar.gz" if avx2 is False \
@@ -473,15 +479,24 @@ def stage_sandbox_binaries(version, avx2):
         staged = sc_util.get_downloaded_file(url, os.path.join(sc_paths.DOWNLOAD_DIR, asset),
                                      os.path.join(sc_paths.SANDBOX_DIR, "unpack-opencode"), "opencode",
                                      expected_sha)
-        shutil.move(staged, os.path.join(build, "opencode"))
+        if sc_console._is_symlink_or_reparse(build_opencode):
+            raise RuntimeError("refusing to overwrite symlinked sandbox opencode binary")
+        shutil.move(staged, build_opencode)
         if not sc_paths.IS_WINDOWS:
             try:
-                os.chmod(os.path.join(build, "opencode"), 0o755)
+                os.chmod(build_opencode, 0o755)
             except OSError:
                 pass
         shutil.rmtree(os.path.join(sc_paths.SANDBOX_DIR, "unpack-opencode"), ignore_errors=True)
 
-    if not os.path.isfile(os.path.join(build, "rg")):
+    build_rg = os.path.join(build, "rg")
+    if sc_console._is_symlink_or_reparse(build_rg):
+        try:
+            os.remove(build_rg)
+        except OSError:
+            pass
+
+    if not os.path.isfile(build_rg):
         release = sc_util.get_latest_release("BurntSushi/ripgrep")
         asset = next((a for a in (release or {}).get("assets", [])
                       if fnmatch.fnmatch(os.path.basename(str(a.get("name") or "")),
@@ -500,10 +515,12 @@ def stage_sandbox_binaries(version, avx2):
                                      os.path.join(sc_paths.DOWNLOAD_DIR, rg_asset_name),
                                      os.path.join(sc_paths.SANDBOX_DIR, "unpack-rg"), "rg",
                                      sc_util.asset_digest_sha256(asset))
-        shutil.move(staged, os.path.join(build, "rg"))
+        if sc_console._is_symlink_or_reparse(build_rg):
+            raise RuntimeError("refusing to overwrite symlinked sandbox rg binary")
+        shutil.move(staged, build_rg)
         if not sc_paths.IS_WINDOWS:
             try:
-                os.chmod(os.path.join(build, "rg"), 0o755)
+                os.chmod(build_rg, 0o755)
             except OSError:
                 pass
         shutil.rmtree(os.path.join(sc_paths.SANDBOX_DIR, "unpack-rg"), ignore_errors=True)
@@ -751,13 +768,13 @@ def wsl_sh_escape(value):
 def wsl_wslpath_quoted(win_path):
     return wsl_sh_escape(wsl_wslpath(win_path))
 def wsl_admin_lines(wsl, args_list):
-    """wsl.exe management output (-l, --status) is UTF-16; command output inside a distro is UTF-8."""
+    """wsl.exe management output (-l, --status) is UTF-16LE unless WSL_UTF8=1 is set; command output inside a distro is UTF-8."""
     proc = subprocess.run([wsl] + list(args_list), capture_output=True, timeout=30)
     raw = proc.stdout or b""
 
-    try:
+    if raw.startswith(b"\xff\xfe") or b"\x00" in raw:
         text = raw.decode("utf-16-le", errors="replace")
-    except Exception:
+    else:
         text = raw.decode("utf-8", errors="replace")
 
     lines = [line.replace("\ufeff", "").strip() for line in text.splitlines()]
