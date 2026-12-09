@@ -1436,7 +1436,7 @@ STRATA_REPO = "Niko1221/Strata"
 # GitHub release; the quiet daily check and -Update compare against that tag.
 CODER_REPO = "ggilman/strata_coder"
 
-CODER_VERSION = "v1.0.1"
+CODER_VERSION = "v1.0.2"
 
 MIN_VRAM_MIB = 11500
 
