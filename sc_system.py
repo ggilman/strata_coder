@@ -746,7 +746,7 @@ def test_strata_model_files(config, root=None):
         return False
 
     qwen4_mtp = resolve_path(config.get("qwen4_mtp"))
-    if qwen4_mtp and not os.path.isfile(qwen4_mtp):
+    if qwen4_mtp and not (os.path.isfile(qwen4_mtp) or os.path.isdir(qwen4_mtp)):
         return False
 
     return True
