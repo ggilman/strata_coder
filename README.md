@@ -1,7 +1,9 @@
 # strata-coder
 
-This tool runs a local AI coding assistant: [OpenCode](https://opencode.ai), backed by **Qwen3.8-Flash-Next** served by
-[Strata](https://github.com/Niko1221/Strata). OpenCode is optional: Strata can run on its own (uncheck **Start
+This tool runs a local AI coding assistant: [OpenCode](https://opencode.ai), backed by a local model served by
+[Strata](https://github.com/Niko1221/Strata) - **Qwen3.8-Flash-Next** (plus its Coder and Swift fine-tunes and the
+Unsloth Dynamic builds) or the newer **Qwen4-35B-A3B** family; `-Family` picks the model and the table below lists
+every supported variant. OpenCode is optional: Strata can run on its own (uncheck **Start
 OpenCode** in the setup menu, or use `-NoOpencode` - runs then end holding the server, whose local endpoint
 `http://127.0.0.1:<port>/v1` you can call as an OpenAI/Anthropic API). And `-MakeOffline` builds an offline
 installer bundle - burn it to a DVD and reconstitute everything on a machine with no network access at all
