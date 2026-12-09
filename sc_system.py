@@ -343,6 +343,7 @@ def get_smart_app_control_blocks(since_epoch):
         proc = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True, text=True, errors="replace", timeout=15,
+            creationflags=sc_util.no_window_flags(),
         )
         lines = (proc.stdout or "").splitlines()
     except (OSError, subprocess.SubprocessError, ValueError):

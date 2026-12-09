@@ -147,6 +147,15 @@ def save_state(changes):
         write_text_file(sc_paths.STATE_PATH, json.dumps(state, indent=2))
     except OSError as exc:
         sc_console.write_warn("could not save state to %s (%s)" % (sc_paths.STATE_PATH, exc))
+def no_window_flags():
+    """Windows creationflags that keep a spawned console tool from flashing a
+    window. Callers running detached (the setup GUI child has no console) would
+    otherwise get a brief console flash for every probe. Ignored when the parent
+    already owns a console, so CLI callers keep their current behavior."""
+    flags = 0
+    if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        flags |= subprocess.CREATE_NO_WINDOW
+    return flags
 def run_native(exe, args_list):
     try:
         proc = subprocess.run(
@@ -155,6 +164,7 @@ def run_native(exe, args_list):
             text=True,
             encoding="utf-8",
             errors="replace",
+            creationflags=no_window_flags(),
         )
         return proc.returncode, (proc.stdout or "").splitlines()
     except Exception:

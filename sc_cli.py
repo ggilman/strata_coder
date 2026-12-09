@@ -136,6 +136,7 @@ def get_calling_shell():
                  "(Get-CimInstance Win32_Process -Filter \"ProcessId = %d\") | "
                  "ForEach-Object { $_.Name + \"`t\" + $_.ParentProcessId }" % int(pid)],
                 capture_output=True, text=True, errors="replace", timeout=5,
+                creationflags=sc_util.no_window_flags(),
             )
             lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if "\t" in ln]
             if not lines:
@@ -241,6 +242,7 @@ def install_scode_alias(shell):
                 ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
                  "$PROFILE.CurrentUserCurrentHost"],
                 capture_output=True, text=True, errors="replace", timeout=10,
+                creationflags=sc_util.no_window_flags(),
             )
             lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
             profile_file = lines[-1] if (proc.returncode == 0 and lines) else ""
