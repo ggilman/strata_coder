@@ -18,43 +18,109 @@ import sc_sandbox
 import sc_system
 import sc_util
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_SAFE_UNQUOTED_ARG_RE = re.compile(r"[A-Za-z0-9._:/=-]+\Z")
+
+
+def _clean_process_line(line):
+    cleaned = _ANSI_ESCAPE_RE.sub("", str(line or "").rstrip("\r\n"))
+    return sc_console._console_safe(cleaned)
+
+
+def _terminate_process_tree(process):
+    if process is None or process.poll() is not None:
+        return
+    if sc_paths.IS_WINDOWS:
+        try:
+            subprocess.run(
+                ["taskkill.exe", "/T", "/F", "/PID", str(process.pid)],
+                capture_output=True,
+                timeout=15,
+            )
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+    else:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+        except Exception:
+            try:
+                process.kill()
+            except Exception:
+                pass
+    try:
+        process.wait(timeout=5)
+    except Exception:
+        pass
+
+
+def _norm_compare_path(path):
+    if not isinstance(path, str) or not path.strip():
+        return ""
+    return os.path.normcase(os.path.abspath(os.path.expanduser(path.strip())))
+
+
+def _safe_cli_path(path):
+    norm = os.path.normpath(str(path))
+    if sc_paths.IS_WINDOWS and norm.endswith("\\"):
+        return norm + "."
+    return norm
+
+
 def install_ripgrep(release):
     release = sc_util.install_tool_from_release(
         "BurntSushi/ripgrep", release, sc_paths.RG_ASSET_FILTER,
         "rg.exe" if sc_paths.IS_WINDOWS else "rg", sc_paths.RG_EXE, "ripgrep",
         "OpenCode content search will be slower")
 
-    if not release:
+    if not release or not isinstance(release, dict):
         return False
 
-    sc_util.save_state({"RipgrepVersion": release["tag_name"]})
+    tag_name = str(release.get("tag_name") or "").strip()
+    if tag_name and sc_util.is_safe_version(tag_name):
+        sc_util.save_state({"RipgrepVersion": tag_name})
 
-    sc_console.write_ok("ripgrep %s is ready at %s" % (release["tag_name"], sc_paths.RG_EXE))
+    sc_console.write_ok("ripgrep %s is ready at %s" % (tag_name or "unknown", sc_paths.RG_EXE))
 
     return True
+
+
 def delete_strata_engine(root, data_dir):
     deleted = []
     failed = []
 
-    engine_names = (
+    engine_names = set(
         ("strata.exe", "strata-q4-lite.exe", "strata", "strata-q4-lite")
         if sc_paths.IS_WINDOWS else ("strata", "strata-q4-lite")
     )
     targets = []
+    seen = set()
 
-    for base in (root, data_dir, sc_system.strata_components_dir()):
-        if not base or not os.path.isdir(base):
+    for base in (root, strata_install_dir(root), data_dir, sc_system.strata_components_dir()):
+        if not base or not isinstance(base, str) or not os.path.isdir(base) or os.path.islink(base):
             continue
-        for name in engine_names:
-            for path in glob.glob(os.path.join(base, "**", name), recursive=True):
-                if not os.path.isfile(path) or path in targets:
+        for current_dir, dirs, files in os.walk(base, followlinks=False):
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(current_dir, d))]
+            for name in files:
+                if name not in engine_names:
+                    continue
+                path = os.path.join(current_dir, name)
+                if os.path.islink(path) or not os.path.isfile(path):
+                    continue
+                if not sc_util._is_within_directory(base, path):
+                    continue
+                norm_path = _norm_compare_path(path)
+                if not norm_path or norm_path in seen:
                     continue
                 if not name.endswith(".exe") and sc_paths.IS_WINDOWS:
-                    norm_parent = os.path.normcase(os.path.dirname(path))
+                    norm_parent = os.path.normcase(current_dir)
                     if "engine" not in norm_parent and "linux" not in norm_parent:
                         continue
                 if not sc_paths.IS_WINDOWS and not os.access(path, os.X_OK):
                     continue
+                seen.add(norm_path)
                 targets.append(path)
 
     for path in targets:
@@ -65,7 +131,12 @@ def delete_strata_engine(root, data_dir):
             failed.append("%s (%s)" % (path, exc.strerror or exc))
 
     return deleted, failed
+
+
 def test_setup_drift(root, tag, context_tokens, kv_quant, data_dir):
+    if not root or not tag:
+        return False
+
     config = sc_util.read_json(os.path.join(root, "strata-%s.json" % tag))
 
     if not config or not config.get("args"):
@@ -75,10 +146,11 @@ def test_setup_drift(root, tag, context_tokens, kv_quant, data_dir):
                        or sc_system.get_config_arg_value(config, "--max-ctx"))
     current_kv = sc_system.get_config_arg_value(config, "--kv")
 
-    if context_tokens and str(current_context) != str(context_tokens):
+    target_ctx = sc_util.get_int_setting(context_tokens, 0)
+    if target_ctx > 0 and sc_util.get_int_setting(current_context, 0) != target_ctx:
         return True
 
-    if kv_quant and str(current_kv or "").lower() != str(kv_quant).lower():
+    if kv_quant and str(current_kv or "").strip().lower() != str(kv_quant).strip().lower():
         return True
 
     if not sc_system.test_strata_model_files(config, root):
@@ -115,9 +187,11 @@ def test_setup_drift(root, tag, context_tokens, kv_quant, data_dir):
             return True
 
     return False
+
+
 def strata_install_dir(root):
     """Top-level Strata folder (parent of terminal/ in 0.2.16+ layout, or root itself)."""
-    if not root:
+    if not root or not isinstance(root, str):
         return root
     norm = os.path.normpath(root)
     if os.path.basename(norm).lower() == "terminal":
@@ -125,29 +199,43 @@ def strata_install_dir(root):
         if parent and parent != norm:
             return parent
     return norm
+
+
 def strata_setup_script(root):
     """Path to START-HERE.bat / setup.sh in root or its parent Strata folder."""
+    if not root or not isinstance(root, str):
+        return ""
     marker = "START-HERE.bat" if sc_paths.IS_WINDOWS else "setup.sh"
-    direct = os.path.join(root, marker)
+    norm = os.path.normpath(root)
+    direct = os.path.join(norm, marker)
     if os.path.isfile(direct):
         return direct
-    parent = os.path.dirname(os.path.normpath(root))
+    parent = os.path.dirname(norm)
     parent_script = os.path.join(parent, marker)
-    if parent and parent != root and os.path.isfile(parent_script):
+    if parent and parent != norm and os.path.isfile(parent_script):
         return parent_script
     return direct
+
+
 def get_strata_version(root, state):
     for candidate in (root, strata_install_dir(root)):
-        if not candidate:
+        if not candidate or not isinstance(candidate, str):
             continue
-        match = re.match(r"^strata-(v[\d.]+)$", os.path.basename(os.path.normpath(candidate)))
-        if match:
+        match = re.match(r"^strata-(v[\d.]+(?:-[A-Za-z0-9._-]+)?)$",
+                         os.path.basename(os.path.normpath(candidate)))
+        if match and sc_util.is_safe_version(match.group(1)):
             return match.group(1)
 
-    if state and state.get("StrataRoot") == root and state.get("StrataVersion"):
-        return state["StrataVersion"]
+    if isinstance(state, dict) and root:
+        state_root = _norm_compare_path(state.get("StrataRoot"))
+        state_ver = str(state.get("StrataVersion") or "").strip()
+        if state_root and state_ver and sc_util.is_safe_version(state_ver):
+            if state_root in (_norm_compare_path(root), _norm_compare_path(strata_install_dir(root))):
+                return state_ver
 
     return "unknown"
+
+
 def install_strata_code(version):
     if not sc_util.is_safe_version(version):
         sc_console.fail("the Strata release tag '%s' is not a usable version string." % version,
@@ -163,7 +251,8 @@ def install_strata_code(version):
 
     try:
         sc_util.download_file(
-            "https://github.com/Niko1221/Strata/archive/refs/tags/%s.zip" % version, zip_path)
+            "https://github.com/%s/archive/refs/tags/%s.zip" % (sc_data.STRATA_REPO, version),
+            zip_path)
     except Exception as exc:
         sc_console.fail("could not download Strata %s (%s)" % (version, exc),
              "Check network access and run the script again.")
@@ -179,71 +268,112 @@ def install_strata_code(version):
         sc_console.fail("the Strata archive is damaged (%s); it was removed." % exc,
              "Run the script again to download a fresh copy.")
 
-    inner = next((d for d in sorted(glob.glob(os.path.join(sc_paths.UNPACK_DIR, "*"))) if os.path.isdir(d)), None)
+    inner = None
+    try:
+        for name in sorted(os.listdir(sc_paths.UNPACK_DIR)):
+            candidate = os.path.join(sc_paths.UNPACK_DIR, name)
+            if os.path.isdir(candidate) and not os.path.islink(candidate):
+                inner = candidate
+                break
+    except OSError:
+        inner = None
 
     marker = ("START-HERE.bat" if sc_paths.IS_WINDOWS else "setup.sh")
+    marker_path = os.path.join(inner, marker) if inner else ""
 
     if (not inner
             or not sc_system.resolve_strata_root(inner)
-            or not os.path.isfile(os.path.join(inner, marker))):
+            or os.path.islink(marker_path)
+            or not os.path.isfile(marker_path)):
         shutil.rmtree(sc_paths.UNPACK_DIR, ignore_errors=True)
         if os.path.isfile(zip_path):
             os.remove(zip_path)
         sc_console.fail("the Strata %s archive does not contain expected setup files." % version,
              "Run the script again. If it repeats, verify the Strata release.")
 
-    shutil.rmtree(destination, ignore_errors=True)
-
-    shutil.move(inner, destination)
+    try:
+        shutil.rmtree(destination, ignore_errors=True)
+        shutil.move(inner, destination)
+    except Exception as exc:
+        shutil.rmtree(sc_paths.UNPACK_DIR, ignore_errors=True)
+        sc_console.fail("could not move Strata %s into %s (%s)." % (version, destination, exc),
+             "Close any running Strata processes and run the script again.")
 
     shutil.rmtree(sc_paths.UNPACK_DIR, ignore_errors=True)
     if os.path.isfile(zip_path):
-        os.remove(zip_path)
+        try:
+            os.remove(zip_path)
+        except OSError:
+            pass
 
     return sc_system.resolve_strata_root(destination) or destination
+
+
 def invoke_strata_setup(root, arguments):
     script = strata_setup_script(root)
-    script_dir = os.path.dirname(script) or root
+    if not script or not os.path.isfile(script):
+        sc_console.write_warn("Strata setup script was not found: %s" % (script or root))
+        return 1
 
-    if sc_paths.IS_WINDOWS:
-        command = ["cmd.exe", "/d", "/c", script] + arguments
-        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP") else 0
-        popen_kwargs = dict(creationflags=creationflags)
-    else:
-        command = ["sh", script] + arguments
-        popen_kwargs = dict(start_new_session=True)
+    script_dir = os.path.dirname(script) or root
+    if not script_dir or not os.path.isdir(script_dir):
+        sc_console.write_warn("Strata setup directory does not exist: %s" % script_dir)
+        return 1
 
     # the offline dead proxy must not block the engine and model downloads;
     # isolation resumes when OpenCode starts after this step
-    popen_kwargs["env"] = sc_sandbox.without_sinkhole_proxy(os.environ)
+    env = sc_sandbox.without_sinkhole_proxy(os.environ)
 
-    process = subprocess.Popen(
-        command,
-        cwd=script_dir,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        **popen_kwargs
-    )
+    str_args = []
+    for item in [script] + list(arguments or []):
+        text = str(item)
+        if any(ch in text for ch in ('"', "\r", "\n", "\x00")):
+            sc_console.write_warn("refusing to pass unsafe character in setup argument")
+            return 1
+        str_args.append(text)
+
+    if sc_paths.IS_WINDOWS:
+        tokens = []
+        for idx, val in enumerate(str_args):
+            key = "_SC_SETUP_ARG_%d" % idx
+            env[key] = _safe_cli_path(val) if idx > 0 and val.endswith("\\") else val
+            if idx == 0 or not _SAFE_UNQUOTED_ARG_RE.match(val):
+                tokens.append('"%' + key + '%"')
+            else:
+                tokens.append("%" + key + "%")
+        command = 'cmd.exe /d /v:off /s /c "' + " ".join(tokens) + '"'
+        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP") else 0
+        popen_kwargs = dict(creationflags=creationflags)
+    else:
+        command = ["sh", "--", str_args[0]] + str_args[1:]
+        popen_kwargs = dict(start_new_session=True)
+
+    popen_kwargs["env"] = env
+
+    try:
+        process = subprocess.Popen(
+            command,
+            cwd=script_dir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **popen_kwargs
+        )
+    except OSError as exc:
+        sc_console.write_warn("could not start Strata setup (%s)" % exc)
+        return 1
 
     last_progress = 0.0
 
     try:
-        for line in iter(process.stdout.readline, ""):
-            line = line.rstrip("\r\n")
+        for raw_line in iter(process.stdout.readline, ""):
+            line = _clean_process_line(raw_line)
 
             if re.search(r"has to be compiled|Install them now\?|Windows will ask for permission", line):
-                if sc_paths.IS_WINDOWS:
-                    subprocess.run(["taskkill.exe", "/T", "/F", "/PID", str(process.pid)],
-                                   capture_output=True)
-                else:
-                    try:
-                        os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                    except OSError:
-                        process.kill()
+                _terminate_process_tree(process)
 
                 sc_console.fail("Strata has no ready-made engine for this GPU and is requesting build tools "
                      "that require administrator rights.",
@@ -262,36 +392,54 @@ def invoke_strata_setup(root, arguments):
 
         return process.returncode
     finally:
+        _terminate_process_tree(process)
         try:
             process.stdout.close()
         except Exception:
             pass
+
+
 def get_setup_args(variant, directory, server_port, context_tokens, kv_quant, gguf_dir):
+    port_num = sc_util.get_int_setting(server_port, sc_data.DEFAULT_PORT)
+    if port_num <= 0:
+        port_num = sc_data.DEFAULT_PORT
+
     arguments = [
-        "--family", variant["family"],
-        "--model", variant["model"],
+        "--family", str(variant["family"]),
+        "--model", str(variant["model"]),
         "--vision", "no",
-        "--data-dir", directory,
-        "--port", str(server_port),
+        "--data-dir", _safe_cli_path(directory),
+        "--port", str(port_num),
         "--no-browser",
         "--no-start",
         "--yes",
     ]
 
-    if context_tokens and sc_util.get_int_setting(context_tokens, 0) > 0:
-        arguments += ["--context", str(context_tokens)]
+    ctx_num = sc_util.get_int_setting(context_tokens, 0)
+    if ctx_num > 0:
+        arguments += ["--context", str(ctx_num)]
 
     if kv_quant:
-        arguments += ["--kv", kv_quant]
+        arguments += ["--kv", str(kv_quant).strip()]
 
     if gguf_dir:
-        arguments += ["--gguf-dir", gguf_dir]
+        arguments += ["--gguf-dir", _safe_cli_path(gguf_dir)]
 
     return arguments
-def invoke_model_tuning(root, config_path, mode):
-    python = sc_system.venv_python(root)
 
-    if not os.path.isfile(python) or not os.path.isfile(os.path.join(root, "strata.py")):
+
+def invoke_model_tuning(root, config_path, mode):
+    if not root or not config_path or not mode:
+        return False
+
+    mode_str = str(mode).strip()
+    if not mode_str or mode_str.startswith("-") or any(ch in mode_str for ch in ("\r", "\n", "\x00")):
+        return False
+
+    python = sc_system.venv_python(root)
+    strata_py = os.path.join(root, "strata.py")
+
+    if not os.path.isfile(python) or not os.path.isfile(strata_py) or not os.path.isfile(config_path):
         return False
 
     env = sc_sandbox.without_sinkhole_proxy(os.environ)
@@ -304,55 +452,52 @@ def invoke_model_tuning(root, config_path, mode):
     else:
         popen_kwargs = dict(start_new_session=True)
 
-    process = subprocess.Popen(
-        [python, os.path.join(root, "strata.py"), "tune", "auto", config_path,
-         "--mode", mode],
-        cwd=root,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=env,
-        **popen_kwargs)
+    try:
+        process = subprocess.Popen(
+            [python, strata_py, "tune", "auto", config_path, "--mode", mode_str],
+            cwd=root,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            **popen_kwargs)
+    except OSError as exc:
+        sc_console.write_warn("could not start Strata model tuning (%s)" % exc)
+        return False
 
     try:
-        for line in iter(process.stdout.readline, ""):
-            line = line.rstrip("\r\n")
+        for raw_line in iter(process.stdout.readline, ""):
+            line = _clean_process_line(raw_line)
 
             if line.strip():
                 sc_console._emit(None, "    | " + line)
 
         process.wait()
     finally:
-        if process.poll() is None:
-            if sc_paths.IS_WINDOWS:
-                subprocess.run(["taskkill.exe", "/T", "/F", "/PID", str(process.pid)],
-                               capture_output=True)
-            else:
-                try:
-                    os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-                except OSError:
-                    process.kill()
-            try:
-                process.wait(timeout=5)
-            except Exception:
-                pass
+        _terminate_process_tree(process)
         try:
             process.stdout.close()
         except Exception:
             pass
 
     return process.returncode == 0
+
+
 def invoke_model_setup(root, variant, directory, server_port, context_tokens, kv_quant, gguf_dir, tag,
                        tune=None):
-    os.makedirs(directory, exist_ok=True)
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError as exc:
+        sc_console.write_warn("could not create model folder %s (%s)" % (directory, exc))
+        return 1, False
 
     exit_code = invoke_strata_setup(
         root, get_setup_args(variant, directory, server_port, context_tokens, kv_quant, gguf_dir))
 
-    configured = sc_system.test_strata_config(root, tag)
+    configured = (exit_code == 0) and sc_system.test_strata_config(root, tag)
 
     if tune and configured:
         if not invoke_model_tuning(root, os.path.join(root, "strata-%s.json" % tag), tune):
