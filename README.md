@@ -44,6 +44,18 @@ dashboard and its GUI) — plus the `sc_*.py` companion modules `strata-coder.py
 do not move the companions into a subfolder. Because you cloned the repo, `strata-coder -Update`
 later refreshes these scripts too — no re-clone needed.
 
+**Or skip git entirely and install from the release zip in a single line.** From PowerShell this
+downloads the source zip of the newest release, unpacks it into `%USERPROFILE%\strata_coder`
+(replacing whatever sits there), and runs the setup:
+
+```
+$ProgressPreference='SilentlyContinue'; $t=(Invoke-RestMethod 'https://api.github.com/repos/ggilman/strata_coder/releases/latest').tag_name; $d="$env:USERPROFILE\strata_coder"; $z="$env:TEMP\strata_coder.zip"; $x="$env:TEMP\strata_coder_x"; Invoke-WebRequest "https://github.com/ggilman/strata_coder/archive/refs/tags/$t.zip" -OutFile $z; Expand-Archive $z $x -Force; if (Test-Path $d) { Remove-Item $d -Recurse -Force }; New-Item -ItemType Directory -Path $d | Out-Null; Move-Item "$x\*\*" $d; Remove-Item $x, $z -Recurse -Force; python "$d\strata-coder.py" -Setup
+```
+
+Point `$d` at another folder if you prefer. `-Update` works the same from a zip install: with no
+`.git` present it swaps in the newer release archive's scripts instead of running
+`git pull --ff-only`.
+
 ## Daily use
 
 Open a terminal (Git Bash, PowerShell, or Command Prompt), change to the project folder you want
