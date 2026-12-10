@@ -166,7 +166,7 @@ def _valid_port(port):
 
 
 def _clean_text(value, max_len=200):
-    # delegate to the one control-character filter in sc_console (re-exported on the
+    # delegate to the one control-character filter in localcode_lib.console (re-exported on the
     # loaded CLI surface) so a security fix there applies here too; the local
     # implementation is the fallback for a bare import with no CLI loaded
     sc_mod = sys.modules.get("strata_coder_cli")

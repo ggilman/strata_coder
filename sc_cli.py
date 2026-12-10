@@ -12,7 +12,7 @@ import shlex
 import subprocess
 import sys
 import time
-import sc_console
+from localcode_lib import console
 import sc_data
 import sc_paths
 import sc_sandbox
@@ -169,7 +169,7 @@ def _bash_block():
         python_cmd = python_cmd.replace("\\", "/")
         script_cmd = script_cmd.replace("\\", "/")
 
-    printf_off = "".join(seq.replace("\x1b", "\\033") for seq in sc_console.mouse_off_sequences())
+    printf_off = "".join(seq.replace("\x1b", "\\033") for seq in console.mouse_off_sequences())
 
     lines = [
         "# BEGIN strata-coder scode",
@@ -193,7 +193,7 @@ def _ps_quote(value):
     text = text.replace("'", "''")
     return "'" + text + "'"
 def _strip_legacy_block(path, begin, end):
-    if sc_console._is_symlink_or_reparse(path) or not os.path.isfile(path):
+    if console._is_symlink_or_reparse(path) or not os.path.isfile(path):
         return
     try:
         with open(path, "r", encoding="utf-8", errors="surrogateescape") as handle:
@@ -203,7 +203,7 @@ def _strip_legacy_block(path, begin, end):
     pattern = r"(?ms)^[ \t]*" + re.escape(begin) + r".*?^[ \t]*" + re.escape(end) + r"[ \t]*\r?\n?"
     new_text = re.sub(pattern, "", text)
     if new_text != text:
-        if sc_console._is_symlink_or_reparse(path):
+        if console._is_symlink_or_reparse(path):
             return
         try:
             with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as handle:
@@ -218,17 +218,17 @@ def install_scode_alias(shell):
     if shell not in ("bash", "zsh", "powershell", "cmd"):
         return False, "unknown alias target '%s' (valid: cmd, powershell, bash, zsh)" % shell
 
-    sc_console.write_info("adding the scode shortcut to " + shell)
+    console.write_info("adding the scode shortcut to " + shell)
 
     if _has_control_chars(sys.executable) or _has_control_chars(sc_paths.SCRIPT_PATH):
-        sc_console.write_warn("the scode shortcut for %s was skipped: the Python or script path contains "
+        console.write_warn("the scode shortcut for %s was skipped: the Python or script path contains "
                    "control characters" % shell)
         return False, "the Python or script path contains control characters"
 
     if shell in ("bash", "zsh"):
         home = os.environ.get("HOME") or os.path.expanduser("~")
         if _has_control_chars(home):
-            sc_console.write_warn("the scode shortcut for %s was skipped: HOME contains control characters" % shell)
+            console.write_warn("the scode shortcut for %s was skipped: HOME contains control characters" % shell)
             return False, "HOME contains control characters"
 
         if shell == "bash":
@@ -242,7 +242,7 @@ def install_scode_alias(shell):
         _strip_legacy_block(profile_file, "# BEGIN strata-coder s2code", "# END strata-coder s2code")
         if not sc_util.update_profile_block(profile_file, begin, end, _bash_block(), r"^[ \t]*alias (scode|s2code)=.*\r?\n?"):
             return False, "the profile file %s could not be written" % profile_file
-        sc_console.write_ok("updated the scode function in " + profile_file)
+        console.write_ok("updated the scode function in " + profile_file)
         return True, ""
     elif shell == "powershell":
         try:
@@ -271,7 +271,7 @@ def install_scode_alias(shell):
         _strip_legacy_block(profile_file, "# >>> strata-coder s2code >>>", "# <<< strata-coder s2code <<<")
         if not sc_util.update_profile_block(profile_file, begin, end, block):
             return False, "the PowerShell profile %s could not be written" % profile_file
-        sc_console.write_ok("updated the scode function in " + profile_file)
+        console.write_ok("updated the scode function in " + profile_file)
         return True, ""
     elif shell == "cmd":
         user_profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
@@ -280,12 +280,12 @@ def install_scode_alias(shell):
 
         cmd_paths = (sys.executable, sc_paths.SCRIPT_PATH, macro_file)
         if any('"' in p for p in cmd_paths):
-            sc_console.write_warn("the scode shortcut for cmd was skipped: a path contains a \" character, "
+            console.write_warn("the scode shortcut for cmd was skipped: a path contains a \" character, "
                        "which DOSKEY macros cannot hold")
             return False, "a path contains a quote character, which DOSKEY macros cannot hold"
 
         if any(_has_control_chars(p) or any(ch in p for ch in "&|<>^%!$") for p in cmd_paths):
-            sc_console.write_warn("the scode shortcut for cmd was skipped: a path contains special CMD or "
+            console.write_warn("the scode shortcut for cmd was skipped: a path contains special CMD or "
                        "DOSKEY characters (& | < > ^ % ! $)")
             return False, "a path contains special CMD or DOSKEY characters"
 
@@ -294,13 +294,13 @@ def install_scode_alias(shell):
             for p in cmd_paths:
                 p.encode(enc)
         except UnicodeEncodeError:
-            sc_console.write_warn("the scode shortcut for cmd was skipped: a path contains characters outside "
+            console.write_warn("the scode shortcut for cmd was skipped: a path contains characters outside "
                        "the console OEM code page (%s)" % enc)
             return False, "a path contains characters outside the console code page (%s)" % enc
 
         os.makedirs(macro_dir, exist_ok=True)
-        if sc_console._is_symlink_or_reparse(macro_dir) or sc_console._is_symlink_or_reparse(macro_file):
-            sc_console.write_warn("the scode shortcut for cmd was skipped: %s is a symlink or reparse point" % macro_file)
+        if console._is_symlink_or_reparse(macro_dir) or console._is_symlink_or_reparse(macro_file):
+            console.write_warn("the scode shortcut for cmd was skipped: %s is a symlink or reparse point" % macro_file)
             return False, "%s is a symlink or reparse point" % macro_file
 
         lines = []
@@ -314,12 +314,12 @@ def install_scode_alias(shell):
 
         lines.append('scode="%s" "%s" $*' % (sys.executable, sc_paths.SCRIPT_PATH))
 
-        if sc_console._is_symlink_or_reparse(macro_file):
-            sc_console.write_warn("the scode shortcut for cmd was skipped: %s is a symlink or reparse point" % macro_file)
+        if console._is_symlink_or_reparse(macro_file):
+            console.write_warn("the scode shortcut for cmd was skipped: %s is a symlink or reparse point" % macro_file)
             return False, "%s is a symlink or reparse point" % macro_file
         with open(macro_file, "w", encoding=enc, newline="") as handle:
             handle.write("\r\n".join(lines) + "\r\n")
-        sc_console.write_ok("updated the DOSKEY macro: " + macro_file)
+        console.write_ok("updated the DOSKEY macro: " + macro_file)
 
         loader = 'doskey /macrofile="%s"' % macro_file
         try:
@@ -343,13 +343,13 @@ def install_scode_alias(shell):
                 winreg.SetValueEx(key, "AutoRun", 0, winreg.REG_EXPAND_SZ, new)
             finally:
                 winreg.CloseKey(key)
-            sc_console.write_ok("preserved or updated the CMD AutoRun entry")
+            console.write_ok("preserved or updated the CMD AutoRun entry")
         except Exception as exc:
-            sc_console.write_warn("the DOSKEY macro was created, but the CMD AutoRun entry could not be "
+            console.write_warn("the DOSKEY macro was created, but the CMD AutoRun entry could not be "
                        "updated (%s)." % exc)
             return False, "the CMD AutoRun entry could not be updated (%s)" % exc
 
-    sc_console.write_info("open a new shell window to pick up the shortcut")
+    console.write_info("open a new shell window to pick up the shortcut")
     return True, ""
 def _oem_encoding():
     if sc_paths.IS_WINDOWS:
@@ -364,7 +364,7 @@ def _oem_encoding():
         return "mbcs"
     return "utf-8"
 def show_help():
-    sc_console._emit(None, """strata-coder - OpenCode launch and setup utility
+    console._emit(None, """strata-coder - OpenCode launch and setup utility
 
 Usage:
   strata-coder.py [options]      (python strata-coder.py ... on any shell)
@@ -439,13 +439,13 @@ def load_companion(path, module_name, purpose):
     if module_name in _COMPANION_MODS:
         return _COMPANION_MODS[module_name]
 
-    if sc_console._is_symlink_or_reparse(path) or not os.path.isfile(path):
-        sc_console.fail("%s must sit next to strata-coder.py %s." % (os.path.basename(path), purpose),
+    if console._is_symlink_or_reparse(path) or not os.path.isfile(path):
+        console.fail("%s must sit next to strata-coder.py %s." % (os.path.basename(path), purpose),
              "Restore %s next to strata-coder.py and run again." % os.path.basename(path))
 
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
-        sc_console.fail("could not load %s %s." % (os.path.basename(path), purpose),
+        console.fail("could not load %s %s." % (os.path.basename(path), purpose),
              "Restore %s next to strata-coder.py and run again." % os.path.basename(path))
 
     module = importlib.util.module_from_spec(spec)
@@ -538,7 +538,7 @@ def session_hold_gui():
         port = 0
 
     if port:
-        sc_console.write_info("holding the Strata session on port %d" % port)
+        console.write_info("holding the Strata session on port %d" % port)
 
     try:
         try:
@@ -619,12 +619,12 @@ def session_hold_gui():
 
             root.mainloop()
         except Exception as exc:
-            sc_console.write_warn("the hold window failed (%s)" % exc)
+            console.write_warn("the hold window failed (%s)" % exc)
     finally:
-        sc_console.write_step("Closing the session window")
+        console.write_step("Closing the session window")
 
         if sc_sandbox.stop_strata_servers(port) == 0:
-            sc_console.write_skip("no Strata server process was found")
+            console.write_skip("no Strata server process was found")
 def _interactive_available():
     try:
         return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
@@ -763,11 +763,11 @@ def _interactive_choice(header, ordered, default_index, default_value, legend=No
 
     menu = load_setup()
     arrows = "\u2191\u2193" if _encodable("\u2191\u2193") else "up/down"
-    width = sc_console.box_width()
+    width = console.box_width()
     inner = width - 2
     cursor = default_index if (default_index is not None and 0 <= default_index < len(ordered)) else 0
-    footer = sc_console._clean_server_text(menu.PICK_HINT.replace("up/down", arrows))
-    safe_header = sc_console._clean_server_text(header)
+    footer = console._clean_server_text(menu.PICK_HINT.replace("up/down", arrows))
+    safe_header = console._clean_server_text(header)
     result = default_value
     done = False
     drawn = 0
@@ -787,12 +787,12 @@ def _interactive_choice(header, ordered, default_index, default_value, legend=No
                 prefix = ">" + prefix[1:]
 
             indent = " " * len(prefix)
-            safe_label = sc_console._clean_server_text(option.get("label", ""))
-            wrapped = sc_console._wrap(safe_label, inner - len(prefix) - len(star))
-            color = option.get("color") if sc_console.COLOR_ON else None
+            safe_label = console._clean_server_text(option.get("label", ""))
+            wrapped = console._wrap(safe_label, inner - len(prefix) - len(star))
+            color = option.get("color") if console.COLOR_ON else None
 
-            if is_cursor and sc_console.COLOR_ON:
-                color = sc_console.BOLD + (color or sc_console.GREEN)
+            if is_cursor and console.COLOR_ON:
+                color = console.BOLD + (color or console.GREEN)
 
             rows.append((prefix + wrapped[0] + star, color))
 
@@ -802,11 +802,11 @@ def _interactive_choice(header, ordered, default_index, default_value, legend=No
         rows.append(None)
 
         for line in _legend_lines(legend):
-            rows.append((sc_console._clean_server_text(line), sc_console.GRAY if sc_console.COLOR_ON else None))
+            rows.append((console._clean_server_text(line), console.GRAY if console.COLOR_ON else None))
 
-        rows.append((footer, sc_console.GRAY if sc_console.COLOR_ON else None))
+        rows.append((footer, console.GRAY if console.COLOR_ON else None))
 
-        block = "\033[K\n".join(sc_console.build_box(" " + safe_header, rows, width)) + "\033[K\n"
+        block = "\033[K\n".join(console.build_box(" " + safe_header, rows, width)) + "\033[K\n"
 
         if drawn:
             sys.stdout.write("\033[%dA" % drawn)
@@ -849,11 +849,11 @@ def _interactive_choice(header, ordered, default_index, default_value, legend=No
                 cursor = index
         elif key == "enter":
             result = ordered[cursor]["value"]
-            picked_name = sc_console._clean_server_text(ordered[cursor].get("name") or str(result))
-            footer = sc_console._clean_server_text(menu.PICKED_FMT % picked_name)
+            picked_name = console._clean_server_text(ordered[cursor].get("name") or str(result))
+            footer = console._clean_server_text(menu.PICKED_FMT % picked_name)
             done = True
         elif key in ("esc", "intr", "eof"):
-            footer = sc_console._clean_server_text(menu.KEEP_DEFAULT)
+            footer = console._clean_server_text(menu.KEEP_DEFAULT)
             done = True
 
     return result
@@ -871,9 +871,9 @@ def prompt_choice(header, options, default_value, legend=None):
     if _interactive_available():
         return _interactive_choice(header, ordered, default_index, default_value, legend)
 
-    width = sc_console.box_width()
+    width = console.box_width()
     inner = width - 2
-    safe_header = sc_console._clean_server_text(header)
+    safe_header = console._clean_server_text(header)
 
     rows = []
 
@@ -882,12 +882,12 @@ def prompt_choice(header, options, default_value, legend=None):
         star = "   * default" if is_default else ""
         prefix = " %d. " % number
         indent = " " * len(prefix)
-        safe_label = sc_console._clean_server_text(option.get("label", ""))
-        wrapped = sc_console._wrap(safe_label, inner - len(prefix) - len(star))
-        color = option.get("color") if sc_console.COLOR_ON else None
+        safe_label = console._clean_server_text(option.get("label", ""))
+        wrapped = console._wrap(safe_label, inner - len(prefix) - len(star))
+        color = option.get("color") if console.COLOR_ON else None
 
-        if is_default and sc_console.COLOR_ON:
-            color = sc_console.BOLD + (color or sc_console.GREEN)
+        if is_default and console.COLOR_ON:
+            color = console.BOLD + (color or console.GREEN)
 
         rows.append((prefix + wrapped[0] + star, color))
 
@@ -901,14 +901,14 @@ def prompt_choice(header, options, default_value, legend=None):
     rows.append(None)
 
     for line in _legend_lines(legend):
-        rows.append((sc_console._clean_server_text(line), sc_console.GRAY if sc_console.COLOR_ON else None))
+        rows.append((console._clean_server_text(line), console.GRAY if console.COLOR_ON else None))
 
-    rows.append((sc_console._clean_server_text(menu.TEXT_HINT), sc_console.GRAY if sc_console.COLOR_ON else None))
+    rows.append((console._clean_server_text(menu.TEXT_HINT), console.GRAY if console.COLOR_ON else None))
 
     print()
-    print("\n".join(sc_console.build_box(" " + safe_header, rows, width)))
+    print("\n".join(console.build_box(" " + safe_header, rows, width)))
 
-    default_hint = str(default_index + 1) if default_index is not None else sc_console._clean_server_text(default_value)
+    default_hint = str(default_index + 1) if default_index is not None else console._clean_server_text(default_value)
 
     while True:
         try:
@@ -932,7 +932,7 @@ def prompt_choice(header, options, default_value, legend=None):
         if by_name:
             return by_name["value"]
 
-        sc_console.write_warn("Enter a number from 1 through %d, a name such as %s, or leave the field blank."
+        console.write_warn("Enter a number from 1 through %d, a name such as %s, or leave the field blank."
                    % (len(ordered), ordered[0].get("name", ordered[0]["value"])))
 
     return default_value
@@ -942,22 +942,22 @@ def select_ordered_default(options, default_value):
     default_option = next((o for o in options if o["value"] == default_value), None) or options[0]
     return [default_option] + [o for o in options if o["value"] != default_option["value"]]
 def prompt_text(header, default):
-    safe_header = sc_console._clean_server_text(header)
-    safe_default = sc_console._clean_server_text(default)
+    safe_header = console._clean_server_text(header)
+    safe_default = console._clean_server_text(default)
     print()
-    print("\n".join(sc_console.build_box(" " + safe_header, sc_console._default_rows(safe_default))))
+    print("\n".join(console.build_box(" " + safe_header, console._default_rows(safe_default))))
 
     try:
         raw = input(load_setup().PATH_INPUT)
     except (EOFError, KeyboardInterrupt):
         return default
-    return sc_console._clean_server_text(raw).strip()
+    return console._clean_server_text(raw).strip()
 def prompt_port(header, default_port):
-    safe_header = sc_console._clean_server_text(header)
+    safe_header = console._clean_server_text(header)
     while True:
         print()
-        print("\n".join(sc_console.build_box(" " + safe_header,
-                                             sc_console._default_rows(sc_console._clean_server_text(default_port)))))
+        print("\n".join(console.build_box(" " + safe_header,
+                                             console._default_rows(console._clean_server_text(default_port)))))
 
         try:
             answer = input(load_setup().PORT_INPUT).strip()
@@ -972,7 +972,7 @@ def prompt_port(header, default_port):
         if sc_data.PORT_MIN <= number <= sc_data.PORT_MAX:
             return number
 
-        sc_console.write_warn("Enter a port number from %d through %d or leave the field blank."
+        console.write_warn("Enter a port number from %d through %d or leave the field blank."
                    % (sc_data.PORT_MIN, sc_data.PORT_MAX))
 def prompt_yes_no(message, default):
     if _interactive_available():
@@ -981,12 +981,12 @@ def prompt_yes_no(message, default):
 
         return _interactive_choice(message, options, 0 if default else 1, default)
 
-    yes_color = (sc_console.BOLD + sc_console.GREEN) if (default and sc_console.COLOR_ON) else None
-    no_color = (sc_console.BOLD + sc_console.GREEN) if (not default and sc_console.COLOR_ON) else None
-    safe_message = sc_console._clean_server_text(message)
+    yes_color = (console.BOLD + console.GREEN) if (default and console.COLOR_ON) else None
+    no_color = (console.BOLD + console.GREEN) if (not default and console.COLOR_ON) else None
+    safe_message = console._clean_server_text(message)
 
     print()
-    print("\n".join(sc_console.build_box(" " + safe_message, [
+    print("\n".join(console.build_box(" " + safe_message, [
         ("  Y. yes", yes_color),
         ("  n. no", no_color),
     ])))
@@ -1068,9 +1068,9 @@ def prompt_setup_params(spec, state):
         selected = sc_system.pick_best_variant(sc_data.VARIANTS, spec["ram_gb"], vram_mib)
 
     if not selected:
-        sc_console.fail("this PC does not have enough RAM for any configured Strata model variant.")
+        console.fail("this PC does not have enough RAM for any configured Strata model variant.")
 
-    sc_console.write_step(menu.STEP_TEXT)
+    console.write_step(menu.STEP_TEXT)
 
     if not (state["family"] or state["model"]):
         variant_rows = sorted(sc_data.VARIANTS, key=lambda v: -v["quality"])
@@ -1091,7 +1091,7 @@ def prompt_setup_params(spec, state):
                 "name": v["model"],
                 "label": menu.variant_label(v, grade, v is fastest_variant, star, fastest_icon,
                                             present=present, present_icon=present_icon),
-                "color": sc_console.GRADE_COLORS[grade] if sc_console.COLOR_ON else None,
+                "color": console.GRADE_COLORS[grade] if console.COLOR_ON else None,
             })
 
         selected = prompt_choice(menu.QUESTIONS["variant"], variant_options, selected,
@@ -1106,7 +1106,7 @@ def prompt_setup_params(spec, state):
                 break
             candidate_dir, folder_error = validate_folder(answer)
             if folder_error:
-                sc_console.write_warn(folder_error)
+                console.write_warn(folder_error)
                 continue
             selected_data_dir = candidate_dir
             break
@@ -1153,7 +1153,7 @@ def prompt_setup_params(spec, state):
     # re-enabling OpenCode later must not silently drop the Docker/WSL selection
 
     if selected_isolation == "wsl" and not sc_paths.IS_WINDOWS:
-        sc_console.fail("the WSL isolation needs Windows; it runs the container inside Windows Subsystem for Linux.",
+        console.fail("the WSL isolation needs Windows; it runs the container inside Windows Subsystem for Linux.",
              "For the same wall on this system use docker or podman: -Isolation docker or podman")
 
     selected_strata_isolation = default_strata_isolation
@@ -1166,7 +1166,7 @@ def prompt_setup_params(spec, state):
                                                   default_strata_isolation)
 
     if selected_strata_isolation == "wsl" and not sc_paths.IS_WINDOWS:
-        sc_console.fail("the WSL Strata isolation needs Windows; it runs the container inside Windows Subsystem for Linux.",
+        console.fail("the WSL Strata isolation needs Windows; it runs the container inside Windows Subsystem for Linux.",
              "For the same wall on this system use docker or podman: -StrataIsolation docker or podman")
 
     calling_shell = get_calling_shell()
@@ -1190,11 +1190,11 @@ def prompt_setup_params(spec, state):
 
     os.makedirs(sc_paths.APP_DIR, exist_ok=True)
     sc_util.write_text_file(sc_paths.SETUP_PATH, json.dumps(config, indent=2))
-    sc_console.write_ok("setup saved to " + sc_paths.SETUP_PATH)
+    console.write_ok("setup saved to " + sc_paths.SETUP_PATH)
 
     if add_alias:
         alias_ok, alias_reason = install_scode_alias(calling_shell)
         if not alias_ok:
-            sc_console.write_warn("the scode shortcut was not added: %s" % alias_reason)
+            console.write_warn("the scode shortcut was not added: %s" % alias_reason)
 
     return config

@@ -15,7 +15,7 @@ import subprocess
 import time
 import sys
 
-import sc_console
+from localcode_lib import console
 import sc_data
 import sc_paths
 import sc_util
@@ -115,7 +115,7 @@ def get_candidates(family_filter, model_filter):
 
     if not candidates:
         known = ", ".join("%s/%s" % (v["family"], v["model"]) for v in sc_data.VARIANTS)
-        sc_console.fail("no model variant matches -Family '%s' -Model '%s'" % (family_filter, model_filter),
+        console.fail("no model variant matches -Family '%s' -Model '%s'" % (family_filter, model_filter),
              "Choose one of: " + known)
 
     return candidates
@@ -370,7 +370,7 @@ def assert_not_blocked_by_smart_app_control(since_epoch):
     blocked = get_smart_app_control_blocks(since_epoch)
 
     if blocked:
-        sc_console.fail("Windows Smart App Control blocked %s." % ", ".join(blocked), SMART_APP_CONTROL_HINT)
+        console.fail("Windows Smart App Control blocked %s." % ", ".join(blocked), SMART_APP_CONTROL_HINT)
 def _ram_gb():
     if sc_paths.IS_WINDOWS:
 
@@ -1010,7 +1010,7 @@ def find_model_shard(directory, pattern):
 
     return sc_util.find_matching_file(directory, pattern)
 def show_ram_stability(spec, variant, context_tokens, kv_quant, root, tag, data_dir, gguf_dir):
-    sc_console.write_step("Memory stability")
+    console.write_step("Memory stability")
 
     shard_filter = model_shard_filter(variant["model"], True, variant_shard_prefix(variant))
     shard = None
@@ -1047,26 +1047,26 @@ def show_ram_stability(spec, variant, context_tokens, kv_quant, root, tag, data_
         if kv_gb is not None and kv_baseline_gb is not None:
             estimated = max(0.0, round(min_ram_gb + kv_gb - kv_baseline_gb, 1))
 
-    sc_console.write_info("this PC has %s GB RAM; %s needs at least %s GB"
+    console.write_info("this PC has %s GB RAM; %s needs at least %s GB"
                % (ram_gb, variant["model"], variant["min_ram_gb"]))
 
     if kv_gb is not None:
-        sc_console.write_info("the %d-token context at %s KV uses about %s GB of it"
+        console.write_info("the %d-token context at %s KV uses about %s GB of it"
                    % (configured, kv_quant, kv_gb))
     else:
-        sc_console.write_info("the KV cache size could not be measured; the estimate uses the published minimum")
+        console.write_info("the KV cache size could not be measured; the estimate uses the published minimum")
 
     headroom = round(ram_gb - estimated, 1)
 
-    sc_console.write_info("estimated peak use at full context: about %s GB" % estimated)
+    console.write_info("estimated peak use at full context: about %s GB" % estimated)
 
     if headroom >= sc_data.COMFORTABLE_HEADROOM_GB:
-        sc_console.write_ok("headroom of about %s GB: this setup should run comfortably" % headroom)
+        console.write_ok("headroom of about %s GB: this setup should run comfortably" % headroom)
     elif headroom >= sc_data.TIGHT_HEADROOM_GB:
-        sc_console.write_warn("headroom of about %s GB: close other large apps while the server runs" % headroom)
+        console.write_warn("headroom of about %s GB: close other large apps while the server runs" % headroom)
     else:
-        sc_console._emit(sc_console.RED, "    warn  headroom of about %s GB: the server may run out of RAM and crash" % headroom)
-        sc_console._emit(sc_console.RED, "          lower the context, pick q4_0 KV, or choose a smaller variant")
+        console._emit(console.RED, "    warn  headroom of about %s GB: the server may run out of RAM and crash" % headroom)
+        console._emit(console.RED, "          lower the context, pick q4_0 KV, or choose a smaller variant")
 
     if headroom < sc_data.COMFORTABLE_HEADROOM_GB and weights_per_token and weights_per_token > 0 and kv_baseline_gb is not None:
         bytes_per_weight = get_kv_bytes(kv_quant)
@@ -1081,7 +1081,7 @@ def show_ram_stability(spec, variant, context_tokens, kv_quant, root, tag, data_
                 fit_tokens = (fit_tokens // 1024) * 1024
 
                 if fit_tokens > 0:
-                    sc_console.write_info("a context of %d tokens or less keeps about %d GB of headroom"
+                    console.write_info("a context of %d tokens or less keeps about %d GB of headroom"
                                % (fit_tokens, sc_data.COMFORTABLE_HEADROOM_GB))
 def path_is_under(path, parent):
     if not path or not parent or not isinstance(path, str) or not isinstance(parent, str):

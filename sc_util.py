@@ -14,7 +14,7 @@ import zipfile
 import urllib.parse
 import urllib.request
 
-import sc_console
+from localcode_lib import console
 import sc_data
 import sc_paths
 
@@ -23,36 +23,36 @@ def read_json(path):
     if not path:
         return None
     try:
-        if sc_console._is_symlink_or_reparse(path) or not os.path.isfile(path):
+        if console._is_symlink_or_reparse(path) or not os.path.isfile(path):
             return None
         with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
             return json.load(handle)
     except Exception as exc:
-        sc_console.write_warn("could not parse %s (%s); ignoring its contents" % (path, exc))
+        console.write_warn("could not parse %s (%s); ignoring its contents" % (path, exc))
         return None
 def write_text_file(path, text):
-    if sc_console._is_symlink_or_reparse(path):
+    if console._is_symlink_or_reparse(path):
         raise OSError("refusing to write through symlink or reparse point: %s" % path)
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-        if sc_console._is_symlink_or_reparse(parent):
+        if console._is_symlink_or_reparse(parent):
             raise OSError("refusing to write in symlinked directory: %s" % parent)
-    if sc_console._is_symlink_or_reparse(path):
+    if console._is_symlink_or_reparse(path):
         raise OSError("refusing to write through symlink or reparse point: %s" % path)
     with open(path, "w", encoding="utf-8", errors="replace", newline="\n") as handle:
         handle.write(text)
 def update_profile_block(path, begin, end, block, strip_pattern=None):
     """Replace (or add) the marked block in a profile file; True when written,
     False when refused or the write failed (a warning is printed either way)."""
-    if sc_console._is_symlink_or_reparse(path):
-        sc_console.write_warn("refusing to update symlinked profile file: %s" % path)
+    if console._is_symlink_or_reparse(path):
+        console.write_warn("refusing to update symlinked profile file: %s" % path)
         return False
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-        if sc_console._is_symlink_or_reparse(parent):
-            sc_console.write_warn("refusing to update profile in symlinked directory: %s" % parent)
+        if console._is_symlink_or_reparse(parent):
+            console.write_warn("refusing to update profile in symlinked directory: %s" % parent)
             return False
 
     text = ""
@@ -61,7 +61,7 @@ def update_profile_block(path, begin, end, block, strip_pattern=None):
             with open(path, "r", encoding="utf-8", errors="replace") as handle:
                 text = handle.read()
     except OSError as exc:
-        sc_console.write_warn("could not read %s (%s)" % (path, exc))
+        console.write_warn("could not read %s (%s)" % (path, exc))
         return False
 
     pattern = r"(?ms)^[ \t]*" + re.escape(begin) + r".*?^[ \t]*" + re.escape(end) + r"[ \t]*\r?\n?"
@@ -78,7 +78,7 @@ def update_profile_block(path, begin, end, block, strip_pattern=None):
             handle.write(text + block + "\n")
         return True
     except OSError as exc:
-        sc_console.write_warn("could not update %s (%s)" % (path, exc))
+        console.write_warn("could not update %s (%s)" % (path, exc))
         return False
 def get_int_setting(value, fallback):
     try:
@@ -151,7 +151,7 @@ def save_state(changes):
         os.makedirs(sc_paths.APP_DIR, exist_ok=True)
         write_text_file(sc_paths.STATE_PATH, json.dumps(state, indent=2))
     except OSError as exc:
-        sc_console.write_warn("could not save state to %s (%s)" % (sc_paths.STATE_PATH, exc))
+        console.write_warn("could not save state to %s (%s)" % (sc_paths.STATE_PATH, exc))
 def no_window_flags():
     """Windows creationflags that keep a spawned console tool from flashing a
     window. Callers running detached (the setup GUI child has no console) would
@@ -178,7 +178,7 @@ def run_native(exe, args_list, timeout=NATIVE_TIMEOUT):
         )
         return proc.returncode, (proc.stdout or "").splitlines()
     except subprocess.TimeoutExpired:
-        sc_console.write_warn("%s did not finish within %d seconds; giving up on it" % (exe, timeout))
+        console.write_warn("%s did not finish within %d seconds; giving up on it" % (exe, timeout))
         return 124, []
     except Exception:
         return 1, []
@@ -251,12 +251,12 @@ def _verify_sha256(out_file, expected_sha256, url):
 def download_file(url, out_file, expected_sha256=None):
     url = _validate_http_url(url)
     expected_norm = str(expected_sha256).strip().lower() if expected_sha256 else None
-    if sc_console._is_symlink_or_reparse(out_file):
+    if console._is_symlink_or_reparse(out_file):
         raise RuntimeError("refusing to download into symlink or reparse point: %s" % out_file)
     parent = os.path.dirname(out_file)
     if parent:
         os.makedirs(parent, exist_ok=True)
-        if sc_console._is_symlink_or_reparse(parent):
+        if console._is_symlink_or_reparse(parent):
             raise RuntimeError("refusing to download into symlinked directory: %s" % parent)
 
     remote_size = None
@@ -269,18 +269,18 @@ def download_file(url, out_file, expected_sha256=None):
         if expected_norm:
             try:
                 if sha256_of(out_file) == expected_norm:
-                    sc_console.write_info("the file is already fully downloaded")
+                    console.write_info("the file is already fully downloaded")
                     return
             except OSError:
                 pass
 
-            sc_console.write_warn("the existing file does not match the expected sha256; re-downloading")
+            console.write_warn("the existing file does not match the expected sha256; re-downloading")
             _safe_remove(out_file)
         else:
             try:
                 remote_size = http_head_size(url)
                 if remote_size and local_size > 0 and remote_size == local_size:
-                    sc_console.write_info("the file is already fully downloaded")
+                    console.write_info("the file is already fully downloaded")
                     return
             except Exception:
                 pass
@@ -291,11 +291,11 @@ def download_file(url, out_file, expected_sha256=None):
     # on the next run - so the write is serialized with a per-target lock instead.
     lock_path = out_file + ".part.lock"
     try:
-        download_lock = sc_console.lock_file(lock_path)
+        download_lock = console.lock_file(lock_path)
     except OSError:
-        sc_console.write_info("another download is already writing %s; waiting for it to finish"
+        console.write_info("another download is already writing %s; waiting for it to finish"
                               % os.path.basename(out_file))
-        download_lock = sc_console.lock_file_blocking(lock_path)
+        download_lock = console.lock_file_blocking(lock_path)
 
     try:
         # the other run may have finished the download while this one waited on
@@ -313,12 +313,12 @@ def download_file(url, out_file, expected_sha256=None):
                 except OSError:
                     complete = False
             if complete:
-                sc_console.write_info("the file is already fully downloaded")
+                console.write_info("the file is already fully downloaded")
                 return
 
         _download_into_tmp(url, out_file, expected_norm, remote_size)
     finally:
-        sc_console.unlock_file(download_lock)
+        console.unlock_file(download_lock)
 
 
 def _open_download_tmp(path):
@@ -331,7 +331,7 @@ def _open_download_tmp(path):
 
 def _download_into_tmp(url, out_file, expected_norm, remote_size):
     tmp_file = out_file + ".part"
-    if sc_console._is_symlink_or_reparse(tmp_file):
+    if console._is_symlink_or_reparse(tmp_file):
         _safe_remove(tmp_file)
     tmp_size = 0
     if os.path.isfile(tmp_file):
@@ -368,7 +368,7 @@ def _download_into_tmp(url, out_file, expected_norm, remote_size):
 
         if proc.returncode == 0 or (proc.returncode == 22 and http_code[-3:] == "416" and tmp_size > 0):
             if proc.returncode == 22:
-                sc_console.write_info("the server reports the file is already fully downloaded")
+                console.write_info("the server reports the file is already fully downloaded")
             _verify_sha256(tmp_file, expected_norm, url)
             try:
                 final_size = os.path.getsize(tmp_file)
@@ -381,10 +381,10 @@ def _download_into_tmp(url, out_file, expected_norm, remote_size):
             os.replace(tmp_file, out_file)
             return
 
-        sc_console.write_warn("curl failed with exit code %d; retrying with the built-in downloader" % proc.returncode)
+        console.write_warn("curl failed with exit code %d; retrying with the built-in downloader" % proc.returncode)
         _safe_remove(tmp_file)
     else:
-        sc_console.write_warn("curl was not found; the built-in downloader is much slower for large files")
+        console.write_warn("curl was not found; the built-in downloader is much slower for large files")
         _safe_remove(tmp_file)
 
     try:
@@ -468,12 +468,12 @@ def _validate_archive_member_path(destination, member_name):
         raise RuntimeError("unsafe path outside destination in archive: %s" % raw)
     return target
 def extract_archive(archive, destination):
-    if sc_console._is_symlink_or_reparse(destination):
+    if console._is_symlink_or_reparse(destination):
         raise RuntimeError("refusing to extract into symlink or reparse point: %s" % destination)
     os.makedirs(destination, exist_ok=True)
     for current, dirs, files in os.walk(destination, followlinks=False):
         for name in list(dirs) + list(files):
-            if sc_console._is_symlink_or_reparse(os.path.join(current, name)):
+            if console._is_symlink_or_reparse(os.path.join(current, name)):
                 raise RuntimeError("refusing to extract into directory containing symlinks: %s" % destination)
     if archive.lower().endswith(".zip"):
         with zipfile.ZipFile(archive) as zf:
@@ -517,13 +517,13 @@ def get_downloaded_file(url, zip_path, stage, file_filter, expected_sha256=None)
 
     return staged
 def find_matching_file(root, pattern):
-    if not root or sc_console._is_symlink_or_reparse(root):
+    if not root or console._is_symlink_or_reparse(root):
         return None
     for current, _dirs, files in os.walk(root, followlinks=False):
-        _dirs[:] = [d for d in _dirs if not sc_console._is_symlink_or_reparse(os.path.join(current, d))]
+        _dirs[:] = [d for d in _dirs if not console._is_symlink_or_reparse(os.path.join(current, d))]
         for name in files:
             candidate = os.path.join(current, name)
-            if sc_console._is_symlink_or_reparse(candidate):
+            if console._is_symlink_or_reparse(candidate):
                 continue
             if fnmatch.fnmatch(name, pattern) and _is_within_directory(root, candidate):
                 return candidate
@@ -549,7 +549,7 @@ def get_latest_release(repository, timeout=30, quiet=False):
             return json.loads(raw)
     except Exception as exc:
         if not quiet:
-            sc_console.write_warn("could not contact GitHub for %s (%s)" % (repository, exc))
+            console.write_warn("could not contact GitHub for %s (%s)" % (repository, exc))
         return None
 def version_tuple(value):
     return tuple(int(part) for part in re.findall(r"\d+", str(value or "")))
@@ -610,7 +610,7 @@ def self_update_code(tag):
     any other install (a downloaded zip, an offline bundle copy) takes the release
     archive and replaces the top-level .py files."""
     if not is_safe_version(tag):
-        sc_console.write_warn("the strata-coder release tag '%s' is not a usable version "
+        console.write_warn("the strata-coder release tag '%s' is not a usable version "
                               "string; skipping the self update" % tag)
         return False
 
@@ -618,14 +618,14 @@ def self_update_code(tag):
         rc, before = run_native("git", ["-C", sc_paths.SC_DIR, "rev-parse", "HEAD"])
 
         if rc != 0:
-            sc_console.write_warn("could not read the git state of %s; keeping the current "
+            console.write_warn("could not read the git state of %s; keeping the current "
                                   "code" % sc_paths.SC_DIR)
             return False
 
         rc, _pull_out = run_native("git", ["-C", sc_paths.SC_DIR, "pull", "--ff-only"], timeout=900)
 
         if rc != 0:
-            sc_console.write_warn("git pull --ff-only failed in %s (local edits or a diverged "
+            console.write_warn("git pull --ff-only failed in %s (local edits or a diverged "
                                   "clone); keeping the current code" % sc_paths.SC_DIR)
             return False
 
@@ -641,7 +641,7 @@ def self_update_code(tag):
             "https://github.com/%s/archive/refs/tags/%s.zip" % (sc_data.CODER_REPO, tag),
             zip_path, stage, "strata-coder.py")
     except Exception as exc:
-        sc_console.write_warn("could not fetch strata-coder %s (%s); keeping the current "
+        console.write_warn("could not fetch strata-coder %s (%s); keeping the current "
                               "code" % (tag, exc))
         return False
 
@@ -656,14 +656,14 @@ def self_update_code(tag):
     for name in entries:
         src_py = os.path.join(source, name)
         dst_py = os.path.join(sc_paths.SC_DIR, name)
-        if sc_console._is_symlink_or_reparse(src_py) or sc_console._is_symlink_or_reparse(dst_py):
-            sc_console.write_warn("refusing to replace symlinked file %s during self update" % name)
+        if console._is_symlink_or_reparse(src_py) or console._is_symlink_or_reparse(dst_py):
+            console.write_warn("refusing to replace symlinked file %s during self update" % name)
             continue
         try:
             shutil.copy2(src_py, dst_py)
             changed = True
         except OSError as exc:
-            sc_console.write_warn("could not replace %s (%s); the self update is "
+            console.write_warn("could not replace %s (%s); the self update is "
                                   "incomplete" % (name, exc))
 
     shutil.rmtree(stage, ignore_errors=True)
@@ -697,7 +697,7 @@ def install_tool_from_release(repo, release, asset_filter, exe_name, dest_exe, s
         release = get_latest_release(repo)
 
     if not isinstance(release, dict):
-        sc_console.write_warn("could not install %s; %s" % (repo, fail_hint))
+        console.write_warn("could not install %s; %s" % (repo, fail_hint))
         return None
 
     assets = release.get("assets")
@@ -706,14 +706,14 @@ def install_tool_from_release(repo, release, asset_filter, exe_name, dest_exe, s
     asset = next((a for a in assets if isinstance(a, dict) and fnmatch.fnmatch(str(a.get("name") or ""), asset_filter)), None)
 
     if not asset:
-        sc_console.write_warn("%s release %s has no matching x86_64 archive; %s"
+        console.write_warn("%s release %s has no matching x86_64 archive; %s"
                    % (repo, release.get("tag_name", "?"), fail_hint))
         return None
 
     asset_name = os.path.basename(str(asset.get("name") or ""))
     download_url = str(asset.get("browser_download_url") or "")
     if not asset_name or asset_name in (".", "..") or not download_url:
-        sc_console.write_warn("invalid release asset metadata for %s; %s" % (repo, fail_hint))
+        console.write_warn("invalid release asset metadata for %s; %s" % (repo, fail_hint))
         return None
 
     zip_path = os.path.join(sc_paths.DOWNLOAD_DIR, asset_name)
@@ -725,16 +725,16 @@ def install_tool_from_release(repo, release, asset_filter, exe_name, dest_exe, s
         staged_exe = get_downloaded_file(download_url, zip_path, stage, exe_name,
                                          asset_digest_sha256(asset))
     except Exception as exc:
-        sc_console.write_warn("could not prepare %s (%s); %s" % (repo, exc, fail_hint))
+        console.write_warn("could not prepare %s (%s); %s" % (repo, exc, fail_hint))
         return None
 
     try:
         dest_dir = os.path.dirname(dest_exe)
         if dest_dir:
             os.makedirs(dest_dir, exist_ok=True)
-            if sc_console._is_symlink_or_reparse(dest_dir):
+            if console._is_symlink_or_reparse(dest_dir):
                 raise OSError("refusing to install into symlinked directory: %s" % dest_dir)
-        if sc_console._is_symlink_or_reparse(dest_exe):
+        if console._is_symlink_or_reparse(dest_exe):
             raise OSError("refusing to overwrite symlink or reparse point: %s" % dest_exe)
         try:
             os.replace(staged_exe, dest_exe)
@@ -748,7 +748,7 @@ def install_tool_from_release(repo, release, asset_filter, exe_name, dest_exe, s
     except OSError as exc:
         shutil.rmtree(stage, ignore_errors=True)
         _safe_remove(zip_path)
-        sc_console.write_warn("could not install %s to %s (%s); %s" % (repo, dest_exe, exc, fail_hint))
+        console.write_warn("could not install %s to %s (%s); %s" % (repo, dest_exe, exc, fail_hint))
         return None
 
     shutil.rmtree(stage, ignore_errors=True)
@@ -756,8 +756,8 @@ def install_tool_from_release(repo, release, asset_filter, exe_name, dest_exe, s
 
     return release
 def show_log_tail(path, lines=25):
-    if path and not sc_console._is_symlink_or_reparse(path) and os.path.isfile(path):
-        sc_console._emit(sc_console.DARKGRAY, "    --- last %d lines of %s ---" % (lines, path))
+    if path and not console._is_symlink_or_reparse(path) and os.path.isfile(path):
+        console._emit(console.DARKGRAY, "    --- last %d lines of %s ---" % (lines, path))
         try:
             with open(path, "rb") as handle:
                 try:
@@ -769,6 +769,6 @@ def show_log_tail(path, lines=25):
                 raw = handle.read(65536).decode("utf-8", errors="replace")
             content = raw.splitlines()
             for line in content[-lines:]:
-                sc_console._emit(None, "    | " + sc_console._clean_server_text(line))
+                console._emit(None, "    | " + console._clean_server_text(line))
         except Exception:
             pass

@@ -11,7 +11,7 @@ import time
 import urllib
 import urllib.error
 import urllib.request
-import sc_console
+from localcode_lib import console
 import sc_data
 import sc_paths
 import sc_util
@@ -127,7 +127,7 @@ def save_api_key(api_key):
         if not IS_WINDOWS:
             os.chmod(sc_paths.API_KEY_PATH, 0o600)
         elif not protect_private_file(sc_paths.API_KEY_PATH):
-            sc_console.write_warn("could not restrict the API key file's permissions; other "
+            console.write_warn("could not restrict the API key file's permissions; other "
                                   "accounts on this machine may be able to read it "
                                   "(%s)" % sc_paths.API_KEY_PATH)
         with open(sc_paths.API_KEY_PATH, "w", encoding="ascii") as handle:
@@ -419,7 +419,7 @@ def wait_strata_ready(process, server_port, check_alive=None):
         if now - last_beat >= 30:
             last_beat = now
             elapsed = int(now - started)
-            sc_console.write_info("still loading the model - %d:%02d elapsed "
+            console.write_info("still loading the model - %d:%02d elapsed "
                                   "(large models can take several minutes)"
                                   % (elapsed // 60, elapsed % 60))
 

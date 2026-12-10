@@ -13,7 +13,7 @@ import sys
 if sys.platform == "win32":
     import winreg
     import msvcrt
-import sc_console
+from localcode_lib import console
 import sc_data
 import sc_paths
 import sc_sandbox
@@ -26,7 +26,7 @@ _SAFE_UNQUOTED_ARG_RE = re.compile(r"[A-Za-z0-9._:/=-]+\Z")
 
 def _clean_process_line(line):
     cleaned = _ANSI_ESCAPE_RE.sub("", str(line or "").rstrip("\r\n"))
-    return sc_console._console_safe(cleaned)
+    return console._console_safe(cleaned)
 
 
 def _terminate_process_tree(process):
@@ -84,7 +84,7 @@ def install_ripgrep(release):
     if tag_name and sc_util.is_safe_version(tag_name):
         sc_util.save_state({"RipgrepVersion": tag_name})
 
-    sc_console.write_ok("ripgrep %s is ready at %s" % (tag_name or "unknown", sc_paths.RG_EXE))
+    console.write_ok("ripgrep %s is ready at %s" % (tag_name or "unknown", sc_paths.RG_EXE))
 
     return True
 
@@ -194,7 +194,7 @@ def get_strata_version(root, state):
 
 def install_strata_code(version):
     if not sc_util.is_safe_version(version):
-        sc_console.fail("the Strata release tag '%s' is not a usable version string." % version,
+        console.fail("the Strata release tag '%s' is not a usable version string." % version,
              "Report this to the Strata maintainer; refusing to unpack it.")
 
     destination = os.path.join(sc_paths.APP_DIR, "strata-%s" % version)
@@ -210,7 +210,7 @@ def install_strata_code(version):
             "https://github.com/%s/archive/refs/tags/%s.zip" % (sc_data.STRATA_REPO, version),
             zip_path)
     except Exception as exc:
-        sc_console.fail("could not download Strata %s (%s)" % (version, exc),
+        console.fail("could not download Strata %s (%s)" % (version, exc),
              "Check network access and run the script again.")
 
     shutil.rmtree(sc_paths.UNPACK_DIR, ignore_errors=True)
@@ -221,7 +221,7 @@ def install_strata_code(version):
         shutil.rmtree(sc_paths.UNPACK_DIR, ignore_errors=True)
         if os.path.isfile(zip_path):
             os.remove(zip_path)
-        sc_console.fail("the Strata archive is damaged (%s); it was removed." % exc,
+        console.fail("the Strata archive is damaged (%s); it was removed." % exc,
              "Run the script again to download a fresh copy.")
 
     inner = None
@@ -244,7 +244,7 @@ def install_strata_code(version):
         shutil.rmtree(sc_paths.UNPACK_DIR, ignore_errors=True)
         if os.path.isfile(zip_path):
             os.remove(zip_path)
-        sc_console.fail("the Strata %s archive does not contain expected setup files." % version,
+        console.fail("the Strata %s archive does not contain expected setup files." % version,
              "Run the script again. If it repeats, verify the Strata release.")
 
     try:
@@ -252,7 +252,7 @@ def install_strata_code(version):
         shutil.move(inner, destination)
     except Exception as exc:
         shutil.rmtree(sc_paths.UNPACK_DIR, ignore_errors=True)
-        sc_console.fail("could not move Strata %s into %s (%s)." % (version, destination, exc),
+        console.fail("could not move Strata %s into %s (%s)." % (version, destination, exc),
              "Close any running Strata processes and run the script again.")
 
     shutil.rmtree(sc_paths.UNPACK_DIR, ignore_errors=True)
@@ -269,12 +269,12 @@ def invoke_strata_setup(root, arguments):
     sc_system.prune_broken_strata_components(root)
     script = strata_setup_script(root)
     if not script or not os.path.isfile(script):
-        sc_console.write_warn("Strata setup script was not found: %s" % (script or root))
+        console.write_warn("Strata setup script was not found: %s" % (script or root))
         return 1
 
     script_dir = os.path.dirname(script) or root
     if not script_dir or not os.path.isdir(script_dir):
-        sc_console.write_warn("Strata setup directory does not exist: %s" % script_dir)
+        console.write_warn("Strata setup directory does not exist: %s" % script_dir)
         return 1
 
     # the offline dead proxy must not block the engine and model downloads;
@@ -285,7 +285,7 @@ def invoke_strata_setup(root, arguments):
     for item in [script] + list(arguments or []):
         text = str(item)
         if any(ch in text for ch in ('"', "\r", "\n", "\x00")):
-            sc_console.write_warn("refusing to pass unsafe character in setup argument")
+            console.write_warn("refusing to pass unsafe character in setup argument")
             return 1
         str_args.append(text)
 
@@ -320,7 +320,7 @@ def invoke_strata_setup(root, arguments):
             **popen_kwargs
         )
     except OSError as exc:
-        sc_console.write_warn("could not start Strata setup (%s)" % exc)
+        console.write_warn("could not start Strata setup (%s)" % exc)
         return 1
 
     last_progress = 0.0
@@ -371,7 +371,7 @@ def invoke_strata_setup(root, arguments):
                 if re.search(r"has to be compiled|Install them now\?|Windows will ask for permission", line):
                     _terminate_process_tree(process)
 
-                    sc_console.fail("Strata has no ready-made engine for this GPU and is requesting build tools "
+                    console.fail("Strata has no ready-made engine for this GPU and is requesting build tools "
                          "that require administrator rights.",
                          "On a system where you have administrator rights, run %s manually."
                          % script)
@@ -383,20 +383,20 @@ def invoke_strata_setup(root, arguments):
                     last_progress = now
 
                 if line.strip():
-                    sc_console._emit(None, "    | " + line)
+                    console._emit(None, "    | " + line)
 
             # silence watchdog: heartbeat while quiet, give up on a wedged process
             if now - last_output >= SETUP_HEARTBEAT_EVERY:
                 if now - last_output >= SETUP_NO_OUTPUT_GIVEUP and process.poll() is None:
                     stalled = True
-                    sc_console.write_warn("Strata setup produced no output for %d minutes; "
+                    console.write_warn("Strata setup produced no output for %d minutes; "
                           "it looks wedged, so the run is being stopped"
                           % int((now - last_output) // 60))
                     _terminate_process_tree(process)
                     break
                 if now - last_beat >= SETUP_HEARTBEAT_EVERY:
                     last_beat = now
-                    sc_console.write_info("Strata setup is still working (no output for %d seconds; "
+                    console.write_info("Strata setup is still working (no output for %d seconds; "
                           "large engine or model downloads can be quiet for a while)"
                           % int(now - last_output))
 
@@ -410,7 +410,7 @@ def invoke_strata_setup(root, arguments):
                 continue
             line = _clean_process_line(raw_line)
             if line.strip():
-                sc_console._emit(None, "    | " + line)
+                console._emit(None, "    | " + line)
 
         try:
             process.wait(timeout=30)
@@ -495,7 +495,7 @@ def invoke_model_tuning(root, config_path, mode):
             env=env,
             **popen_kwargs)
     except OSError as exc:
-        sc_console.write_warn("could not start Strata model tuning (%s)" % exc)
+        console.write_warn("could not start Strata model tuning (%s)" % exc)
         return False
 
     try:
@@ -503,7 +503,7 @@ def invoke_model_tuning(root, config_path, mode):
             line = _clean_process_line(raw_line)
 
             if line.strip():
-                sc_console._emit(None, "    | " + line)
+                console._emit(None, "    | " + line)
 
         process.wait()
     finally:
@@ -521,7 +521,7 @@ def invoke_model_setup(root, variant, directory, server_port, context_tokens, kv
     try:
         os.makedirs(directory, exist_ok=True)
     except OSError as exc:
-        sc_console.write_warn("could not create model folder %s (%s)" % (directory, exc))
+        console.write_warn("could not create model folder %s (%s)" % (directory, exc))
         return 1, False
 
     exit_code = invoke_strata_setup(
@@ -531,6 +531,6 @@ def invoke_model_setup(root, variant, directory, server_port, context_tokens, kv
 
     if tune and configured:
         if not invoke_model_tuning(root, os.path.join(root, "strata-%s.json" % tag), tune):
-            sc_console.write_warn("the tuning did not finish; the model runs with its standard settings")
+            console.write_warn("the tuning did not finish; the model runs with its standard settings")
 
     return exit_code, configured

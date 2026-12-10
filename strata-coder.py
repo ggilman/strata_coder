@@ -359,8 +359,8 @@ from sc_data import (  # noqa: E402  (constants moved in the split; re-exported)
 )
 
 
-import sc_console  # noqa: E402  (its helpers are re-exported below for setup.py/status.py)
-from sc_console import (  # noqa: E402
+from localcode_lib import console  # noqa: E402  (its helpers are re-exported below for setup.py/status.py)
+from localcode_lib.console import (  # noqa: E402
     COLOR_ON, RESET, CYAN, GREEN, GRAY, YELLOW, RED, DARKGRAY, BOLD,
     GRADE_COLORS,
     _enable_virt_terminal, _console_safe, _clean_server_text, sanitize_text, _emit,
@@ -602,13 +602,13 @@ def _model_shard_paths(variant, data_dir):
 
     for root_dir, dir_names, file_names in os.walk(data_dir):
         dir_names[:] = [d for d in dir_names
-                        if not sc_console._is_symlink_or_reparse(os.path.join(root_dir, d))]
+                        if not console._is_symlink_or_reparse(os.path.join(root_dir, d))]
 
         for name in file_names:
             if fnmatch.fnmatch(name, pattern):
                 path = os.path.join(root_dir, name)
 
-                if os.path.isfile(path) and not sc_console._is_symlink_or_reparse(path):
+                if os.path.isfile(path) and not console._is_symlink_or_reparse(path):
                     found.append(path)
 
     return sorted(found)
@@ -753,7 +753,7 @@ def write_incident_bundle(reason):
 
             lines.append("")
 
-        transcript = getattr(sc_console, "TRANSCRIPT_PATH", None)
+        transcript = getattr(console, "TRANSCRIPT_PATH", None)
 
         if transcript:
             lines.append("run log: %s" % transcript)
@@ -1206,9 +1206,9 @@ def _phase_server(run):
 
         os.makedirs(LOG_DIR, exist_ok=True)
         prev_server_log = os.path.join(LOG_DIR, "server.prev.log")
-        if (sc_console._is_symlink_or_reparse(LOG_DIR)
-                or sc_console._is_symlink_or_reparse(server_log)
-                or sc_console._is_symlink_or_reparse(prev_server_log)):
+        if (console._is_symlink_or_reparse(LOG_DIR)
+                or console._is_symlink_or_reparse(server_log)
+                or console._is_symlink_or_reparse(prev_server_log)):
             fail("refusing to write server log through a symlink or reparse point in %s" % LOG_DIR)
 
         if os.path.isfile(server_log):
@@ -1515,12 +1515,12 @@ def _phase_opencode_install(run):
                  "Run the script again to download a fresh copy.")
 
         os.makedirs(OPENCODE_DIR, exist_ok=True)
-        if sc_console._is_symlink_or_reparse(OPENCODE_DIR) or sc_console._is_symlink_or_reparse(OPENCODE_EXE):
+        if console._is_symlink_or_reparse(OPENCODE_DIR) or console._is_symlink_or_reparse(OPENCODE_EXE):
             shutil.rmtree(stage, ignore_errors=True)
             fail("refusing to install opencode into a symlink or reparse point: %s" % OPENCODE_EXE)
 
         old_exe = OPENCODE_EXE + ".old"
-        if sc_console._is_symlink_or_reparse(old_exe):
+        if console._is_symlink_or_reparse(old_exe):
             try:
                 os.remove(old_exe)
             except OSError:
@@ -2120,10 +2120,10 @@ def _phase_lock(run):
         os.makedirs(APP_DIR, exist_ok=True)
 
         try:
-            sc_console.SETUP_LOCK = sc_console.lock_file(lock_path)
+            console.SETUP_LOCK = console.lock_file(lock_path)
         except OSError:
             write_step("Another strata-coder setup is running; waiting for it to finish")
-            sc_console.SETUP_LOCK = sc_console.lock_file_blocking(lock_path)
+            console.SETUP_LOCK = console.lock_file_blocking(lock_path)
 
 
 def _phase_select_variant(run):
@@ -2447,7 +2447,7 @@ def main():
                 except OSError:
                     pass
 
-            sc_console.open_transcript(os.path.join(
+            console.open_transcript(os.path.join(
                 LOG_DIR, "run-%s.log" % time.strftime("%Y%m%d-%H%M%S")))
         except Exception as exc:
             write_warn("run logging is off: could not create the log (%s)" % exc)

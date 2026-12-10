@@ -9,7 +9,7 @@ import subprocess
 import time
 import zipfile
 import sc_cli
-import sc_console
+from localcode_lib import console
 import sc_data
 import sc_install
 import sc_paths
@@ -33,7 +33,7 @@ def _sanitize_log_text(text):
         text = str(text or "")
     # the shared control-character filter first, then the printable-ASCII mapping
     # this log format requires
-    cleaned = sc_console.sanitize_text(text)
+    cleaned = console.sanitize_text(text)
     return "".join(ch if (ch == " " or (33 <= ord(ch) <= 126)) else " " for ch in cleaned).strip()
 
 
@@ -46,7 +46,7 @@ def _same_or_under(path, parent):
 def stage_release_asset(repo, asset_name, exe_name, stage_name):
     """Download a release asset and stage its executable (kept out of the installs)."""
     if not _is_safe_single_name(stage_name):
-        sc_console.write_warn("could not stage %s: invalid stage directory name" % exe_name)
+        console.write_warn("could not stage %s: invalid stage directory name" % exe_name)
         return None
 
     release = sc_util.get_latest_release(repo)
@@ -59,23 +59,23 @@ def stage_release_asset(repo, asset_name, exe_name, stage_name):
         None)
 
     if not asset:
-        sc_console.write_warn("could not stage %s: %s release has no %s" % (exe_name, repo, asset_name))
+        console.write_warn("could not stage %s: %s release has no %s" % (exe_name, repo, asset_name))
         return None
 
     safe_asset_name = os.path.basename(str(asset.get("name") or ""))
     if not _is_safe_single_name(safe_asset_name):
-        sc_console.write_warn("could not stage %s: unsafe release asset name" % exe_name)
+        console.write_warn("could not stage %s: unsafe release asset name" % exe_name)
         return None
 
     download_url = asset.get("browser_download_url")
     if not isinstance(download_url, str) or not download_url.startswith("https://"):
-        sc_console.write_warn("could not stage %s: release asset has no valid HTTPS download URL" % exe_name)
+        console.write_warn("could not stage %s: release asset has no valid HTTPS download URL" % exe_name)
         return None
 
     stage = os.path.join(sc_paths.APP_DIR, stage_name)
     zip_path = os.path.join(sc_paths.DOWNLOAD_DIR, safe_asset_name)
     if not sc_system.path_is_under(stage, sc_paths.APP_DIR) or not sc_system.path_is_under(zip_path, sc_paths.DOWNLOAD_DIR):
-        sc_console.write_warn("could not stage %s: staging path is outside allowed directory" % exe_name)
+        console.write_warn("could not stage %s: staging path is outside allowed directory" % exe_name)
         return None
 
     os.makedirs(sc_paths.DOWNLOAD_DIR, exist_ok=True)
@@ -84,7 +84,7 @@ def stage_release_asset(repo, asset_name, exe_name, stage_name):
         staged = sc_util.get_downloaded_file(download_url, zip_path, stage, exe_name,
                                      sc_util.asset_digest_sha256(asset))
     except Exception as exc:
-        sc_console.write_warn("could not stage %s (%s)" % (exe_name, exc))
+        console.write_warn("could not stage %s (%s)" % (exe_name, exc))
         staged = None
     finally:
         if os.path.isfile(zip_path) or os.path.islink(zip_path):
@@ -122,7 +122,7 @@ def ask_offline_selection(dest_arg):
 
     return {"dest": dest, "items": items, "models": models}
 def make_offline_bundle(state):
-    sc_console.write_step("Offline installer bundle")
+    console.write_step("Offline installer bundle")
 
     if not state["no_gui"] and not os.environ.get(OFFLINE_SELECTION_ENV):
         if sc_cli.is_available():
@@ -133,11 +133,11 @@ def make_offline_bundle(state):
 
             sc_cli.spawn_detached_gui(sc_paths.MENU_PATH, {OFFLINE_GUI_CHILD_ENV: json.dumps({"prefill": prefill})})
 
-            sc_console.write_step("Bundle window opened in the background - this command finished; press OK in the window "
+            console.write_step("Bundle window opened in the background - this command finished; press OK in the window "
                        "and the bundle builds in its own console window")
             return
 
-        sc_console.write_warn("no display available - the console bundle menu runs instead")
+        console.write_warn("no display available - the console bundle menu runs instead")
 
     selection = None
 
@@ -146,10 +146,10 @@ def make_offline_bundle(state):
             selection = json.loads(os.environ[OFFLINE_SELECTION_ENV])
             if not isinstance(selection, dict):
                 selection = None
-                sc_console.write_warn("the bundle selection was unreadable; the console menu will ask instead")
+                console.write_warn("the bundle selection was unreadable; the console menu will ask instead")
         except (ValueError, TypeError):
             selection = None
-            sc_console.write_warn("the bundle selection was unreadable; the console menu will ask instead")
+            console.write_warn("the bundle selection was unreadable; the console menu will ask instead")
 
     if not selection:
         selection = ask_offline_selection(state["dest"])
@@ -219,7 +219,7 @@ def _copy_model_folder(src, target, label):
             shutil.copy2(full, dest_file)
         except OSError as exc:
             if os.path.islink(full):
-                sc_console.write_warn("  skipped the symlink %s (its target is not readable)" % rel)
+                console.write_warn("  skipped the symlink %s (its target is not readable)" % rel)
                 done_files += 1
                 continue
             raise RuntimeError("could not copy %s (%s)" % (rel, exc))
@@ -234,7 +234,7 @@ def _copy_model_folder(src, target, label):
         if now - last_beat >= 0.5:
             last_beat = now
             pct = (done_bytes * 100.0 / total_bytes) if total_bytes else 0.0
-            sc_console.write_info("  %s: %d%% copied (%.1f/%.1f GB, %d/%d files)"
+            console.write_info("  %s: %d%% copied (%.1f/%.1f GB, %d/%d files)"
                                   % (label, min(100, int(pct)),
                                      done_bytes / (1024.0 ** 3), total_bytes / (1024.0 ** 3),
                                      done_files, len(files)))
@@ -253,15 +253,15 @@ def build_offline_bundle(selection):
 
     for forbidden_dir in (sc_paths.APP_DIR, sc_paths.SANDBOX_DIR, scripts_dir):
         if _same_or_under(dest, forbidden_dir) or _same_or_under(forbidden_dir, dest):
-            sc_console.fail("the bundle folder cannot overlap with an application or script folder: %s" % dest)
+            console.fail("the bundle folder cannot overlap with an application or script folder: %s" % dest)
 
     try:
         os.makedirs(dest, exist_ok=True)
     except OSError as exc:
-        sc_console.fail("the bundle folder cannot be created: %s (%s)" % (dest, exc.strerror or exc))
+        console.fail("the bundle folder cannot be created: %s (%s)" % (dest, exc.strerror or exc))
 
     if os.path.isfile(os.path.join(dest, BUNDLE_ZIP_NAME)):
-        sc_console.write_info("the previous bundle zip at %s will be replaced" % dest)
+        console.write_info("the previous bundle zip at %s will be replaced" % dest)
 
     raw_items = selection.get("items")
     items = raw_items if isinstance(raw_items, dict) else {}
@@ -286,17 +286,17 @@ def build_offline_bundle(selection):
             if roots:
                 strata_source = roots[0]
             else:
-                sc_console.write_step("Strata is not on this PC - installing it now so the bundle can carry it")
+                console.write_step("Strata is not on this PC - installing it now so the bundle can carry it")
                 strata_source = sc_install.install_strata_code(sc_data.PINNED_STRATA)
 
             if strata_source:
                 if _same_or_under(dest, strata_source) or _same_or_under(strata_source, dest):
-                    sc_console.fail("the bundle folder cannot overlap with the Strata install folder: %s" % dest)
+                    console.fail("the bundle folder cannot overlap with the Strata install folder: %s" % dest)
 
                 comp_dir = sc_system.strata_components_dir()
                 if comp_dir and os.path.isdir(comp_dir):
                     if _same_or_under(dest, comp_dir) or _same_or_under(comp_dir, dest):
-                        sc_console.fail("the bundle folder cannot overlap with the Strata components folder: %s" % dest)
+                        console.fail("the bundle folder cannot overlap with the Strata components folder: %s" % dest)
                 sc_system.prune_broken_strata_components(strata_source)
                 engine_names = (
                     ("strata.exe", "strata-q4-lite.exe", "strata-inkling.exe", "strata-hy4.exe", "strata-ling32.exe")
@@ -311,11 +311,11 @@ def build_offline_bundle(selection):
                 )
 
                 if not engine_present:
-                    sc_console.write_warn("the copied Strata install has no engine file on this PC - the bundle "
+                    console.write_warn("the copied Strata install has no engine file on this PC - the bundle "
                                "cannot serve models until a networked -Setup re-creates the engine")
         else:
-            sc_console.write_warn("Strata unchecked: the offline machine gets no server at all")
-            sc_console.write_skip("Strata not packed")
+            console.write_warn("Strata unchecked: the offline machine gets no server at all")
+            console.write_skip("Strata not packed")
 
         # OpenCode
         opencode_source = None
@@ -325,7 +325,7 @@ def build_offline_bundle(selection):
             if os.path.isfile(sc_paths.OPENCODE_EXE):
                 opencode_source = sc_paths.OPENCODE_EXE
             else:
-                sc_console.write_step("OpenCode is not on this PC - downloading the baseline build for the bundle")
+                console.write_step("OpenCode is not on this PC - downloading the baseline build for the bundle")
                 opencode_source = stage_release_asset(
                     "anomalyco/opencode",
                     "opencode-windows-x64-baseline.zip" if sc_paths.IS_WINDOWS else "opencode-linux-x64-baseline.tar.gz",
@@ -339,7 +339,7 @@ def build_offline_bundle(selection):
                 if isinstance(rel, dict) and rel.get("tag_name"):
                     opencode_version = str(rel["tag_name"])
         else:
-            sc_console.write_skip("OpenCode unchecked: the offline machine runs Strata only "
+            console.write_skip("OpenCode unchecked: the offline machine runs Strata only "
                        "(normal Start OpenCode off behavior)")
 
         # ripgrep
@@ -350,7 +350,7 @@ def build_offline_bundle(selection):
             if os.path.isfile(sc_paths.RG_EXE):
                 rg_source = sc_paths.RG_EXE
             else:
-                sc_console.write_step("ripgrep is not on this PC - downloading it for the bundle")
+                console.write_step("ripgrep is not on this PC - downloading it for the bundle")
                 rg_source = stage_release_asset("BurntSushi/ripgrep", sc_paths.RG_ASSET_FILTER,
                                                 "rg.exe" if sc_paths.IS_WINDOWS else "rg", "ripgrep-unpack")
 
@@ -362,7 +362,7 @@ def build_offline_bundle(selection):
                 if isinstance(rel, dict) and rel.get("tag_name"):
                     rg_version = str(rel["tag_name"])
         else:
-            sc_console.write_skip("ripgrep unchecked: OpenCode search on the offline machine will be slower")
+            console.write_skip("ripgrep unchecked: OpenCode search on the offline machine will be slower")
 
         # Container & WSL assets (Linux Strata engine, Linux OpenCode + ripgrep binaries, Docker/Podman image tarballs)
         pack_containers = bool(items.get("containers", True))
@@ -374,7 +374,7 @@ def build_offline_bundle(selection):
             strata_ver = state_json.get("StrataVersion") or sc_data.PINNED_STRATA
 
         if pack_containers:
-            sc_console.write_step("Preparing container & WSL assets for the offline bundle")
+            console.write_step("Preparing container & WSL assets for the offline bundle")
 
             if strata_source:
                 if sc_paths.IS_WINDOWS:
@@ -382,10 +382,10 @@ def build_offline_bundle(selection):
                         linux_dir = sc_sandbox.ensure_linux_strata_engine(strata_source)
                         linux_engine_present = bool(linux_dir and os.path.isfile(os.path.join(linux_dir, "strata")))
                     except SystemExit:
-                        sc_console.write_warn("could not fetch the Linux Strata engine; container isolation on an offline "
+                        console.write_warn("could not fetch the Linux Strata engine; container isolation on an offline "
                                    "Windows PC will not have a Linux engine binary")
                     except Exception as exc:
-                        sc_console.write_warn("could not fetch the Linux Strata engine (%s)" % exc)
+                        console.write_warn("could not fetch the Linux Strata engine (%s)" % exc)
                 else:
                     linux_engine_present = bool(sc_sandbox.find_linux_strata_engine_dir(strata_source))
 
@@ -398,11 +398,11 @@ def build_offline_bundle(selection):
                 os.makedirs(strata_build_dir, exist_ok=True)
                 sc_util.write_text_file(os.path.join(strata_build_dir, "Dockerfile"), sc_data.STRATA_SANDBOX_DOCKERFILE)
                 sandbox_staged = True
-                sc_console.write_ok("staged Linux OpenCode, ripgrep and Dockerfiles in %s" % sc_paths.SANDBOX_DIR)
+                console.write_ok("staged Linux OpenCode, ripgrep and Dockerfiles in %s" % sc_paths.SANDBOX_DIR)
             except SystemExit:
-                sc_console.write_warn("could not stage the Linux OpenCode/ripgrep sandbox binaries")
+                console.write_warn("could not stage the Linux OpenCode/ripgrep sandbox binaries")
             except Exception as exc:
-                sc_console.write_warn("could not stage the Linux OpenCode/ripgrep sandbox binaries (%s)" % exc)
+                console.write_warn("could not stage the Linux OpenCode/ripgrep sandbox binaries (%s)" % exc)
 
             active_backend = None
             active_tool = None
@@ -431,24 +431,24 @@ def build_offline_bundle(selection):
                         oc_tag = sc_sandbox.ensure_sandbox_image(active_backend, active_tool, False)
                         images_to_export.append(("opencode-sandbox.tar", oc_tag))
                     except SystemExit:
-                        sc_console.write_warn("could not build OpenCode sandbox image (%s) for the offline bundle"
+                        console.write_warn("could not build OpenCode sandbox image (%s) for the offline bundle"
                                    % sc_sandbox.sandbox_image_tag(opencode_version))
                     except Exception as exc:
-                        sc_console.write_warn("could not build OpenCode sandbox image (%s)" % exc)
+                        console.write_warn("could not build OpenCode sandbox image (%s)" % exc)
 
                 if strata_source:
                     try:
                         st_tag = sc_sandbox.ensure_strata_sandbox_image(active_backend, active_tool, strata_ver)
                         images_to_export.append(("strata-sandbox.tar", st_tag))
                     except SystemExit:
-                        sc_console.write_warn("could not build Strata sandbox image (%s) for the offline bundle"
+                        console.write_warn("could not build Strata sandbox image (%s) for the offline bundle"
                                    % sc_sandbox.strata_sandbox_image_tag(strata_ver))
                     except Exception as exc:
-                        sc_console.write_warn("could not build Strata sandbox image (%s)" % exc)
+                        console.write_warn("could not build Strata sandbox image (%s)" % exc)
 
                 rc, _lines = sc_util.run_native(active_tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
                 if rc != 0:
-                    sc_console.write_info("pulling %s for the offline bundle" % sc_data.SANDBOX_RELAY_IMAGE)
+                    console.write_info("pulling %s for the offline bundle" % sc_data.SANDBOX_RELAY_IMAGE)
                     # small image, but a slow registry should not be cut off by the
                     # 600 s run_native default either
                     sc_util.run_native(active_tool, ["pull", sc_data.SANDBOX_RELAY_IMAGE], timeout=1800)
@@ -456,11 +456,11 @@ def build_offline_bundle(selection):
                 if rc == 0:
                     images_to_export.append(("sandbox-relay.tar", sc_data.SANDBOX_RELAY_IMAGE))
                 else:
-                    sc_console.write_warn("could not pull %s for the offline bundle" % sc_data.SANDBOX_RELAY_IMAGE)
+                    console.write_warn("could not pull %s for the offline bundle" % sc_data.SANDBOX_RELAY_IMAGE)
 
                 for tar_name, img_tag in images_to_export:
                     tar_path = os.path.join(images_stage_dir, tar_name)
-                    sc_console.write_info("exporting container image %s -> %s" % (img_tag, tar_name))
+                    console.write_info("exporting container image %s -> %s" % (img_tag, tar_name))
                     try:
                         proc = subprocess.run([active_tool, "save", "-o", tar_path, img_tag],
                                               capture_output=True, text=True, errors="replace", timeout=600)
@@ -470,7 +470,7 @@ def build_offline_bundle(selection):
                                 os.remove(tar_path)
                             except OSError:
                                 pass
-                        sc_console.write_warn("could not export container image %s (%s)"
+                        console.write_warn("could not export container image %s (%s)"
                                    % (img_tag, _sanitize_log_text(exc) or "save failed"))
                         continue
 
@@ -487,13 +487,13 @@ def build_offline_bundle(selection):
                                 pass
                         raw_lines = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip().splitlines()[-2:]
                         detail = [_sanitize_log_text(line) for line in raw_lines if _sanitize_log_text(line)]
-                        sc_console.write_warn("could not export container image %s (%s)"
+                        console.write_warn("could not export container image %s (%s)"
                                    % (img_tag, " | ".join(detail) if detail else "save failed"))
             else:
-                sc_console.write_info("neither Docker nor Podman is running on this PC - Linux binaries and Dockerfiles "
+                console.write_info("neither Docker nor Podman is running on this PC - Linux binaries and Dockerfiles "
                            "are packed, but pre-built container image tarballs could not be exported")
         else:
-            sc_console.write_skip("Container & WSL assets unchecked: Linux engine, Linux binaries and container images not packed")
+            console.write_skip("Container & WSL assets unchecked: Linux engine, Linux binaries and container images not packed")
 
         # free space check
         found_models = sc_system.find_local_models(saved_cfg)
@@ -503,7 +503,7 @@ def build_offline_bundle(selection):
 
         for name, path, gb in found_models:
             if not _is_safe_single_name(name):
-                sc_console.write_warn("skipping model with unsafe folder name: %r" % (name,))
+                console.write_warn("skipping model with unsafe folder name: %r" % (name,))
                 continue
 
             found_models_by_name[name] = path
@@ -541,7 +541,7 @@ def build_offline_bundle(selection):
         need_gb = round(model_gb + tools_gb * 0.6 + 1, 1)
 
         if sc_system.get_free_gb(dest) < need_gb:
-            sc_console.fail("not enough free space on the bundle drive: about %s GB needed at %s." % (need_gb, dest),
+            console.fail("not enough free space on the bundle drive: about %s GB needed at %s." % (need_gb, dest),
                  "Pick another -Dest folder with room, or uncheck the models.")
 
         # models: loose copies in the bundle (never zipped)
@@ -558,13 +558,13 @@ def build_offline_bundle(selection):
 
             model_name = report["name"]
             if not _is_safe_single_name(model_name):
-                sc_console.write_warn("skipping model with invalid name: %r" % (model_name,))
+                console.write_warn("skipping model with invalid name: %r" % (model_name,))
                 continue
 
             target = os.path.abspath(os.path.normpath(os.path.join(models_out, model_name)))
             if (not sc_system.path_is_under(target, models_out)
                     or os.path.normcase(target) == os.path.normcase(models_out)):
-                sc_console.write_warn("skipping model %s: target path is outside bundle models folder" % model_name)
+                console.write_warn("skipping model %s: target path is outside bundle models folder" % model_name)
                 continue
 
             discovered_src = found_models_by_name.get(model_name)
@@ -584,11 +584,11 @@ def build_offline_bundle(selection):
                         and not _same_or_under(dest, norm_cand)):
                     src = norm_cand
                 else:
-                    sc_console.write_warn("ignoring untrusted model path for %s; using discovered model folder"
+                    console.write_warn("ignoring untrusted model path for %s; using discovered model folder"
                                % model_name)
 
             if not src or not os.path.isdir(src) or os.path.islink(src):
-                sc_console.write_warn("model folder for %s is gone; nothing copied" % model_name)
+                console.write_warn("model folder for %s is gone; nothing copied" % model_name)
                 continue
 
             src = os.path.abspath(os.path.normpath(src))
@@ -597,39 +597,39 @@ def build_offline_bundle(selection):
                 continue
 
             if _same_or_under(dest, src) or _same_or_under(src, dest):
-                sc_console.write_warn("skipping model %s: source folder overlaps with bundle destination" % model_name)
+                console.write_warn("skipping model %s: source folder overlaps with bundle destination" % model_name)
                 continue
 
             if os.path.islink(target) or os.path.isfile(target):
-                sc_console.write_warn("a model folder named %s already exists in the bundle - it will be replaced"
+                console.write_warn("a model folder named %s already exists in the bundle - it will be replaced"
                            % model_name)
                 try:
                     os.remove(target)
                 except OSError:
                     pass
             elif os.path.isdir(target):
-                sc_console.write_info("an existing bundle copy of %s was found - resuming into it "
+                console.write_info("an existing bundle copy of %s was found - resuming into it "
                            "(files already copied at the right size are skipped)" % model_name)
 
-            sc_console.write_step("Copying model %s (%.1f GB) into the bundle - this can take a long time"
+            console.write_step("Copying model %s (%.1f GB) into the bundle - this can take a long time"
                        % (model_name, report["size_gb"]))
 
             try:
                 _copy_model_folder(src, target, model_name)
                 copied_models += 1
             except Exception as exc:
-                sc_console.write_warn("the model folder copy failed (%s)" % exc)
-                sc_console.write_warn("the partial copy at %s was kept; running -MakeOffline again "
+                console.write_warn("the model folder copy failed (%s)" % exc)
+                console.write_warn("the partial copy at %s was kept; running -MakeOffline again "
                            "resumes it instead of starting over" % target)
 
         if not model_reports:
-            sc_console.write_info("the models folder in the bundle is empty and kept: drop GGUF files into it by hand "
+            console.write_info("the models folder in the bundle is empty and kept: drop GGUF files into it by hand "
                        "before the offline machine runs reconstruct.py")
 
         # the zip
         zip_path = os.path.join(dest, BUNDLE_ZIP_NAME)
         tmp_zip_path = "%s.tmp.%d" % (zip_path, os.getpid())
-        sc_console.write_step("Writing the bundle zip (everything except the models)")
+        console.write_step("Writing the bundle zip (everything except the models)")
 
         file_entries = []
 
@@ -769,7 +769,7 @@ def build_offline_bundle(selection):
                 except OSError:
                     pass
             if isinstance(exc, Exception):
-                sc_console.fail("the bundle zip could not be written (%s)" % exc)
+                console.fail("the bundle zip could not be written (%s)" % exc)
             raise
     finally:
         for stage in staged_downloads:
@@ -827,10 +827,10 @@ def build_offline_bundle(selection):
 
     sc_util.write_text_file(os.path.join(dest, "README-offline.txt"), "\n".join(readme_lines) + "\n")
 
-    sc_console.write_ok("offline bundle ready: %s (zip: %s, loose models folder kept, reconstruct.py beside it)"
+    console.write_ok("offline bundle ready: %s (zip: %s, loose models folder kept, reconstruct.py beside it)"
              % (dest, BUNDLE_ZIP_NAME))
-    sc_console.write_info("copy the WHOLE folder - zip, models, reconstruct.py, README-offline.txt - to the DVD or media")
+    console.write_info("copy the WHOLE folder - zip, models, reconstruct.py, README-offline.txt - to the DVD or media")
 
     if copied_models == 0:
-        sc_console.write_warn("no models were copied to the bundle: their GGUF files must be added to the bundle's "
+        console.write_warn("no models were copied to the bundle: their GGUF files must be added to the bundle's "
                    "models folder by hand, or the offline machine's setup will not be functional")
