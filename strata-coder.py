@@ -70,13 +70,13 @@ from sc_paths import (  # noqa: E402
     IS_WINDOWS, PROJECT_DIR, APP_DIR, STRATA_SETTINGS_PATH, OPENCODE_DIR, OPENCODE_EXE, OPENCODE_CFG, STATE_PATH, SETUP_PATH, DOWNLOAD_DIR, LOG_DIR, UNPACK_DIR, RG_DIR, RG_EXE, SANDBOX_DIR, WSL_DIR, RG_ASSET_FILTER, SCRIPT_PATH, MENU_PATH,
     STATUS_PATH, API_KEY_PATH, MODEL_INTEGRITY_PATH,
 )
-from sc_util import (  # noqa: E402
+from localcode_lib.util import (  # noqa: E402
     read_json,
     write_text_file,
     update_profile_block,
     get_int_setting,
     saved_isolation,
-    saved_strata_isolation,
+    saved_engine_isolation,
     default_model_folder,
     saved_setup_port,
     default_bundle_folder,
@@ -1991,7 +1991,7 @@ def _phase_discover(run):
         else:
             write_ok("Strata is up to date (%s)" % latest_release["tag_name"])
     elif not run.state["check_only"]:
-        newest_strata = check_repo_update(STRATA_REPO, run.strata_version, "strata")
+        newest_strata = check_repo_update(STRATA_REPO, run.strata_version, "engine")
 
         if newest_strata:
             write_info("Strata %s is available (%s installed); run strata-coder -Update "
@@ -2006,7 +2006,7 @@ def _phase_discover(run):
                            % (CODER_VERSION, newest_coder))
                 write_step("Updating strata-coder itself")
 
-                if self_update_code(newest_coder):
+                if self_update_code(newest_coder, os.path.basename(SCRIPT_PATH)):
                     write_ok("strata-coder updated to %s; restarting the run on the new "
                              "code" % newest_coder)
                     close_session_resources()
@@ -2176,7 +2176,7 @@ def _phase_select_variant(run):
             run.state["isolation"] = saved_isolation(saved_setup)
 
         if not run.state["strata_isolation_specified"]:
-            run.state["strata_isolation"] = saved_strata_isolation(saved_setup)
+            run.state["strata_isolation"] = saved_engine_isolation(saved_setup)
 
         if not run.state["opencode_specified"] and saved_setup.get("startOpencode") is False:
             run.state["no_opencode"] = True

@@ -18,7 +18,7 @@ import sys
 from localcode_lib import console
 import sc_data
 import sc_paths
-import sc_util
+from localcode_lib import util
 
 if sys.platform == "win32":
     import winreg
@@ -95,7 +95,7 @@ def pick_variant_default(family, model, saved, ram_gb, vram_mib=None):
     return None
 def get_free_gb(path):
     try:
-        usage = shutil.disk_usage(sc_util.existing_ancestor(path))
+        usage = shutil.disk_usage(util.existing_ancestor(path))
         return round(usage.free / (1024 ** 3), 1)
     except (OSError, ValueError, TypeError):
         return 0.0
@@ -132,7 +132,7 @@ def resolve_strata_root(path):
 def find_strata_roots():
     """Installed Strata roots on this machine, newest first (must hold setup.py)."""
     roots = []
-    state_json = sc_util.read_json(sc_paths.STATE_PATH)
+    state_json = util.read_json(sc_paths.STATE_PATH)
 
     if isinstance(state_json, dict) and state_json.get("StrataRoot"):
         roots.append(state_json["StrataRoot"])
@@ -148,7 +148,7 @@ def find_strata_roots():
                              if os.path.isdir(d) and d != sc_paths.UNPACK_DIR),
                             key=_safe_mtime, reverse=True))
 
-    settings = sc_util.read_json(sc_paths.STRATA_SETTINGS_PATH)
+    settings = util.read_json(sc_paths.STRATA_SETTINGS_PATH)
 
     if isinstance(settings, dict) and isinstance(settings.get("installs"), list):
         roots.extend(settings["installs"])
@@ -173,7 +173,7 @@ def variant_present(variant, data_dir=None, saved=None):
 
     for root in find_strata_roots():
         if test_strata_config(root, tag):
-            config = sc_util.read_json(os.path.join(root, "strata-%s.json" % tag))
+            config = util.read_json(os.path.join(root, "strata-%s.json" % tag))
             native = get_config_arg_value(config, "--native") if isinstance(config, dict) else None
 
             if not native or os.path.isfile(native):
@@ -202,16 +202,16 @@ def variant_present(variant, data_dir=None, saved=None):
                         return True
 
     if saved is None:
-        saved = sc_util.read_json(sc_paths.SETUP_PATH)
+        saved = util.read_json(sc_paths.SETUP_PATH)
     if not isinstance(saved, dict):
         saved = {}
 
-    settings = sc_util.read_json(sc_paths.STRATA_SETTINGS_PATH)
+    settings = util.read_json(sc_paths.STRATA_SETTINGS_PATH)
     settings_data_dir = settings.get("data_dir") if isinstance(settings, dict) else None
     search_dirs = []
 
     for candidate in (data_dir,
-                      sc_util.default_model_folder(saved),
+                      util.default_model_folder(saved, lambda: util.read_json(sc_paths.STRATA_SETTINGS_PATH)),
                       settings_data_dir):
         if isinstance(candidate, str) and candidate and os.path.isdir(candidate):
             norm = os.path.normpath(os.path.expanduser(candidate))
@@ -241,11 +241,11 @@ def find_local_models(saved):
     files counts as one model, subfolders under a recorded folder are part of its copy."""
     if not isinstance(saved, dict):
         saved = {}
-    settings = sc_util.read_json(sc_paths.STRATA_SETTINGS_PATH)
+    settings = util.read_json(sc_paths.STRATA_SETTINGS_PATH)
     settings_data_dir = settings.get("data_dir") if isinstance(settings, dict) else None
     roots = []
 
-    for candidate in (sc_util.default_model_folder(saved),
+    for candidate in (util.default_model_folder(saved, lambda: util.read_json(sc_paths.STRATA_SETTINGS_PATH)),
                       settings_data_dir):
         if isinstance(candidate, str) and candidate and os.path.isdir(candidate):
             candidate = os.path.normpath(candidate)
@@ -343,7 +343,7 @@ def get_smart_app_control_blocks(since_epoch):
         proc = subprocess.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True, text=True, errors="replace", timeout=15,
-            creationflags=sc_util.no_window_flags(),
+            creationflags=util.no_window_flags(),
         )
         lines = (proc.stdout or "").splitlines()
     except (OSError, subprocess.SubprocessError, ValueError):
@@ -437,7 +437,7 @@ def _cpu_spec():
                 if key == "model name" and name == "unknown CPU":
                     name = value
                 elif key == "cpu cores" and cores is None:
-                    cores = sc_util.get_int_setting(value, None)
+                    cores = util.get_int_setting(value, None)
                 elif key == "flags" and not flags:
                     flags = value
                 if name != "unknown CPU" and cores is not None and flags:
@@ -496,7 +496,7 @@ def get_system_spec():
             smi_path = candidate
 
     if smi_path:
-        rc, rows = sc_util.run_native(smi_path, [
+        rc, rows = util.run_native(smi_path, [
             "--query-gpu=index,name,memory.total,driver_version,compute_cap",
             "--format=csv,noheader,nounits",
         ], timeout=30)
@@ -507,7 +507,7 @@ def get_system_spec():
                 continue
             fields = [f.strip() for f in row.split(",")]
             if len(fields) >= 5:
-                vram = sc_util.get_int_setting(fields[2], 0) or 0
+                vram = util.get_int_setting(fields[2], 0) or 0
                 try:
                     compute = float(fields[4])
                     if not math.isfinite(compute):
@@ -530,14 +530,14 @@ def get_system_spec():
 
     if not spec["gpu"]:
         if sc_paths.IS_WINDOWS:
-            _rc, names = sc_util.run_native("powershell.exe", [
+            _rc, names = util.run_native("powershell.exe", [
                 "-NoProfile", "-NonInteractive", "-Command",
                 "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }"], timeout=30)
             spec["other_gpus"] = [n.strip() for n in (names or []) if isinstance(n, str) and n.strip()]
         else:
             lspci = shutil.which("lspci")
             if lspci:
-                _rc, lines = sc_util.run_native(lspci, [], timeout=30)
+                _rc, lines = util.run_native(lspci, [], timeout=30)
                 for line in (lines or []):
                     if isinstance(line, str) and (" VGA" in line or " 3D" in line or " Display" in line):
                         spec["other_gpus"].append(line.split(": ", 1)[-1].strip())
@@ -561,7 +561,7 @@ def is_component_package_intact(pkg_dir):
     manifest_path = os.path.join(pkg_dir, "engine-component.json")
     if not os.path.isdir(pkg_dir) or not os.path.isfile(manifest_path):
         return False
-    manifest = sc_util.read_json(manifest_path)
+    manifest = util.read_json(manifest_path)
     if not isinstance(manifest, dict):
         return False
     entrypoint = manifest.get("entrypoint")
@@ -682,7 +682,7 @@ def resolve_strata_config_exe(config, root=None):
             continue
         if not is_component_package_intact(pkg_dir):
             continue
-        manifest = sc_util.read_json(manifest_path)
+        manifest = util.read_json(manifest_path)
         if not isinstance(manifest, dict):
             continue
         if program:
@@ -754,7 +754,7 @@ def test_strata_model_files(config, root=None):
 def test_strata_config(root, tag):
     if not root or not isinstance(root, str) or not tag or not isinstance(tag, str):
         return False
-    config = sc_util.read_json(os.path.join(root, "strata-%s.json" % tag))
+    config = util.read_json(os.path.join(root, "strata-%s.json" % tag))
 
     if not isinstance(config, dict) or not config.get("exe"):
         return False
@@ -766,7 +766,7 @@ def test_strata_config(root, tag):
 def test_strata_engine_missing(root, tag):
     if not root or not isinstance(root, str) or not tag or not isinstance(tag, str):
         return False
-    config = sc_util.read_json(os.path.join(root, "strata-%s.json" % tag))
+    config = util.read_json(os.path.join(root, "strata-%s.json" % tag))
 
     if not isinstance(config, dict) or not config.get("exe"):
         return False
@@ -907,10 +907,10 @@ def get_kv_weights_per_token(meta):
     if not arch:
         return None
 
-    layers = sc_util.get_int_setting(meta.get("%s.block_count" % arch), 0) or 0
-    heads = sc_util.get_int_setting(meta.get("%s.attention.head_count" % arch), 0) or 0
-    heads_kv = sc_util.get_int_setting(meta.get("%s.attention.head_count_kv" % arch), 0) or 0
-    embd = sc_util.get_int_setting(meta.get("%s.embedding_length" % arch), 0) or 0
+    layers = util.get_int_setting(meta.get("%s.block_count" % arch), 0) or 0
+    heads = util.get_int_setting(meta.get("%s.attention.head_count" % arch), 0) or 0
+    heads_kv = util.get_int_setting(meta.get("%s.attention.head_count_kv" % arch), 0) or 0
+    embd = util.get_int_setting(meta.get("%s.embedding_length" % arch), 0) or 0
 
     if layers <= 0 or heads <= 0 or heads_kv <= 0 or embd <= 0:
         return None
@@ -920,7 +920,7 @@ def get_kv_weights_per_token(meta):
     if head_dim <= 0:
         return None
 
-    interval = sc_util.get_int_setting(meta.get("%s.full_attention_interval" % arch), 1) or 1
+    interval = util.get_int_setting(meta.get("%s.full_attention_interval" % arch), 1) or 1
 
     if interval < 1:
         interval = 1
@@ -934,7 +934,7 @@ def get_gguf_trained_context(meta):
     if not arch:
         return 0
 
-    ctx = sc_util.get_int_setting(meta.get("%s.context_length" % arch), 0) or 0
+    ctx = util.get_int_setting(meta.get("%s.context_length" % arch), 0) or 0
     return max(0, ctx)
 def get_kv_bytes(kv_quant):
     return sc_data.KV_BYTES_PER_WEIGHT.get(str(kv_quant), sc_data.KV_BYTES_PER_WEIGHT["int8"])
@@ -963,14 +963,14 @@ def get_config_arg_value(config, name):
 def get_configured_context(root, tag):
     if not root or not isinstance(root, str) or not tag or not isinstance(tag, str):
         return 0
-    config = sc_util.read_json(os.path.join(root, "strata-%s.json" % tag))
+    config = util.read_json(os.path.join(root, "strata-%s.json" % tag))
 
     if not isinstance(config, dict) or not config.get("args"):
         return 0
 
     raw_ctx = (get_config_arg_value(config, "--max-context")
                or get_config_arg_value(config, "--max-ctx"))
-    ctx = sc_util.get_int_setting(raw_ctx, 0) or 0
+    ctx = util.get_int_setting(raw_ctx, 0) or 0
     return max(0, ctx)
 def variant_shard_prefix(variant):
     """The name anchor for on-disk shard searches. Qwen4 reuses quant names (a Qwen4
@@ -1008,7 +1008,7 @@ def find_model_shard(directory, pattern):
     if not directory or not isinstance(directory, str) or not os.path.isdir(directory):
         return None
 
-    return sc_util.find_matching_file(directory, pattern)
+    return util.find_matching_file(directory, pattern)
 def show_ram_stability(spec, variant, context_tokens, kv_quant, root, tag, data_dir, gguf_dir):
     console.write_step("Memory stability")
 

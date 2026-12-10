@@ -15,7 +15,7 @@ import sc_install
 import sc_paths
 import sc_sandbox
 import sc_system
-import sc_util
+from localcode_lib import util
 
 OFFLINE_SELECTION_ENV = "STRATA_OFFLINE_SELECTION"
 OFFLINE_GUI_CHILD_ENV = "STRATA_OFFLINE_GUI_CHILD"
@@ -49,7 +49,7 @@ def stage_release_asset(repo, asset_name, exe_name, stage_name):
         console.write_warn("could not stage %s: invalid stage directory name" % exe_name)
         return None
 
-    release = sc_util.get_latest_release(repo)
+    release = util.get_latest_release(repo)
     assets = (release or {}).get("assets") if isinstance(release, dict) else None
     if not isinstance(assets, list):
         assets = []
@@ -81,8 +81,8 @@ def stage_release_asset(repo, asset_name, exe_name, stage_name):
     os.makedirs(sc_paths.DOWNLOAD_DIR, exist_ok=True)
 
     try:
-        staged = sc_util.get_downloaded_file(download_url, zip_path, stage, exe_name,
-                                     sc_util.asset_digest_sha256(asset))
+        staged = util.get_downloaded_file(download_url, zip_path, stage, exe_name,
+                                     util.asset_digest_sha256(asset))
     except Exception as exc:
         console.write_warn("could not stage %s (%s)" % (exe_name, exc))
         staged = None
@@ -97,14 +97,14 @@ def stage_release_asset(repo, asset_name, exe_name, stage_name):
 def ask_offline_selection(dest_arg):
     """The console bundle menu: destination, the tools and container assets, each found model."""
     menu = sc_cli.load_setup()
-    saved = sc_util.read_json(sc_paths.SETUP_PATH)
+    saved = util.read_json(sc_paths.SETUP_PATH)
     if not isinstance(saved, dict):
         saved = {}
 
     if dest_arg:
         dest = dest_arg
     else:
-        dest = sc_cli.prompt_text(menu.OFFLINE_QUESTIONS["dest"], sc_util.default_bundle_folder())
+        dest = sc_cli.prompt_text(menu.OFFLINE_QUESTIONS["dest"], util.default_bundle_folder())
 
     items = {
         "strata": sc_cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["strata"], True),
@@ -247,7 +247,7 @@ def build_offline_bundle(selection):
 
     raw_dest = selection.get("dest")
     if not isinstance(raw_dest, str) or not raw_dest.strip():
-        raw_dest = sc_util.default_bundle_folder()
+        raw_dest = util.default_bundle_folder()
     dest = os.path.abspath(os.path.normpath(raw_dest))
     scripts_dir = os.path.abspath(os.path.dirname(sc_paths.SCRIPT_PATH))
 
@@ -267,9 +267,9 @@ def build_offline_bundle(selection):
     items = raw_items if isinstance(raw_items, dict) else {}
     raw_models_choice = selection.get("models")
     models_choice = raw_models_choice if isinstance(raw_models_choice, dict) else {}
-    raw_state_json = sc_util.read_json(sc_paths.STATE_PATH)
+    raw_state_json = util.read_json(sc_paths.STATE_PATH)
     state_json = raw_state_json if isinstance(raw_state_json, dict) else {}
-    raw_saved_cfg = sc_util.read_json(sc_paths.SETUP_PATH)
+    raw_saved_cfg = util.read_json(sc_paths.SETUP_PATH)
     saved_cfg = raw_saved_cfg if isinstance(raw_saved_cfg, dict) else {}
 
     staged_downloads = []
@@ -304,7 +304,7 @@ def build_offline_bundle(selection):
                     ("strata", "strata-q4-lite", "strata-inkling", "strata-hy4", "strata-ling32")
                 )
                 engine_present = any(
-                    bool(sc_util.find_matching_file(search_dir, eng_name))
+                    bool(util.find_matching_file(search_dir, eng_name))
                     for search_dir in (strata_source, comp_dir)
                     if search_dir and os.path.isdir(search_dir)
                     for eng_name in engine_names
@@ -335,7 +335,7 @@ def build_offline_bundle(selection):
                     staged_downloads.append(os.path.join(sc_paths.APP_DIR, "opencode-unpack"))
 
             if not opencode_version:
-                rel = sc_util.get_latest_release("anomalyco/opencode")
+                rel = util.get_latest_release("anomalyco/opencode")
                 if isinstance(rel, dict) and rel.get("tag_name"):
                     opencode_version = str(rel["tag_name"])
         else:
@@ -358,7 +358,7 @@ def build_offline_bundle(selection):
                     staged_downloads.append(os.path.join(sc_paths.APP_DIR, "ripgrep-unpack"))
 
             if not rg_version:
-                rel = sc_util.get_latest_release("BurntSushi/ripgrep")
+                rel = util.get_latest_release("BurntSushi/ripgrep")
                 if isinstance(rel, dict) and rel.get("tag_name"):
                     rg_version = str(rel["tag_name"])
         else:
@@ -396,7 +396,7 @@ def build_offline_bundle(selection):
                 sc_sandbox.stage_sandbox_binaries(ver_for_sandbox, False)
                 strata_build_dir = os.path.join(sc_paths.SANDBOX_DIR, "strata-build")
                 os.makedirs(strata_build_dir, exist_ok=True)
-                sc_util.write_text_file(os.path.join(strata_build_dir, "Dockerfile"), sc_data.STRATA_SANDBOX_DOCKERFILE)
+                util.write_text_file(os.path.join(strata_build_dir, "Dockerfile"), sc_data.STRATA_SANDBOX_DOCKERFILE)
                 sandbox_staged = True
                 console.write_ok("staged Linux OpenCode, ripgrep and Dockerfiles in %s" % sc_paths.SANDBOX_DIR)
             except SystemExit:
@@ -407,7 +407,7 @@ def build_offline_bundle(selection):
             active_backend = None
             active_tool = None
             preferred_backends = []
-            for cand in (sc_util.saved_isolation(saved_cfg), sc_util.saved_strata_isolation(saved_cfg), "docker", "podman"):
+            for cand in (util.saved_isolation(saved_cfg), util.saved_engine_isolation(saved_cfg), "docker", "podman"):
                 if cand in sc_sandbox.CONTAINER_BACKENDS and cand not in preferred_backends:
                     preferred_backends.append(cand)
 
@@ -446,13 +446,13 @@ def build_offline_bundle(selection):
                     except Exception as exc:
                         console.write_warn("could not build Strata sandbox image (%s)" % exc)
 
-                rc, _lines = sc_util.run_native(active_tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
+                rc, _lines = util.run_native(active_tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
                 if rc != 0:
                     console.write_info("pulling %s for the offline bundle" % sc_data.SANDBOX_RELAY_IMAGE)
                     # small image, but a slow registry should not be cut off by the
                     # 600 s run_native default either
-                    sc_util.run_native(active_tool, ["pull", sc_data.SANDBOX_RELAY_IMAGE], timeout=1800)
-                rc, _lines = sc_util.run_native(active_tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
+                    util.run_native(active_tool, ["pull", sc_data.SANDBOX_RELAY_IMAGE], timeout=1800)
+                rc, _lines = util.run_native(active_tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
                 if rc == 0:
                     images_to_export.append(("sandbox-relay.tar", sc_data.SANDBOX_RELAY_IMAGE))
                 else:
@@ -548,7 +548,7 @@ def build_offline_bundle(selection):
         models_out = os.path.abspath(os.path.join(dest, "models"))
         os.makedirs(models_out, exist_ok=True)
         configured_model_dir = os.path.abspath(
-            state_json.get("DataDir") or sc_util.default_model_folder(saved_cfg))
+            state_json.get("DataDir") or util.default_model_folder(saved_cfg, lambda: util.read_json(sc_paths.STRATA_SETTINGS_PATH)))
 
         copied_models = 0
 
@@ -776,7 +776,7 @@ def build_offline_bundle(selection):
             shutil.rmtree(stage, ignore_errors=True)
 
     # the reconstitution script and the how-to notes
-    sc_util.write_text_file(os.path.join(dest, "reconstruct.py"), sc_data.OFFLINE_RECONSTRUCT_TEXT)
+    util.write_text_file(os.path.join(dest, "reconstruct.py"), sc_data.OFFLINE_RECONSTRUCT_TEXT)
 
     if not sc_paths.IS_WINDOWS:
         try:
@@ -825,7 +825,7 @@ def build_offline_bundle(selection):
         readme_lines.append("    (or straight into ai-models\\models) before this machine can serve")
         readme_lines.append("    anything - without models the setup is not functional")
 
-    sc_util.write_text_file(os.path.join(dest, "README-offline.txt"), "\n".join(readme_lines) + "\n")
+    util.write_text_file(os.path.join(dest, "README-offline.txt"), "\n".join(readme_lines) + "\n")
 
     console.write_ok("offline bundle ready: %s (zip: %s, loose models folder kept, reconstruct.py beside it)"
              % (dest, BUNDLE_ZIP_NAME))

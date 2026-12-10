@@ -12,7 +12,7 @@ import signal
 import subprocess
 import time
 from localcode_lib import console
-import sc_util
+from localcode_lib import util
 import sc_server
 import sc_system
 import sc_paths
@@ -36,7 +36,7 @@ def stop_strata_servers(on_port=0):
                 continue
 
             found += 1
-            rc, _ = sc_util.run_native("taskkill.exe", ["/T", "/F", "/PID", str(pid)])
+            rc, _ = util.run_native("taskkill.exe", ["/T", "/F", "/PID", str(pid)])
 
             if rc == 0:
                 console.write_ok("stopped the Strata server (PID %d)" % pid)
@@ -71,7 +71,7 @@ def stop_strata_servers(on_port=0):
 
     return found
 def _detected_container_port(tool):
-    rc_port, port_lines = sc_util.run_native(
+    rc_port, port_lines = util.run_native(
         tool, ["inspect", "-f", "{{range .Args}}{{.}} {{end}}", sc_data.STRATA_SANDBOX_CONTAINER])
     if rc_port == 0 and port_lines:
         joined = " ".join(port_lines)
@@ -81,7 +81,7 @@ def _detected_container_port(tool):
             if port is not None:
                 return port
 
-    rc_rel, rel_lines = sc_util.run_native(
+    rc_rel, rel_lines = util.run_native(
         tool, ["inspect", "-f", "{{range .Args}}{{.}} {{end}}", sc_data.STRATA_SANDBOX_HOST_RELAY])
     if rc_rel == 0 and rel_lines:
         joined = " ".join(rel_lines)
@@ -130,10 +130,10 @@ def stop_strata_containers(on_port=0):
         removed_any = False
 
         for name in (sc_data.STRATA_SANDBOX_CONTAINER, sc_data.STRATA_SANDBOX_HOST_RELAY):
-            rc, ids = sc_util.run_native(tool, ["ps", "-aq", "--filter", "name=^%s$" % name])
+            rc, ids = util.run_native(tool, ["ps", "-aq", "--filter", "name=^%s$" % name])
 
             if rc == 0 and ids:
-                rc_rm, _ = sc_util.run_native(tool, ["rm", "-f", name])
+                rc_rm, _ = util.run_native(tool, ["rm", "-f", name])
 
                 if rc_rm == 0:
                     removed_any = True
@@ -158,10 +158,10 @@ def cleanup_sandbox_containers():
             continue
 
         for name in (sc_data.SANDBOX_CONTAINER, sc_data.SANDBOX_RELAY):
-            rc, ids = sc_util.run_native(tool, ["ps", "-aq", "--filter", "name=^%s$" % name], timeout=60)
+            rc, ids = util.run_native(tool, ["ps", "-aq", "--filter", "name=^%s$" % name], timeout=60)
 
             if rc == 0 and ids:
-                rc_rm, _ = sc_util.run_native(tool, ["rm", "-f", name], timeout=60)
+                rc_rm, _ = util.run_native(tool, ["rm", "-f", name], timeout=60)
 
                 if rc_rm == 0:
                     found += 1
@@ -212,7 +212,7 @@ def stop_strata_wsl(on_port=0):
             proc = subprocess.run(
                 [wsl] + distro_args + ["-u", "root", "--", "systemctl", "is-active", unit],
                 capture_output=True, text=True, errors="replace", timeout=15,
-                creationflags=sc_util.no_window_flags(),
+                creationflags=util.no_window_flags(),
             )
             if (proc.stdout or "").strip() == "active":
                 was_active = True
@@ -221,14 +221,14 @@ def stop_strata_wsl(on_port=0):
             proc_cat = subprocess.run(
                 [wsl] + distro_args + ["-u", "root", "--", "systemctl", "show", "-p", "ExecStart", sc_data.WSL_STRATA_UNIT],
                 capture_output=True, text=True, errors="replace", timeout=15,
-                creationflags=sc_util.no_window_flags(),
+                creationflags=util.no_window_flags(),
             )
             detected_port = _wsl_extract_strata_port(proc_cat.stdout)
             if detected_port is None:
                 proc_rel = subprocess.run(
                     [wsl] + distro_args + ["-u", "root", "--", "systemctl", "show", "-p", "ExecStart", sc_data.WSL_STRATA_RELAY_UNIT],
                     capture_output=True, text=True, errors="replace", timeout=15,
-                    creationflags=sc_util.no_window_flags(),
+                    creationflags=util.no_window_flags(),
                 )
                 detected_port = _wsl_extract_strata_port(proc_rel.stdout)
             if detected_port is not None and detected_port != on_port:
@@ -238,13 +238,13 @@ def stop_strata_wsl(on_port=0):
             subprocess.run(
                 [wsl] + distro_args + ["-u", "root", "--", "systemctl", "stop", unit],
                 capture_output=True, text=True, errors="replace", timeout=15,
-                creationflags=sc_util.no_window_flags(),
+                creationflags=util.no_window_flags(),
             )
 
         subprocess.run(
             [wsl] + distro_args + ["-u", "root", "--", "machinectl", "terminate", sc_data.WSL_STRATA_MACHINE],
             capture_output=True, text=True, errors="replace", timeout=15,
-            creationflags=sc_util.no_window_flags(),
+            creationflags=util.no_window_flags(),
         )
 
         if was_active:
@@ -262,8 +262,8 @@ def isolated_strata_ports():
         if not tool:
             continue
 
-        rc, ids = sc_util.run_native(tool, ["ps", "-q", "--filter", "name=^%s$" % sc_data.STRATA_SANDBOX_CONTAINER])
-        rc_rel, rel_ids = sc_util.run_native(tool, ["ps", "-q", "--filter", "name=^%s$" % sc_data.STRATA_SANDBOX_HOST_RELAY])
+        rc, ids = util.run_native(tool, ["ps", "-q", "--filter", "name=^%s$" % sc_data.STRATA_SANDBOX_CONTAINER])
+        rc_rel, rel_ids = util.run_native(tool, ["ps", "-q", "--filter", "name=^%s$" % sc_data.STRATA_SANDBOX_HOST_RELAY])
         if (rc == 0 and ids) or (rc_rel == 0 and rel_ids):
             p = _detected_container_port(tool)
             if p is not None and p not in ports:
@@ -279,7 +279,7 @@ def isolated_strata_ports():
                     proc = subprocess.run(
                         [wsl] + distro_args + ["-u", "root", "--", "systemctl", "is-active", unit],
                         capture_output=True, text=True, errors="replace", timeout=15,
-                        creationflags=sc_util.no_window_flags(),
+                        creationflags=util.no_window_flags(),
                     )
                     if (proc.stdout or "").strip() == "active":
                         is_active = True
@@ -288,14 +288,14 @@ def isolated_strata_ports():
                     proc_cat = subprocess.run(
                         [wsl] + distro_args + ["-u", "root", "--", "systemctl", "show", "-p", "ExecStart", sc_data.WSL_STRATA_UNIT],
                         capture_output=True, text=True, errors="replace", timeout=15,
-                        creationflags=sc_util.no_window_flags(),
+                        creationflags=util.no_window_flags(),
                     )
                     p = _wsl_extract_strata_port(proc_cat.stdout)
                     if p is None:
                         proc_rel = subprocess.run(
                             [wsl] + distro_args + ["-u", "root", "--", "systemctl", "show", "-p", "ExecStart", sc_data.WSL_STRATA_RELAY_UNIT],
                             capture_output=True, text=True, errors="replace", timeout=15,
-                            creationflags=sc_util.no_window_flags(),
+                            creationflags=util.no_window_flags(),
                         )
                         p = _wsl_extract_strata_port(proc_rel.stdout)
                     if p is not None and p not in ports:
@@ -451,7 +451,7 @@ def sandbox_host_bind_args(backend, tool):
     if sc_paths.IS_WINDOWS or backend.get("exe") != "docker":
         return ["--host", "0.0.0.0"]
 
-    rc, lines = sc_util.run_native(tool, ["network", "inspect", "-f",
+    rc, lines = util.run_native(tool, ["network", "inspect", "-f",
                                   "{{range .IPAM.Config}}{{.Gateway}}{{end}}", sc_data.SANDBOX_NETWORK])
     gateway = (lines[0] or "").strip() if rc == 0 and lines else ""
 
@@ -492,10 +492,10 @@ def ensure_sandbox_network(tool):
     if sandbox_network_is_internal(tool):
         return
 
-    rc, _lines = sc_util.run_native(tool, ["network", "inspect", sc_data.SANDBOX_NETWORK])
+    rc, _lines = util.run_native(tool, ["network", "inspect", sc_data.SANDBOX_NETWORK])
 
     if rc == 0:
-        rc, container_ids = sc_util.run_native(tool, ["ps", "-aq", "--filter", "network=%s" % sc_data.SANDBOX_NETWORK])
+        rc, container_ids = util.run_native(tool, ["ps", "-aq", "--filter", "network=%s" % sc_data.SANDBOX_NETWORK])
 
         if container_ids:
             # recreating the network means removing every attached container; a
@@ -504,12 +504,12 @@ def ensure_sandbox_network(tool):
             # name it and refuse, with the recovery command, instead. Stopped
             # owned containers are the crash leftovers this path should clean, so
             # only running ones trigger the guard.
-            rc_run, running_ids = sc_util.run_native(
+            rc_run, running_ids = util.run_native(
                 tool, ["ps", "-q", "--filter", "network=%s" % sc_data.SANDBOX_NETWORK])
             busy = []
 
             if rc_run == 0 and running_ids:
-                rc_names, name_lines = sc_util.run_native(
+                rc_names, name_lines = util.run_native(
                     tool, ["inspect", "-f", "{{.Names}}"] + list(running_ids))
                 names = [n.strip() for n in (name_lines or []) if n.strip()] if rc_names == 0 else []
                 busy = [n for n in names if n in _SANDBOX_OWNED_CONTAINERS]
@@ -521,9 +521,9 @@ def ensure_sandbox_network(tool):
                     % (sc_data.SANDBOX_NETWORK, ", ".join(busy)),
                     "Stop it first: scode -Stop, then run this script again.")
 
-            sc_util.run_native(tool, ["rm", "-f"] + list(container_ids))
+            util.run_native(tool, ["rm", "-f"] + list(container_ids))
 
-        sc_util.run_native(tool, ["network", "rm", sc_data.SANDBOX_NETWORK])
+        util.run_native(tool, ["network", "rm", sc_data.SANDBOX_NETWORK])
 
     proc = subprocess.run([tool, "network", "create", "--internal", sc_data.SANDBOX_NETWORK],
                           capture_output=True, text=True, errors="replace", timeout=60)
@@ -534,24 +534,24 @@ def ensure_sandbox_network(tool):
              "Run '%s network create --internal %s' manually and try again."
              % (os.path.basename(tool), sc_data.SANDBOX_NETWORK))
 def sandbox_image_tag(version):
-    return "%s:%s-%s" % (sc_data.SANDBOX_IMAGE, sc_util.sanitize_version_tag(version) or "latest",
+    return "%s:%s-%s" % (sc_data.SANDBOX_IMAGE, util.sanitize_version_tag(version) or "latest",
                          sc_data.SANDBOX_IMAGE_REVISION)
 def sandbox_opencode_version():
-    state_json = sc_util.read_json(sc_paths.STATE_PATH)
+    state_json = util.read_json(sc_paths.STATE_PATH)
 
     if isinstance(state_json, dict) and state_json.get("OpenCodeVersion"):
-        return sc_util.sanitize_version_tag(state_json["OpenCodeVersion"])
+        return util.sanitize_version_tag(state_json["OpenCodeVersion"])
 
-    release = sc_util.get_latest_release("anomalyco/opencode")
+    release = util.get_latest_release("anomalyco/opencode")
 
-    return sc_util.sanitize_version_tag(release["tag_name"]) if release else ""
+    return util.sanitize_version_tag(release["tag_name"]) if release else ""
 def stage_sandbox_binaries(version, avx2):
     build = os.path.join(sc_paths.SANDBOX_DIR, "build")
     os.makedirs(build, exist_ok=True)
     if console._is_symlink_or_reparse(sc_paths.SANDBOX_DIR) or console._is_symlink_or_reparse(build):
         raise RuntimeError("refusing to stage sandbox binaries in symlinked directory: %s" % build)
 
-    version = sc_util.sanitize_version_tag(version)
+    version = util.sanitize_version_tag(version)
     stamp_value = "%s %s" % (version, "" if avx2 is None else str(bool(avx2)))
     stamp_path = os.path.join(sc_paths.SANDBOX_DIR, "build-version")
     try:
@@ -574,15 +574,15 @@ def stage_sandbox_binaries(version, avx2):
             else "opencode-linux-x64.tar.gz"
         url = "https://github.com/anomalyco/opencode/releases/download/%s/%s" % (version, asset)
         expected_sha = None
-        tag_release = sc_util.get_release_by_tag("anomalyco/opencode", version) if sc_util.is_safe_version(version) else None
+        tag_release = util.get_release_by_tag("anomalyco/opencode", version) if util.is_safe_version(version) else None
         tag_asset = next((a for a in (tag_release or {}).get("assets", [])
                           if a.get("name") == asset), None)
 
         if tag_asset:
             url = tag_asset["browser_download_url"]
-            expected_sha = sc_util.asset_digest_sha256(tag_asset)
+            expected_sha = util.asset_digest_sha256(tag_asset)
 
-        staged = sc_util.get_downloaded_file(url, os.path.join(sc_paths.DOWNLOAD_DIR, asset),
+        staged = util.get_downloaded_file(url, os.path.join(sc_paths.DOWNLOAD_DIR, asset),
                                      os.path.join(sc_paths.SANDBOX_DIR, "unpack-opencode"), "opencode",
                                      expected_sha)
         if console._is_symlink_or_reparse(build_opencode):
@@ -603,7 +603,7 @@ def stage_sandbox_binaries(version, avx2):
             pass
 
     if not os.path.isfile(build_rg):
-        release = sc_util.get_latest_release("BurntSushi/ripgrep")
+        release = util.get_latest_release("BurntSushi/ripgrep")
         asset = next((a for a in (release or {}).get("assets", [])
                       if fnmatch.fnmatch(os.path.basename(str(a.get("name") or "")),
                                          "ripgrep-*-x86_64-unknown-linux-musl.tar.gz")),
@@ -617,10 +617,10 @@ def stage_sandbox_binaries(version, avx2):
         if not rg_asset_name or rg_asset_name in (".", ".."):
             console.fail("the ripgrep release asset name is invalid.")
 
-        staged = sc_util.get_downloaded_file(asset["browser_download_url"],
+        staged = util.get_downloaded_file(asset["browser_download_url"],
                                      os.path.join(sc_paths.DOWNLOAD_DIR, rg_asset_name),
                                      os.path.join(sc_paths.SANDBOX_DIR, "unpack-rg"), "rg",
-                                     sc_util.asset_digest_sha256(asset))
+                                     util.asset_digest_sha256(asset))
         if console._is_symlink_or_reparse(build_rg):
             raise RuntimeError("refusing to overwrite symlinked sandbox rg binary")
         shutil.move(staged, build_rg)
@@ -631,8 +631,8 @@ def stage_sandbox_binaries(version, avx2):
                 pass
         shutil.rmtree(os.path.join(sc_paths.SANDBOX_DIR, "unpack-rg"), ignore_errors=True)
 
-    sc_util.write_text_file(stamp_path, stamp_value + "\n")
-    sc_util.write_text_file(os.path.join(build, "Dockerfile"), sc_data.SANDBOX_DOCKERFILE)
+    util.write_text_file(stamp_path, stamp_value + "\n")
+    util.write_text_file(os.path.join(build, "Dockerfile"), sc_data.SANDBOX_DOCKERFILE)
 
     return build
 def try_load_cached_image(tool, tag, tar_filename, ref_prefix=None):
@@ -652,12 +652,12 @@ def try_load_cached_image(tool, tag, tar_filename, ref_prefix=None):
     if proc.returncode != 0:
         return None
 
-    rc, _lines = sc_util.run_native(tool, ["image", "inspect", tag])
+    rc, _lines = util.run_native(tool, ["image", "inspect", tag])
     if rc == 0:
         return tag
 
     if ref_prefix:
-        rc, tags = sc_util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % ref_prefix,
+        rc, tags = util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % ref_prefix,
                                      "--format", "{{.Repository}}:{{.Tag}}"])
         for found in tags:
             if found and "<none>" not in found:
@@ -665,12 +665,12 @@ def try_load_cached_image(tool, tag, tar_filename, ref_prefix=None):
 
     return None
 def _prune_old_images(tool, keep_tag, repo):
-    rc, tags = sc_util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % repo,
+    rc, tags = util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % repo,
                                  "--format", "{{.Repository}}:{{.Tag}}"])
 
     for old_tag in tags:
         if old_tag and old_tag != keep_tag:
-            sc_util.run_native(tool, ["rmi", old_tag])
+            util.run_native(tool, ["rmi", old_tag])
 
 
 def prune_old_sandbox_images(tool, keep_tag):
@@ -688,7 +688,7 @@ def _ensure_sandbox_image(backend, tool, tag, repo, cache_tar, noun, prepare_bui
     when no version is known) any existing image of the repo, else build.
     prepare_build() runs only when a build is actually needed, so an already
     present image never triggers the staging downloads."""
-    rc, _lines = sc_util.run_native(tool, ["image", "inspect", tag])
+    rc, _lines = util.run_native(tool, ["image", "inspect", tag])
 
     if rc == 0:
         console.write_skip("%s is already built (%s)" % (noun, tag))
@@ -702,7 +702,7 @@ def _ensure_sandbox_image(backend, tool, tag, repo, cache_tar, noun, prepare_bui
         return loaded_tag
 
     if reuse_existing:
-        rc, tags = sc_util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % repo,
+        rc, tags = util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % repo,
                                      "--format", "{{.Repository}}:{{.Tag}}"])
         for found in tags:
             if found and "<none>" not in found:
@@ -749,27 +749,27 @@ def sandbox_models_reachable(backend, tool, tag, url, api_key=None):
     if api_key:
         arguments.append("--header=Authorization: Bearer %s" % api_key)
     arguments.append(url)
-    rc, _lines = sc_util.run_native(tool, arguments)
+    rc, _lines = util.run_native(tool, arguments)
 
     return rc == 0
 def _start_relay_container(tool, name, run_options, socat_args):
     """Shared skeleton for both socat relays: drop a stale copy, make sure the
     relay image exists locally, start the detached container, attach it to the
     internal network, and clean it up if the attach fails."""
-    sc_util.run_native(tool, ["rm", "-f", name])
+    util.run_native(tool, ["rm", "-f", name])
 
-    rc, _lines = sc_util.run_native(tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
+    rc, _lines = util.run_native(tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
     if rc != 0:
         try_load_cached_image(tool, sc_data.SANDBOX_RELAY_IMAGE, "sandbox-relay.tar")
 
-    rc, _lines = sc_util.run_native(tool, ["run", "-d", "--rm", "--name", name] + run_options +
+    rc, _lines = util.run_native(tool, ["run", "-d", "--rm", "--name", name] + run_options +
                                     [sc_data.SANDBOX_RELAY_IMAGE] + socat_args)
     if rc != 0:
         return False
 
-    rc, _lines = sc_util.run_native(tool, ["network", "connect", sc_data.SANDBOX_NETWORK, name])
+    rc, _lines = util.run_native(tool, ["network", "connect", sc_data.SANDBOX_NETWORK, name])
     if rc != 0:
-        sc_util.run_native(tool, ["rm", "-f", name])
+        util.run_native(tool, ["rm", "-f", name])
         return False
 
     return True
@@ -805,14 +805,14 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
     if not tool:
         fail_no_container(backend, detail)
 
-    rc, running = sc_util.run_native(tool, ["ps", "-q", "--filter", "name=^%s$" % sc_data.SANDBOX_CONTAINER])
+    rc, running = util.run_native(tool, ["ps", "-q", "--filter", "name=^%s$" % sc_data.SANDBOX_CONTAINER])
 
     if running:
         console.fail("another sandboxed OpenCode is already running in container '%s'." % sc_data.SANDBOX_CONTAINER,
              "Close that session's window first; sandboxed OpenCode instances share one container name. "
              "If that window no longer exists (the session crashed), remove the leftover container with: scode -Stop")
 
-    sc_util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_CONTAINER])
+    util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_CONTAINER])
 
     if sc_paths.IS_WINDOWS and sc_paths.PROJECT_DIR.startswith("\\\\"):
         console.fail("the %s sandbox cannot mount the current folder: %s" % (backend["label"], sc_paths.PROJECT_DIR),
@@ -849,7 +849,7 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
         if not sandbox_models_reachable(backend, tool, tag,
                                         "http://%s:%d/v1/models" % (sc_data.SANDBOX_RELAY, sc_data.SANDBOX_RELAY_PORT),
                                         api_key):
-            sc_util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_RELAY])
+            util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_RELAY])
             console.fail("the Strata server refused the sandboxed connection through the relay.",
                  "A server started before the sandbox was turned on listens only on 127.0.0.1 and lacks the "
                  "relay host allowance; run: scode -Stop, then run this script again.")
@@ -885,7 +885,7 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
         home_volume = "%s-%d" % (sc_data.SANDBOX_HOME_VOLUME, os.getuid())
         # a large home directory can take a while to chown; the 600 s run_native
         # default would kill it mid-way and leave mixed ownership
-        chown_rc, _chown_lines = sc_util.run_native(
+        chown_rc, _chown_lines = util.run_native(
             tool, ["run", "--rm", "--user", "0:0", "-v", "%s:/home/sandbox" % home_volume,
                    "--entrypoint", "chown", tag, "-R", uid_gid, "/home/sandbox"],
             timeout=3600)
@@ -904,7 +904,7 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
         console.reset_terminal_mouse()
 
         if relay_started:
-            sc_util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_RELAY])
+            util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_RELAY])
 WSL_HOST_PACKAGES = ("systemd-container", "debootstrap", "python3")
 def wsl_exe():
     return shutil.which("wsl") or shutil.which("wsl.exe")
@@ -940,7 +940,7 @@ WSL_SCRIPT_TIMEOUT = 1800
 def wsl_run_script(wsl, distro, script, tag, as_root=True, timeout=WSL_SCRIPT_TIMEOUT):
     safe_tag = re.sub(r"[^A-Za-z0-9._-]", "_", str(tag or "script")).strip("._-") or "script"
     path = os.path.join(sc_paths.WSL_DIR, "%s.sh" % safe_tag)
-    sc_util.write_text_file(path, script)
+    util.write_text_file(path, script)
     command = [wsl, "-d", distro] + (["-u", "root"] if as_root else []) + \
               ["--", "bash", "-c", "tr -d '\\r' < '%s' | bash -s" % wsl_wslpath_quoted(path)]
     try:
@@ -1090,15 +1090,15 @@ def ensure_wsl_rootfs(wsl, distro, avx2):
     console.write_ok("WSL sandbox rootfs built (opencode %s)" % version)
 def wsl_push_runtime_files(wsl, distro):
     relay_path = os.path.join(sc_paths.WSL_DIR, "relay.py")
-    sc_util.write_text_file(relay_path, sc_data.WSL_RELAY_PY)
+    util.write_text_file(relay_path, sc_data.WSL_RELAY_PY)
     launcher_path = os.path.join(sc_paths.WSL_DIR, "launcher.sh")
-    sc_util.write_text_file(launcher_path, sc_data.WSL_LAUNCHER_SH)
+    util.write_text_file(launcher_path, sc_data.WSL_LAUNCHER_SH)
     probe_path = os.path.join(sc_paths.WSL_DIR, "probe.sh")
-    sc_util.write_text_file(probe_path, sc_data.WSL_PROBE_SH)
+    util.write_text_file(probe_path, sc_data.WSL_PROBE_SH)
     wrapper = sc_data.WSL_NSPAWN_WRAPPER % {"rootfs": sc_data.WSL_ROOTFS, "relay": sc_data.WSL_RELAY_DIR,
                                     "extras": sc_data.WSL_EXTRAS_PATH}
     wrapper_path = os.path.join(sc_paths.WSL_DIR, "nspawn-wrapper.sh")
-    sc_util.write_text_file(wrapper_path, wrapper)
+    util.write_text_file(wrapper_path, wrapper)
 
     script = (
         "set -e\n"
@@ -1178,7 +1178,7 @@ def wsl_models_reachable(wsl, distro, port, api_key=None):
 def wsl_write_extras(wsl, distro, extras):
     path = os.path.join(sc_paths.WSL_DIR, "extras.txt")
     body = "".join("%s\n" % base64.b64encode(item.encode("utf-8")).decode("ascii") for item in extras)
-    sc_util.write_text_file(path, body)
+    util.write_text_file(path, body)
     script = "mkdir -p '%s'\nchmod 700 '%s'\ntr -d '\\r' < '%s' > '%s'\nchmod 600 '%s'\n" % (
         sc_data.WSL_SCRIPT_DIR, sc_data.WSL_SCRIPT_DIR, wsl_wslpath_quoted(path), sc_data.WSL_EXTRAS_PATH, sc_data.WSL_EXTRAS_PATH
     )
@@ -1250,7 +1250,7 @@ def run_opencode_wsl(handle, port, open_code_json):
         subprocess.run([wsl, "-d", distro, "-u", "root", "--", "rm", "-f", sc_data.WSL_EXTRAS_PATH],
                        capture_output=True, text=True, errors="replace")
 def strata_sandbox_image_tag(strata_version):
-    return "%s:%s-%s" % (sc_data.STRATA_SANDBOX_IMAGE, sc_util.sanitize_version_tag(strata_version) or "latest",
+    return "%s:%s-%s" % (sc_data.STRATA_SANDBOX_IMAGE, util.sanitize_version_tag(strata_version) or "latest",
                          sc_data.STRATA_SANDBOX_IMAGE_REVISION)
 
 def ensure_strata_sandbox_image(backend, tool, strata_version):
@@ -1259,7 +1259,7 @@ def ensure_strata_sandbox_image(backend, tool, strata_version):
     def stage():
         build = os.path.join(sc_paths.SANDBOX_DIR, "strata-build")
         os.makedirs(build, exist_ok=True)
-        sc_util.write_text_file(os.path.join(build, "Dockerfile"), sc_data.STRATA_SANDBOX_DOCKERFILE)
+        util.write_text_file(os.path.join(build, "Dockerfile"), sc_data.STRATA_SANDBOX_DOCKERFILE)
         return build
 
     return _ensure_sandbox_image(
@@ -1424,7 +1424,7 @@ STRATA_CONFIG_PATH_FLAGS = frozenset((
 ))
 def prepare_isolated_strata_config(strata_root, tag, strata_config, engine_dir, runtime_dir, log_in_container):
     os.makedirs(runtime_dir, exist_ok=True)
-    safe_tag = sc_util.sanitize_version_tag(tag) or "default"
+    safe_tag = util.sanitize_version_tag(tag) or "default"
 
     cfg_cwd = strata_config.get("cwd") or strata_root
     extra_dirs = []
@@ -1543,7 +1543,7 @@ def prepare_isolated_strata_config(strata_root, tag, strata_config, engine_dir, 
 
     config_filename = "strata-%s-isolated.json" % safe_tag
     host_config_path = os.path.join(runtime_dir, config_filename)
-    sc_util.write_text_file(host_config_path, json.dumps(rewritten, indent=2))
+    util.write_text_file(host_config_path, json.dumps(rewritten, indent=2))
 
     mounts = [
         (_validate_bind_host_path(strata_root, "Strata folder"), "/strata", True),
@@ -1651,7 +1651,7 @@ def start_strata_container_server(backend_name, image_tag, strata_root, tag, str
     for _ in range(30):
         if server_process.poll() is not None:
             break
-        rc, ids = sc_util.run_native(tool, ["ps", "-q", "--filter", "name=^%s$" % sc_data.STRATA_SANDBOX_CONTAINER])
+        rc, ids = util.run_native(tool, ["ps", "-q", "--filter", "name=^%s$" % sc_data.STRATA_SANDBOX_CONTAINER])
         if rc == 0 and ids:
             break
         time.sleep(0.5)
@@ -1706,10 +1706,10 @@ def ensure_wsl_strata_rootfs(wsl, distro, avx2):
 def wsl_push_strata_runtime_files(wsl, distro, extras):
     os.makedirs(sc_paths.WSL_DIR, exist_ok=True)
     rev_relay_path = os.path.join(sc_paths.WSL_DIR, "strata-reverse-relay.py")
-    sc_util.write_text_file(rev_relay_path, sc_data.WSL_STRATA_REVERSE_RELAY_PY)
+    util.write_text_file(rev_relay_path, sc_data.WSL_STRATA_REVERSE_RELAY_PY)
 
     strata_launcher_path = os.path.join(sc_paths.WSL_DIR, "launch-strata.sh")
-    sc_util.write_text_file(strata_launcher_path, sc_data.WSL_STRATA_LAUNCHER_SH)
+    util.write_text_file(strata_launcher_path, sc_data.WSL_STRATA_LAUNCHER_SH)
 
     nspawn_wrapper = (
         "#!/bin/bash\n"
@@ -1734,11 +1734,11 @@ def wsl_push_strata_runtime_files(wsl, distro, extras):
         "extras": sc_data.WSL_STRATA_EXTRAS_PATH,
     }
     wrapper_path = os.path.join(sc_paths.WSL_DIR, "strata-nspawn-wrapper.sh")
-    sc_util.write_text_file(wrapper_path, nspawn_wrapper)
+    util.write_text_file(wrapper_path, nspawn_wrapper)
 
     extras_path = os.path.join(sc_paths.WSL_DIR, "strata-extras.txt")
     extras_body = "".join("%s\n" % base64.b64encode(item.encode("utf-8")).decode("ascii") for item in extras)
-    sc_util.write_text_file(extras_path, extras_body)
+    util.write_text_file(extras_path, extras_body)
 
     script = (
         "set -e\n"
@@ -1841,7 +1841,7 @@ def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, serve
 
     stop_strata_wsl()
 
-    safe_tag = sc_util.sanitize_version_tag(tag) or "default"
+    safe_tag = util.sanitize_version_tag(tag) or "default"
     engine_dir = ensure_linux_strata_engine(strata_root, strata_config)
     runtime_dir = os.path.join(sc_paths.WSL_DIR, "strata-run")
     container_cfg_path, mounts = prepare_isolated_strata_config(
@@ -1864,13 +1864,13 @@ def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, serve
 
     # Point exe and lib_dirs to /strata-engine-bin inside rootfs so bind-mounted drvfs noexec/chmod never blocks execution
     rewritten_path = os.path.join(runtime_dir, "strata-%s-isolated.json" % safe_tag)
-    rewritten_cfg = sc_util.read_json(rewritten_path) or {}
+    rewritten_cfg = util.read_json(rewritten_path) or {}
     if rewritten_cfg.get("exe") == "/strata-engine/strata-q4-lite":
         rewritten_cfg["exe"] = "/strata-engine-bin/strata-q4-lite"
     else:
         rewritten_cfg["exe"] = "/strata-engine-bin/strata"
     rewritten_cfg["lib_dirs"] = ["/strata-engine-bin", "/usr/lib/wsl/lib"]
-    sc_util.write_text_file(rewritten_path, json.dumps(rewritten_cfg, indent=2))
+    util.write_text_file(rewritten_path, json.dumps(rewritten_cfg, indent=2))
 
     extras = [
         "--setenv=LD_LIBRARY_PATH=/strata-engine-bin:/usr/lib/wsl/lib",

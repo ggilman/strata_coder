@@ -18,7 +18,7 @@ import sc_data
 import sc_paths
 import sc_sandbox
 import sc_system
-import sc_util
+from localcode_lib import util
 
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _SAFE_UNQUOTED_ARG_RE = re.compile(r"[A-Za-z0-9._:/=-]+\Z")
@@ -72,7 +72,7 @@ def _safe_cli_path(path):
 
 
 def install_ripgrep(release):
-    release = sc_util.install_tool_from_release(
+    release = util.install_tool_from_release(
         "BurntSushi/ripgrep", release, sc_paths.RG_ASSET_FILTER,
         "rg.exe" if sc_paths.IS_WINDOWS else "rg", sc_paths.RG_EXE, "ripgrep",
         "OpenCode content search will be slower")
@@ -81,8 +81,8 @@ def install_ripgrep(release):
         return False
 
     tag_name = str(release.get("tag_name") or "").strip()
-    if tag_name and sc_util.is_safe_version(tag_name):
-        sc_util.save_state({"RipgrepVersion": tag_name})
+    if tag_name and util.is_safe_version(tag_name):
+        util.save_state({"RipgrepVersion": tag_name})
 
     console.write_ok("ripgrep %s is ready at %s" % (tag_name or "unknown", sc_paths.RG_EXE))
 
@@ -93,7 +93,7 @@ def test_setup_drift(root, tag, context_tokens, kv_quant, data_dir):
     if not root or not tag:
         return False
 
-    config = sc_util.read_json(os.path.join(root, "strata-%s.json" % tag))
+    config = util.read_json(os.path.join(root, "strata-%s.json" % tag))
 
     if not config or not config.get("args"):
         return False
@@ -102,8 +102,8 @@ def test_setup_drift(root, tag, context_tokens, kv_quant, data_dir):
                        or sc_system.get_config_arg_value(config, "--max-ctx"))
     current_kv = sc_system.get_config_arg_value(config, "--kv")
 
-    target_ctx = sc_util.get_int_setting(context_tokens, 0)
-    if target_ctx > 0 and sc_util.get_int_setting(current_context, 0) != target_ctx:
+    target_ctx = util.get_int_setting(context_tokens, 0)
+    if target_ctx > 0 and util.get_int_setting(current_context, 0) != target_ctx:
         return True
 
     if kv_quant and str(current_kv or "").strip().lower() != str(kv_quant).strip().lower():
@@ -179,13 +179,13 @@ def get_strata_version(root, state):
             continue
         match = re.match(r"^strata-(v[\d.]+(?:-[A-Za-z0-9._-]+)?)$",
                          os.path.basename(os.path.normpath(candidate)))
-        if match and sc_util.is_safe_version(match.group(1)):
+        if match and util.is_safe_version(match.group(1)):
             return match.group(1)
 
     if isinstance(state, dict) and root:
         state_root = _norm_compare_path(state.get("StrataRoot"))
         state_ver = str(state.get("StrataVersion") or "").strip()
-        if state_root and state_ver and sc_util.is_safe_version(state_ver):
+        if state_root and state_ver and util.is_safe_version(state_ver):
             if state_root in (_norm_compare_path(root), _norm_compare_path(strata_install_dir(root))):
                 return state_ver
 
@@ -193,7 +193,7 @@ def get_strata_version(root, state):
 
 
 def install_strata_code(version):
-    if not sc_util.is_safe_version(version):
+    if not util.is_safe_version(version):
         console.fail("the Strata release tag '%s' is not a usable version string." % version,
              "Report this to the Strata maintainer; refusing to unpack it.")
 
@@ -206,7 +206,7 @@ def install_strata_code(version):
     zip_path = os.path.join(sc_paths.DOWNLOAD_DIR, "strata-%s.zip" % version)
 
     try:
-        sc_util.download_file(
+        util.download_file(
             "https://github.com/%s/archive/refs/tags/%s.zip" % (sc_data.STRATA_REPO, version),
             zip_path)
     except Exception as exc:
@@ -216,7 +216,7 @@ def install_strata_code(version):
     shutil.rmtree(sc_paths.UNPACK_DIR, ignore_errors=True)
 
     try:
-        sc_util.extract_archive(zip_path, sc_paths.UNPACK_DIR)
+        util.extract_archive(zip_path, sc_paths.UNPACK_DIR)
     except Exception as exc:
         shutil.rmtree(sc_paths.UNPACK_DIR, ignore_errors=True)
         if os.path.isfile(zip_path):
@@ -430,7 +430,7 @@ def invoke_strata_setup(root, arguments):
 
 
 def get_setup_args(variant, directory, server_port, context_tokens, kv_quant, gguf_dir):
-    port_num = sc_util.get_int_setting(server_port, sc_data.DEFAULT_PORT)
+    port_num = util.get_int_setting(server_port, sc_data.DEFAULT_PORT)
     if port_num <= 0:
         port_num = sc_data.DEFAULT_PORT
 
@@ -445,7 +445,7 @@ def get_setup_args(variant, directory, server_port, context_tokens, kv_quant, gg
         "--yes",
     ]
 
-    ctx_num = sc_util.get_int_setting(context_tokens, 0)
+    ctx_num = util.get_int_setting(context_tokens, 0)
     if ctx_num > 0:
         arguments += ["--context", str(ctx_num)]
 
