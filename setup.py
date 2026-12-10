@@ -957,7 +957,11 @@ def run_setup_gui(sc, overrides=None):
 
     add_label("Server port:", 6)
     port_var = tk.StringVar(value=str(default_port))
-    ttk.Entry(body, textvariable=port_var, width=10).grid(row=6, column=1, sticky="w")
+    port_row = ttk.Frame(body)
+    port_row.grid(row=6, column=1, sticky="w")
+    ttk.Entry(port_row, textvariable=port_var, width=10).pack(side="left")
+    ttk.Label(port_row, foreground="#777777",
+              text="default %d" % sc.DEFAULT_PORT).pack(side="left", padx=(8, 0))
 
     add_label("Start OpenCode:", 7)
     start_opencode_var = tk.StringVar(value="1" if default_start_opencode else "0")
@@ -1047,10 +1051,23 @@ def run_setup_gui(sc, overrides=None):
     alias_status = ttk.Label(body, text="", foreground="#666666", wraplength=240, justify="left")
     alias_status.grid(row=14, column=1, sticky="w", padx=(12, 0))
 
+    alias_btn = None
+
     def do_alias():
-        shell = sc.get_calling_shell() if shell_var.get() == "auto" else shell_var.get()
+        # shell detection can take tens of seconds (a chain of PowerShell
+        # probes); show a busy state so the button does not look dead
+        auto_detect = shell_var.get() == "auto"
+
+        if alias_btn is not None:
+            alias_btn.configure(state="disabled")
+
+        alias_status.configure(
+            foreground="#666666",
+            text="detecting the shell..." if auto_detect else "adding the shortcut...")
+        root.update_idletasks()
 
         try:
+            shell = sc.get_calling_shell() if auto_detect else shell_var.get()
             alias_ok, alias_reason = sc.install_scode_alias(shell)
         except (SystemExit, Exception) as exc:
             detail = str(exc).strip()
@@ -1061,6 +1078,9 @@ def run_setup_gui(sc, overrides=None):
 
             alias_status.configure(foreground="red", text=msg)
             return
+        finally:
+            if alias_btn is not None:
+                alias_btn.configure(state="normal")
 
         if not alias_ok:
             # install_scode_alias signals skips by returning a reason, not raising;
@@ -1078,7 +1098,8 @@ def run_setup_gui(sc, overrides=None):
 
     scode_row = ttk.Frame(body)
     scode_row.grid(row=14, column=0, sticky="w")
-    ttk.Button(scode_row, text="Set Alias", width=10, command=do_alias).pack(side="left")
+    alias_btn = ttk.Button(scode_row, text="Set Alias", width=10, command=do_alias)
+    alias_btn.pack(side="left")
     ttk.Button(scode_row, text="\u24d8", width=4,
                command=lambda: info_popup("scode shortcut", scode_info_text())).pack(
         side="left", padx=(6, 0))
@@ -1196,23 +1217,30 @@ def run_setup_gui(sc, overrides=None):
 
         variant = variant_rows[selection[0]]
 
-        data_dir = data_dir_var.get().strip()
+        data_dir, folder_error = sc.validate_folder(data_dir_var.get())
 
-        if not data_dir:
-            messagebox.showerror("Strata Coder setup", "The model folder cannot be empty.")
+        if folder_error:
+            messagebox.showerror("Strata Coder setup", folder_error)
             return
 
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in data_dir):
-            messagebox.showerror("Strata Coder setup", "The model folder path cannot contain control characters.")
-            return
+        # a folder that runs out of space mid-download fails after the wait;
+        # compare against the chosen variant's own download size here instead
+        needed_gb = variant.get("download_gb")
 
-        data_dir = os.path.abspath(os.path.expanduser(data_dir))
+        if needed_gb:
+            free_gb = sc.get_free_gb(data_dir)
 
-        if os.path.isfile(data_dir):
-            messagebox.showerror(
-                "Strata Coder setup",
-                "The model folder path points to an existing file, not a folder:\n%s" % data_dir)
-            return
+            if free_gb is not None and free_gb < needed_gb:
+                proceed = messagebox.askyesno(
+                    "Strata Coder setup",
+                    "Only %s GB are free at %s, but %s needs about %s GB.\n"
+                    "The download would fail partway through.\n\n"
+                    "Choose another folder or free space (No), or continue anyway (Yes)?"
+                    % (int(free_gb), data_dir, variant.get("title") or variant["model"],
+                       int(needed_gb)))
+
+                if not proceed:
+                    return
 
         context = context_values.get(context_var.get())
 
@@ -1461,22 +1489,10 @@ def run_make_offline_gui(sc, prefill=None):
     outcome = {}
 
     def on_ok():
-        dest = dest_var.get().strip()
+        dest, dest_error = sc.validate_folder(dest_var.get())
 
-        if not dest:
-            messagebox.showerror("Strata Coder offline bundle", "Pick the bundle folder.")
-            return
-
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in dest):
-            messagebox.showerror("Strata Coder offline bundle", "The bundle folder path cannot contain control characters.")
-            return
-
-        dest = os.path.abspath(os.path.expanduser(dest))
-
-        if os.path.isfile(dest):
-            messagebox.showerror(
-                "Strata Coder offline bundle",
-                "The bundle folder path points to an existing file, not a folder:\n%s" % dest)
+        if dest_error:
+            messagebox.showerror("Strata Coder offline bundle", dest_error)
             return
 
         outcome["result"] = {

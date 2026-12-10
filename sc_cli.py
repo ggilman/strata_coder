@@ -1002,6 +1002,37 @@ def prompt_yes_no(message, default):
         return default
 
     return answer.strip().upper().startswith("Y")
+def validate_folder(raw_path):
+    """(abs_path, error) for a folder the user picked for models or a bundle.
+
+    The failure this prevents: a folder that looks fine at typing time but cannot
+    be written to only surfaces minutes later, mid-download. Checks: non-empty,
+    no control characters, not an existing file, and writable - a path that does
+    not exist yet needs its nearest existing ancestor to be writable so the
+    folder can be created there."""
+    text = str(raw_path or "").strip().strip('"')
+
+    if not text:
+        return None, "The folder cannot be empty."
+
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return None, "The folder path cannot contain control characters."
+
+    abs_path = os.path.abspath(os.path.expanduser(text))
+
+    if os.path.isfile(abs_path):
+        return None, "The path points to an existing file, not a folder:\n%s" % abs_path
+
+    probe = abs_path
+    while probe and not os.path.exists(probe):
+        probe = os.path.dirname(probe)
+
+    if probe and not os.access(probe, os.W_OK):
+        return None, "The folder is not writable (nor is its nearest existing parent):\n%s" % probe
+
+    return abs_path, None
+
+
 def prompt_setup_params(spec, state):
     menu = load_setup()
     saved = sc_util.read_json(sc_paths.SETUP_PATH)
@@ -1073,9 +1104,9 @@ def prompt_setup_params(spec, state):
             answer = prompt_text(menu.QUESTIONS["dataDir"], default_data_dir)
             if answer.strip() == "":
                 break
-            candidate_dir = os.path.abspath(os.path.expanduser(answer.strip()))
-            if os.path.isfile(candidate_dir):
-                sc_console.write_warn("That path is an existing file, not a folder: %s" % candidate_dir)
+            candidate_dir, folder_error = validate_folder(answer)
+            if folder_error:
+                sc_console.write_warn(folder_error)
                 continue
             selected_data_dir = candidate_dir
             break

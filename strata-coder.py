@@ -254,6 +254,7 @@ from sc_cli import (  # noqa: E402
     prompt_port,
     prompt_yes_no,
     prompt_setup_params,
+    validate_folder,
     _COMPANION_MODS,
     SESSION_HOLD_ENV,
 )
