@@ -14,29 +14,16 @@ Modes:
 
 import argparse
 import atexit
-import base64
 import ctypes
 import fnmatch
 import glob
-import hashlib
-import importlib.util
-import io
 import json
 import os
 import re
-import shlex
 import shutil
-import signal
-import socket
-import struct
 import subprocess
 import sys
-import tarfile
 import time
-import urllib.error
-import urllib.parse
-import urllib.request
-import zipfile
 
 # The big data tables and embedded script texts live in this folder's
 # sc_data.py; make sure it is importable even when this file itself was
@@ -94,6 +81,7 @@ from sc_util import (  # noqa: E402
     self_update_code,
     is_safe_version,
     sanitize_version_tag,
+    same_release_version,
     install_tool_from_release,
     show_log_tail,
     SAFE_VERSION_RE,
@@ -377,231 +365,8 @@ else:
     import tty
 
 # ----------------------------------------------------------------------------------------------------
-# Paths, version pins, and model definitions
-# ----------------------------------------------------------------------------------------------------
-
-
-
-
-
-
-
-SCRIPT_PATH = os.path.abspath(__file__)
-MENU_PATH = os.path.join(os.path.dirname(SCRIPT_PATH), "setup.py")
-STATUS_PATH = os.path.join(os.path.dirname(SCRIPT_PATH), "status.py")
-
-
-
-
-
-
-
-
-# ----------------------------------------------------------------------------------------------------
-# Output and error helpers
-# ----------------------------------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ----------------------------------------------------------------------------------------------------
-# Generic helpers
-# ----------------------------------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ----------------------------------------------------------------------------------------------------
-# Strata server helpers
-# ----------------------------------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ----------------------------------------------------------------------------------------------------
 # Setup, candidates, and system discovery
 # ----------------------------------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 def run_setup_menu(state):
@@ -647,146 +412,8 @@ def run_setup_menu(state):
 
 
 # ----------------------------------------------------------------------------------------------------
-# Offline installer bundle
-# ----------------------------------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ----------------------------------------------------------------------------------------------------
-# Installation detection and setup helpers
-# ----------------------------------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ----------------------------------------------------------------------------------------------------
-# Local (host-side) isolation policies
-# ----------------------------------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ----------------------------------------------------------------------------------------------------
 # Container sandbox (linux image used by both the docker and the podman engine)
 # ----------------------------------------------------------------------------------------------------
-
-
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -794,43 +421,6 @@ def run_setup_menu(state):
 # a backend entry carries the exe name, a display label, how to reach host.docker.internal, and
 # the startup hint shown when the engine is not up.
 # ----------------------------------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -845,95 +435,6 @@ def run_setup_menu(state):
 # SYSTEMD_NSPAWN_UNIFIED_HIERARCHY=1, and its short -b option swallows the container command, so
 # only the long --bind= form is ever passed.
 # ----------------------------------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-# ----------------------------------------------------------------------------------------------------
-# Strata server isolation (Docker/Podman container and WSL systemd-nspawn sandbox)
-# ----------------------------------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -1323,7 +824,6 @@ class _Run:
         self.server_started_by_this_run = False
 
 
-
 def _phase_launch(run):
 
     close_session_resources()
@@ -1463,7 +963,6 @@ def _phase_launch(run):
                    "(stop it with: scode -Stop)")
 
 
-
 def _phase_verify_and_config(run):
 
     write_step("Verifying the Strata API for OpenCode")
@@ -1572,7 +1071,6 @@ def _phase_verify_and_config(run):
             write_ok("OpenCode config written: " + OPENCODE_CFG)
         else:
             write_skip("OpenCode config is already current")
-
 
 
 def _phase_server(run):
@@ -1810,7 +1308,6 @@ def _phase_server(run):
                 _clean_server_text(run.health.get("max_context"))))
 
 
-
 def _phase_setup_and_integrity(run):
 
     if run.state["setup"]:
@@ -1831,7 +1328,6 @@ def _phase_setup_and_integrity(run):
     # the model is configured and about to be served: make sure the shards on disk
     # still match the sha256 fingerprints recorded when they were downloaded
     check_model_integrity(run.variant, run.data_dir)
-
 
 
 def _phase_wsl_sandbox_prep(run):
@@ -1884,7 +1380,6 @@ def _phase_wsl_sandbox_prep(run):
         )
 
 
-
 def _phase_container_sandbox_prep(run):
 
     run.sandbox_tag = None
@@ -1927,7 +1422,6 @@ def _phase_container_sandbox_prep(run):
         )
 
 
-
 def _phase_ripgrep_install(run):
 
     if not run.rg_present or run.rg_release:
@@ -1936,7 +1430,6 @@ def _phase_ripgrep_install(run):
         install_ripgrep(run.rg_release)
     else:
         write_skip("ripgrep already installed")
-
 
 
 def _phase_opencode_install(run):
@@ -2040,7 +1533,6 @@ def _phase_opencode_install(run):
         write_ok("OpenCode %s" % release["tag_name"])
     else:
         write_skip("OpenCode already installed")
-
 
 
 def _phase_model_config(run):
@@ -2152,7 +1644,6 @@ def _phase_model_config(run):
             })
 
 
-
 def _phase_strata_install(run):
 
     if run.strata_target:
@@ -2224,7 +1715,6 @@ def _phase_strata_install(run):
             })
     else:
         write_skip("Strata already installed")
-
 
 
 def _phase_disk_and_summary(run):
@@ -2396,7 +1886,6 @@ def _phase_disk_and_summary(run):
     cleanup_stale_scratch()
 
 
-
 def _phase_discover(run):
 
     write_step("Looking for existing installations")
@@ -2463,7 +1952,7 @@ def _phase_discover(run):
         elif not is_safe_version(latest_release.get("tag_name")):
             write_warn("skipping the Strata update check; the release tag '%s' is not a safe "
                        "version string" % latest_release.get("tag_name"))
-        elif latest_release.get("tag_name") != run.strata_version:
+        elif not same_release_version(latest_release.get("tag_name"), run.strata_version):
             run.strata_target = latest_release["tag_name"]
             write_info("Strata update available: %s -> %s" % (run.strata_version, run.strata_target))
         else:
@@ -2526,8 +2015,7 @@ def _phase_discover(run):
             write_warn("skipping the OpenCode update check; the release tag '%s' is not a safe "
                        "version string" % run.open_code_release.get("tag_name"))
             run.open_code_release = None
-        elif str(run.open_code_release.get("tag_name", "")).lstrip("v") == \
-                (run.open_code_version or "").strip().lstrip("v"):
+        elif same_release_version(run.open_code_release.get("tag_name", ""), run.open_code_version):
             write_ok("OpenCode is up to date")
             run.open_code_release = None
         else:
@@ -2549,8 +2037,8 @@ def _phase_discover(run):
                 write_warn("skipping the ripgrep update check; the release tag '%s' is not a safe "
                            "version string" % run.rg_release.get("tag_name"))
                 run.rg_release = None
-            elif str(run.rg_release.get("tag_name", "")).lstrip("v") == \
-                    str((run.state_json or {}).get("RipgrepVersion") or "").strip().lstrip("v"):
+            elif same_release_version(run.rg_release.get("tag_name", ""),
+                                      (run.state_json or {}).get("RipgrepVersion")):
                 write_ok("ripgrep is up to date")
                 run.rg_release = None
             else:
@@ -2592,7 +2080,6 @@ def _phase_discover(run):
                  "Stop that process or run this script again with -Port <another-port>.")
 
 
-
 def _phase_lock(run):
 
     if not run.state["check_only"]:
@@ -2604,7 +2091,6 @@ def _phase_lock(run):
         except OSError:
             write_step("Another strata-coder setup is running; waiting for it to finish")
             sc_console.SETUP_LOCK = sc_console.lock_file_blocking(lock_path)
-
 
 
 def _phase_select_variant(run):
@@ -2732,7 +2218,6 @@ def _phase_select_variant(run):
         write_warn("%s on this PC: %s" % (run.variant["model"], note))
 
 
-
 def _phase_hardware(run):
 
     write_step("Checking this PC")
@@ -2794,7 +2279,6 @@ def _phase_hardware(run):
                    "it will block Strata's unsigned engine")
 
     run.run_started = time.time()
-
 
 
 def main():

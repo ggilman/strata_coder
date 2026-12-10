@@ -303,6 +303,14 @@ def download_file(url, out_file, expected_sha256=None):
         sc_console.unlock_file(download_lock)
 
 
+def _open_download_tmp(path):
+    """Open the .part for writing with O_NOFOLLOW where the platform has it: a
+    .part swapped for a symlink between the check above and this open is refused
+    by the kernel instead of followed."""
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    return os.fdopen(os.open(path, flags, 0o600), "wb")
+
+
 def _download_into_tmp(url, out_file, expected_norm, remote_size):
     tmp_file = out_file + ".part"
     if sc_console._is_symlink_or_reparse(tmp_file):
@@ -361,7 +369,9 @@ def _download_into_tmp(url, out_file, expected_norm, remote_size):
     try:
         request = urllib.request.Request(url)
         request.add_header("User-Agent", "strata-coder")
-        with _urlopen(request, timeout=600) as response, open(tmp_file, "wb") as handle:
+        # _urlopen is the first context manager so a failed connection never
+        # creates the file descriptor at all
+        with _urlopen(request, timeout=600) as response, _open_download_tmp(tmp_file) as handle:
             cl_header = response.headers.get("Content-Length")
             total_size = int(cl_header.strip()) if cl_header and cl_header.strip().isdigit() else (remote_size or 0)
             downloaded = 0
@@ -522,6 +532,14 @@ def get_latest_release(repository, timeout=30, quiet=False):
         return None
 def version_tuple(value):
     return tuple(int(part) for part in re.findall(r"\d+", str(value or "")))
+
+def same_release_version(a, b):
+    """True when two version strings name the same release. GitHub tags sometimes
+    carry a 'v' prefix while a recorded version may not, so every update check
+    compares the numeric parts instead of the raw strings - an exact-string check
+    reports 'update available' forever when only the prefix differs."""
+    ta = version_tuple(a)
+    return bool(ta) and ta == version_tuple(b)
 UPDATE_CHECK_SECONDS = 24 * 3600
 UPDATES_CACHE_VERSION = 1
 UPDATE_REPOSITORIES = (("strata", sc_data.STRATA_REPO), ("coder", sc_data.CODER_REPO))

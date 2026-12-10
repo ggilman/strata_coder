@@ -1712,7 +1712,7 @@ def wsl_push_strata_runtime_files(wsl, distro, extras):
         "        [ -n \"$line\" ] && extra+=(\"$(printf '%%s' \"$line\" | base64 -d)\")\n"
         "    done < '%(extras)s'\n"
         "fi\n"
-        "for dev in /dev/dxg /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia0 /dev/nvidia1; do\n"
+        "for dev in /dev/dxg /dev/nvidiactl /dev/nvidia-uvm /dev/nvidia-uvm-tools /dev/nvidia[0-9]*; do\n"
         "    [ -e \"$dev\" ] && extra+=(\"--bind=$dev\")\n"
         "done\n"
         "[ -d /usr/lib/wsl ] && extra+=(\"--bind-ro=/usr/lib/wsl:/usr/lib/wsl\")\n"
@@ -1770,8 +1770,11 @@ def wsl_push_strata_runtime_files(wsl, distro, extras):
         sc_console.fail("the WSL Strata sandbox runtime files could not be prepared (%s)."
              % (wsl_tail(proc) or "unknown error"))
 def wsl_stop_strata_relay(wsl, distro):
-    subprocess.run([wsl, "-d", distro, "-u", "root", "--", "systemctl", "stop", sc_data.WSL_STRATA_RELAY_UNIT],
-                   capture_output=True, text=True, errors="replace")
+    try:
+        subprocess.run([wsl, "-d", distro, "-u", "root", "--", "systemctl", "stop", sc_data.WSL_STRATA_RELAY_UNIT],
+                       capture_output=True, text=True, errors="replace", timeout=15)
+    except Exception:
+        pass
 def wsl_start_strata_relay(wsl, distro, port):
     valid_port = sc_server._valid_port(port)
     if valid_port is None:
@@ -1781,20 +1784,43 @@ def wsl_start_strata_relay(wsl, distro, port):
         wsl, "-d", distro, "-u", "root", "--",
         "systemd-run", "--collect", "--unit", sc_data.WSL_STRATA_RELAY_UNIT,
         "python3", "%s/strata-wsl-strata-relay.py" % sc_data.WSL_SCRIPT_DIR, sc_data.WSL_RELAY_DIR, str(valid_port),
-    ], capture_output=True, text=True, errors="replace")
+    ], capture_output=True, text=True, errors="replace", timeout=60)
 
     if proc.returncode:
         sc_console.fail("the WSL Strata reverse relay could not be started (%s)." % (wsl_tail(proc) or "unknown error"),
              "Check that port %d is free inside WSL (%s) and run the script again." % (valid_port, distro))
 
-    time.sleep(0.3)
-    active_proc = subprocess.run(
-        [wsl, "-d", distro, "-u", "root", "--", "systemctl", "is-active", sc_data.WSL_STRATA_RELAY_UNIT],
-        capture_output=True, text=True, errors="replace",
-    )
-    if (active_proc.stdout or "").strip() != "active":
+    # a single sleep + is-active check can false-fail on a slow disk and misses a
+    # relay that dies a second later: poll for a few seconds and require the unit
+    # to stay active, so both a slow start and an immediate exit are handled
+    ever_active = False
+    still_active = False
+
+    for _attempt in range(12):
+        time.sleep(0.5)
+        active = False
+        try:
+            active_proc = subprocess.run(
+                [wsl, "-d", distro, "-u", "root", "--",
+                 "systemctl", "is-active", sc_data.WSL_STRATA_RELAY_UNIT],
+                capture_output=True, text=True, errors="replace", timeout=15,
+            )
+            active = (active_proc.stdout or "").strip() == "active"
+        except Exception:
+            pass
+
+        if active:
+            ever_active = True
+            still_active = True
+        elif ever_active:
+            still_active = False
+            break
+
+    if not still_active:
         wsl_stop_strata_relay(wsl, distro)
-        sc_console.fail("the WSL Strata reverse relay exited immediately (port %d may already be in use)." % valid_port,
+        detail = ("it exited shortly after starting" if ever_active
+                  else "it never became active")
+        sc_console.fail("the WSL Strata reverse relay %s (port %d may already be in use)." % (detail, valid_port),
              "Check that port %d is free inside WSL (%s) and run the script again." % (valid_port, distro))
 def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, server_log):
     valid_port = sc_server._valid_port(port)

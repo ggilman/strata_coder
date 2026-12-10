@@ -235,10 +235,26 @@ def lock_file(path):
         raise
     return handle
 
+def _announce_lock_wait(path):
+    """Name the lock holder once when a blocking wait starts: a silent wait with
+    no output looks like a hung terminal, and the holder's PID tells the user
+    which run (or stuck run) they are waiting for."""
+    holder = ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            first = handle.readline().strip()
+            if first.isdigit():
+                holder = " (PID %s)" % first
+    except OSError:
+        pass
+    _emit(None, "waiting for the other strata-coder process%s to finish" % holder)
+
+
 def lock_file_blocking(path):
     handle = _open_lock_handle(path)
     try:
         fd = handle.fileno()
+        announced = False
         if IS_WINDOWS:
             while True:
                 try:
@@ -249,9 +265,18 @@ def lock_file_blocking(path):
                     if exc.errno not in (errno.EACCES, errno.EDEADLK, errno.EAGAIN, None) and \
                             getattr(exc, "winerror", None) not in (33, 36):
                         raise
+                    if not announced:
+                        announced = True
+                        _announce_lock_wait(path)
                     time.sleep(1)
         else:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                if not announced:
+                    announced = True
+                    _announce_lock_wait(path)
+                fcntl.flock(fd, fcntl.LOCK_EX)
         _record_lock_owner(handle)
     except BaseException:
         try:
