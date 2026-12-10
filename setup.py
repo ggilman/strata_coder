@@ -36,7 +36,7 @@ QUESTIONS = {
     "kv": "KV cache",
     "port": "Server port",
     "isolation": "OpenCode isolation - keep OpenCode away from the internet?",
-    "strataIsolation": "Strata isolation - run the Strata server in a container?",
+    "engineIsolation": "Strata isolation - run the Strata server in a container?",
     "startOpencode": "Start OpenCode?",
     "alias": "Add the scode shortcut to %s?",
 }
@@ -103,7 +103,7 @@ def context_options(trained=None):
     return options
 
 
-def kv_options():
+def kv_options(adapter=None, variant=None):
     return [{"value": k, "name": k, "label": KV_LABELS[k]} for k in KV_CHOICES]
 
 
@@ -303,7 +303,7 @@ def isolation_info(which):
 
 
 # the isolation modes for everything in this file: the console menus
-# (isolation_options()/strata_isolation_options()), the GUI radio columns, and
+# (isolation_options()/engine_isolation_options()), the GUI radio columns, and
 # the saved-value validation below all derive from these rows. (strata-coder.py
 # keeps its own platform-independent value lists for the argparse choices in
 # sc_data.ISOLATION_CHOICES/STRATA_ISOLATION_CHOICES; keep the values in sync.)
@@ -339,7 +339,7 @@ def isolation_options():
             for r in _isolation_rows_here()]
 
 
-def strata_isolation_options():
+def engine_isolation_options():
     """the console setup's Strata isolation options (Local Only applies only to OpenCode)."""
     return [{"value": r["value"], "name": r["name"], "label": r["strata_label"]}
             for r in _isolation_rows_here() if r["allow_strata"]]
@@ -700,11 +700,7 @@ def run_setup_gui(sc, overrides=None):
         default_isolation = "none"
 
     valid_strata_isolations = tuple(r["value"] for r in _isolation_rows_here() if r["allow_strata"])
-    default_strata_isolation = (
-        sc.saved_strata_isolation(saved)
-        if hasattr(sc, "saved_strata_isolation")
-        else str(saved.get("strataIsolation") or "none").strip().lower()
-    )
+    default_strata_isolation = sc.saved_engine_isolation(saved)
 
     if "strataIsolation" in overrides and isinstance(overrides["strataIsolation"], str):
         default_strata_isolation = overrides["strataIsolation"].strip().lower()
@@ -1054,7 +1050,7 @@ def run_setup_gui(sc, overrides=None):
 
         try:
             shell = sc.get_calling_shell() if auto_detect else shell_var.get()
-            alias_ok, alias_reason = sc.install_scode_alias(shell)
+            alias_ok, alias_reason = sc.install_alias(shell)
         except (SystemExit, Exception) as exc:
             detail = str(exc).strip()
             msg = "could not add the scode shortcut"

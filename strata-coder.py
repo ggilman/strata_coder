@@ -49,6 +49,14 @@ paths.SCRIPT_PATH = os.path.join(_SELF_DIR, "strata-coder.py")
 paths.MENU_PATH = os.path.join(_SELF_DIR, "setup.py")
 paths.STATUS_PATH = os.path.join(_SELF_DIR, "status.py")
 
+# the Strata adapter: the engine-specific seam the shared modules reach through
+from sc_engine import StrataAdapter  # noqa: E402
+
+from localcode_lib import context  # noqa: E402
+
+ADAPTER = StrataAdapter()
+context.configure(ADAPTER)
+
 from sc_data import (
     VARIANTS,
     TRAINED_CONTEXT_BY_FAMILY,
@@ -245,12 +253,16 @@ from sc_sandbox import (  # noqa: E402
     SINKHOLE_PROXY_NAMES,
 )
 
-from sc_cli import (  # noqa: E402
+from localcode_lib import cli  # noqa: E402
+
+cli.configure_session_env()
+
+from localcode_lib.cli import (  # noqa: E402
     get_calling_shell,
     _bash_block,
     _ps_quote,
     _strip_legacy_block,
-    install_scode_alias,
+    install_alias,
     _oem_encoding,
     show_help,
     load_companion,
@@ -385,6 +397,10 @@ else:
 # when no configured variant fits this PC
 CANNOT_RUN_VARIANTS = "this PC cannot run any configured Qwen3.8-Flash-Next variant properly"
 
+# strata's own flag that the shared help text does not carry; appended to it
+HELP_EXTRA = """   -Tune [thorough|quick]     Tune the chosen model with Strata's auto-tuner
+                              (defaults to thorough) even if already configured."""
+
 # ----------------------------------------------------------------------------------------------------
 # Setup, candidates, and system discovery
 # ----------------------------------------------------------------------------------------------------
@@ -416,8 +432,8 @@ def run_setup_menu(state):
     if state["isolation_specified"]:
         overrides["isolation"] = state["isolation"]
 
-    if state.get("strata_isolation_specified"):
-        overrides["strataIsolation"] = state["strata_isolation"]
+    if state.get("engine_isolation_specified"):
+        overrides["strataIsolation"] = state["engine_isolation"]
 
     if state["opencode_specified"]:
         overrides["startOpencode"] = not state["no_opencode"]
@@ -2175,14 +2191,14 @@ def _phase_select_variant(run):
         if not run.state["isolation_specified"]:
             run.state["isolation"] = saved_isolation(saved_setup)
 
-        if not run.state["strata_isolation_specified"]:
-            run.state["strata_isolation"] = saved_engine_isolation(saved_setup)
+        if not run.state["engine_isolation_specified"]:
+            run.state["engine_isolation"] = saved_engine_isolation(saved_setup)
 
         if not run.state["opencode_specified"] and saved_setup.get("startOpencode") is False:
             run.state["no_opencode"] = True
 
     run.isolation = run.state["isolation"] or "none"
-    run.strata_isolation = run.state["strata_isolation"] or "none"
+    run.strata_isolation = run.state["engine_isolation"] or "none"
 
     if run.isolation == "wsl" and not IS_WINDOWS:
         fail("the WSL isolation needs Windows; it runs the container inside Windows Subsystem for Linux.",
@@ -2328,8 +2344,8 @@ def main():
         "port": args.port if args.port is not None else DEFAULT_PORT,
         "isolation": args.isolation or "",
         "isolation_specified": args.isolation is not None,
-        "strata_isolation": args.strata_isolation or "",
-        "strata_isolation_specified": args.strata_isolation is not None,
+        "engine_isolation": args.strata_isolation or "",
+        "engine_isolation_specified": args.strata_isolation is not None,
         "context_specified": args.context is not None,
         "kv_specified": args.kv is not None,
         "data_dir_specified": args.data_dir is not None,
@@ -2352,7 +2368,7 @@ def main():
         fail("the WSL isolation needs Windows; it runs the container inside Windows Subsystem for Linux.",
              "For the same wall on this system use docker or podman: scode -Setup -Isolation docker")
 
-    if state["strata_isolation"] == "wsl" and not IS_WINDOWS:
+    if state["engine_isolation"] == "wsl" and not IS_WINDOWS:
         fail("the WSL Strata isolation needs Windows; it runs the container inside Windows Subsystem for Linux.",
              "For the same wall on this system use docker or podman: scode -Setup -StrataIsolation docker")
 
@@ -2361,7 +2377,7 @@ def main():
 
     try:
         if args.help:
-            show_help()
+            show_help(extra_help=HELP_EXTRA)
             sys.exit(0)
 
         if args.alias:
@@ -2389,7 +2405,7 @@ def main():
                 fail("the '%s' alias target is only available on Windows." % shell,
                      "Use bash or zsh on this system.")
 
-            alias_ok, alias_reason = install_scode_alias(shell)
+            alias_ok, alias_reason = install_alias(shell)
             if not alias_ok:
                 fail("could not add the scode shortcut (%s)" % alias_reason)
             sys.exit(0)

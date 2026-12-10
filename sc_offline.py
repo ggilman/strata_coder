@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import time
 import zipfile
-import sc_cli
+from localcode_lib import cli
 from localcode_lib import console
 import sc_data
 import sc_install
@@ -96,7 +96,7 @@ def stage_release_asset(repo, asset_name, exe_name, stage_name):
     return staged
 def ask_offline_selection(dest_arg):
     """The console bundle menu: destination, the tools and container assets, each found model."""
-    menu = sc_cli.load_setup()
+    menu = cli.load_setup()
     saved = util.read_json(sc_paths.SETUP_PATH)
     if not isinstance(saved, dict):
         saved = {}
@@ -104,20 +104,20 @@ def ask_offline_selection(dest_arg):
     if dest_arg:
         dest = dest_arg
     else:
-        dest = sc_cli.prompt_text(menu.OFFLINE_QUESTIONS["dest"], util.default_bundle_folder())
+        dest = cli.prompt_text(menu.OFFLINE_QUESTIONS["dest"], util.default_bundle_folder())
 
     items = {
-        "strata": sc_cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["strata"], True),
-        "opencode": sc_cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["opencode"], True),
-        "ripgrep": sc_cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["ripgrep"], True),
-        "containers": sc_cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["containers"], True),
+        "strata": cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["strata"], True),
+        "opencode": cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["opencode"], True),
+        "ripgrep": cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["ripgrep"], True),
+        "containers": cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["containers"], True),
     }
 
     models = {}
 
     for name, path, gb in sc_system.find_local_models(saved):
         models[name] = {"path": path,
-                        "include": sc_cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["model"] % (name, gb),
+                        "include": cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["model"] % (name, gb),
                                                  True)}
 
     return {"dest": dest, "items": items, "models": models}
@@ -125,13 +125,13 @@ def make_offline_bundle(state):
     console.write_step("Offline installer bundle")
 
     if not state["no_gui"] and not os.environ.get(OFFLINE_SELECTION_ENV):
-        if sc_cli.is_available():
+        if cli.is_available():
             prefill = {}
 
             if state["dest"]:
                 prefill["dest"] = state["dest"]
 
-            sc_cli.spawn_detached_gui(sc_paths.MENU_PATH, {OFFLINE_GUI_CHILD_ENV: json.dumps({"prefill": prefill})})
+            cli.spawn_detached_gui(sc_paths.MENU_PATH, {OFFLINE_GUI_CHILD_ENV: json.dumps({"prefill": prefill})})
 
             console.write_step("Bundle window opened in the background - this command finished; press OK in the window "
                        "and the bundle builds in its own console window")
