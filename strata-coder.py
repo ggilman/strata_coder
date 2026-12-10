@@ -25,12 +25,29 @@ import subprocess
 import sys
 import time
 
+# ----------------------------------------------------------------------------------------------------
+# bootstrap: brand first, then paths, then everything else
+# ----------------------------------------------------------------------------------------------------
+
 # The big data tables and embedded script texts live in this folder's
 # sc_data.py; make sure it is importable even when this file itself was
 # loaded by path (setup.py, status.py, and the offline reconstruct do that).
-_SC_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
-if _SC_SELF_DIR not in sys.path:
-    sys.path.insert(0, _SC_SELF_DIR)
+_SELF_DIR = os.path.dirname(os.path.abspath(__file__))
+_LIB_DIR = os.path.join(_SELF_DIR, "localcode_lib")
+for _p in (_SELF_DIR, _LIB_DIR):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from localcode_lib import brand  # noqa: E402
+
+brand.configure(brand.BRAND_STRATA)
+
+from localcode_lib import paths  # noqa: E402
+
+paths.PROJECT_SCRIPTS_DIR = _SELF_DIR
+paths.SCRIPT_PATH = os.path.join(_SELF_DIR, "strata-coder.py")
+paths.MENU_PATH = os.path.join(_SELF_DIR, "setup.py")
+paths.STATUS_PATH = os.path.join(_SELF_DIR, "status.py")
 
 from sc_data import (
     VARIANTS,
