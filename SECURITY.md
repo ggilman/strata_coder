@@ -157,8 +157,9 @@ An honest split, because no launcher script can claim the whole security picture
 1. **First-download trust**: hashes pin artifacts from the moment they are fetched; a
    compromised *initial* fetch is caught only by the source's published hash (GitHub
    releases) — GGUF weights have no out-of-band hash to compare against at download time.
-2. **Environment-passed key**: visible in process listings to other local accounts; mitigated
-   by isolation modes, inherent to the design otherwise.
+2. **Environment-passed key**: readable by other local processes running as the same user
+   (it is no longer on a command line); mitigated by isolation modes, inherent to the
+   design otherwise.
 3. **Single-user by design**: no accounts, no per-user authorization, no audit of *who* used
    the key — every local process that can read `%LOCALAPPDATA%` under the same user can use
    the model. That is the OS's boundary, not the tool's.

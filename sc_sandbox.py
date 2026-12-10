@@ -11,9 +11,6 @@ import shutil
 import signal
 import subprocess
 import time
-import sys
-if sys.platform == "win32":
-    import winreg
 import sc_console
 import sc_util
 import sc_server

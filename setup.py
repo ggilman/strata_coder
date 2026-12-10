@@ -318,10 +318,13 @@ def isolation_info(which):
     return texts.get(which, "")
 
 
-# single source for the isolation modes: these rows drive the console menus
+# the isolation modes for everything in this file: the console menus
 # (isolation_options()/strata_isolation_options()), the GUI radio columns, and
-# the saved-value validation below. wsl is Windows-only (that is where WSL
-# exists); "local" applies to OpenCode alone - Strata cannot run in it.
+# the saved-value validation below all derive from these rows. (strata-coder.py
+# keeps its own platform-independent value lists for the argparse choices in
+# sc_data.ISOLATION_CHOICES/STRATA_ISOLATION_CHOICES; keep the values in sync.)
+# wsl is Windows-only (that is where WSL exists); "local" applies to OpenCode
+# alone - Strata cannot run in it.
 ISOLATION_ROWS = (
     {"value": "none", "name": "None", "gui": "None", "allow_strata": True,
      "label": "None - nothing extra",
