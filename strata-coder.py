@@ -75,41 +75,28 @@ from sc_data import (
     WSL_STRATA_LAUNCHER_SH,
 )
 from sc_paths import (  # noqa: E402
-    IS_WINDOWS, PROJECT_DIR, APP_DIR, STRATA_SETTINGS_PATH, OPENCODE_DIR, OPENCODE_EXE, OPENCODE_CFG, STATE_PATH, SETUP_PATH, DOWNLOAD_DIR, LOG_DIR, UNPACK_DIR, RG_DIR, RG_EXE, SANDBOX_DIR, WSL_DIR, RG_ASSET_FILTER, SCRIPT_PATH, MENU_PATH,
-    STATUS_PATH, API_KEY_PATH, MODEL_INTEGRITY_PATH,
+    IS_WINDOWS, PROJECT_DIR, APP_DIR, STRATA_SETTINGS_PATH, OPENCODE_DIR, OPENCODE_EXE, OPENCODE_CFG, STATE_PATH, SETUP_PATH, LOG_DIR, UNPACK_DIR, RG_DIR, RG_EXE, SANDBOX_DIR, WSL_DIR, SCRIPT_PATH, MENU_PATH, STATUS_PATH,
 )
 from localcode_lib.util import (  # noqa: E402
     read_json,
     write_text_file,
-    update_profile_block,
     get_int_setting,
     saved_isolation,
     saved_engine_isolation,
-    default_model_folder,
     saved_setup_port,
-    default_bundle_folder,
     save_state,
     run_native,
     existing_ancestor,
-    http_head_size,
-    sha256_of,
-    asset_digest_sha256,
-    _verify_sha256,
-    download_file,
-    _is_within_directory,
-    extract_archive,
-    get_downloaded_file,
-    find_matching_file,
     get_latest_release,
-    get_release_by_tag,
     check_repo_update,
     self_update_code,
     is_safe_version,
-    sanitize_version_tag,
     same_release_version,
-    install_tool_from_release,
+    install_ripgrep,
+    install_opencode,
     show_log_tail,
-    SAFE_VERSION_RE,
+    ISOLATION_CHOICES,
+    ENGINE_ISOLATION_CHOICES,
 )
 
 from localcode_lib.server import (  # noqa: E402
@@ -122,13 +109,14 @@ from localcode_lib.server import (  # noqa: E402
     server_port,
     wait_server_ready,
     load_api_key,
-    api_key_headers,
     load_api_key_settings,
     save_api_key_settings,
-    rotate_api_key,
-    protect_private_file,
+    ensure_api_key,
     API_KEY_ROTATE_DEFAULT_DAYS,
 )
+
+from localcode_lib import integrity  # noqa: E402
+from localcode_lib import opencode as opencode_mod  # noqa: E402
 
 from sc_system import (  # noqa: E402
     grade_variant,
@@ -284,7 +272,6 @@ from localcode_lib.cli import (  # noqa: E402
 )
 
 from sc_install import (  # noqa: E402
-    install_ripgrep,
     test_setup_drift,
     strata_install_dir,
     strata_setup_script,
@@ -338,8 +325,6 @@ from sc_data import (  # noqa: E402  (constants moved in the split; re-exported)
     WSL_DEBIAN_MIRROR,
     WSL_DISTRO_ENV,
     PINNED_STRATA,
-    STRATA_REPO,
-    CODER_REPO,
     CODER_VERSION,
     MIN_VRAM_MIB,
     MIN_DRIVER,
@@ -353,16 +338,12 @@ from sc_data import (  # noqa: E402  (constants moved in the split; re-exported)
     COMFORTABLE_HEADROOM_GB,
     TIGHT_HEADROOM_GB,
     SSD_BUDGET_RAM_GB,
-    ISOLATION_CHOICES,
-    STRATA_ISOLATION_CHOICES,
     CONTAINER_ISOLATIONS,
     LOG_KEEP,
     DEFAULT_PORT,
     PORT_MIN,
     PORT_MAX,
     DEFAULT_CONTEXT_LIMIT,
-    MAX_OUTPUT_LIMIT,
-    MIN_OUTPUT_LIMIT,
 )
 
 
@@ -503,7 +484,7 @@ def parse_args():
     parser.add_argument("-Setup", dest="setup", action="store_true")
     parser.add_argument("-RotateApiKey", dest="rotate_api_key", action="store_true")
     parser.add_argument("-Isolation", dest="isolation", choices=ISOLATION_CHOICES)
-    parser.add_argument("-StrataIsolation", dest="strata_isolation", choices=STRATA_ISOLATION_CHOICES)
+    parser.add_argument("-StrataIsolation", dest="strata_isolation", choices=ENGINE_ISOLATION_CHOICES)
     parser.add_argument("-Alias", dest="alias", action="store_true")
     parser.add_argument("-AliasShell", dest="alias_shell")
     parser.add_argument("-Help", "--help", "-h", dest="help", action="store_true")
@@ -629,114 +610,14 @@ def _model_shard_paths(variant, data_dir):
     return sorted(found)
 
 
-def check_model_integrity(variant, data_dir):
-    manifest = read_json(MODEL_INTEGRITY_PATH)
-    recorded = manifest.get("files") if isinstance(manifest, dict) else None
-
-    if not isinstance(recorded, dict):
-        recorded = {}
-
-    shards = _model_shard_paths(variant, data_dir)
-
-    if not shards:
-        # every file of this model is gone: drop their fingerprints (only those whose
-        # paths no longer exist) so a fresh download re-baselines from a clean slate
-        # instead of failing a hash comparison against the old files
-        gone = [key for key in recorded if not os.path.exists(key)]
-        if gone:
-            for key in gone:
-                recorded.pop(key, None)
-            try:
-                os.makedirs(APP_DIR, exist_ok=True)
-                write_text_file(MODEL_INTEGRITY_PATH, json.dumps({"files": recorded}, indent=2))
-            except OSError:
-                pass
-        return
-
-    current = {os.path.abspath(path): path for path in shards}
-    had_entries = bool(recorded)
-    pruned = False
-
-    # drop fingerprints only of files that are gone from disk. Records of files that
-    # still exist but are not part of the current model (another model's shards) are
-    # kept: pruning them would re-baseline them without comparison, accepting files
-    # altered while their model was inactive the next time that model is selected.
-    for stale in [key for key in recorded if key not in current]:
-        if os.path.exists(stale):
-            continue
-        recorded.pop(stale, None)
-        pruned = True
-
-    to_hash = []
-    trusted = 0
-
-    for key, path in sorted(current.items()):
-        entry = recorded.get(key)
-
-        try:
-            st = os.stat(path)
-        except OSError:
-            st = None
-
-        if (isinstance(entry, dict) and st is not None
-                and entry.get("size") == st.st_size
-                and abs(float(entry.get("mtime") or 0) - st.st_mtime) < 1e-6):
-            trusted += 1
-            continue
-
-        to_hash.append((key, path, entry))
-
-    changed = False
-
-    if to_hash:
-        write_info("fingerprinting %d model file%s with sha256%s"
-                   % (len(to_hash), "" if len(to_hash) == 1 else "s",
-                      " (first run only; large models can take several minutes)" if not had_entries
-                      else " (changed files are re-checked)"))
-
-    last_beat = 0.0
-
-    for count, (key, path, entry) in enumerate(to_hash, 1):
-        now = time.time()
-        if now - last_beat >= 5:
-            last_beat = now
-            write_info("  hashed %d of %d files" % (count - 1, len(to_hash)))
-
-        try:
-            digest = sha256_of(path)
-        except OSError as exc:
-            write_warn("could not fingerprint the model file %s (%s)" % (path, exc))
-            continue
-
-        if isinstance(entry, dict) and entry.get("sha256") and entry["sha256"] != digest:
-            fail("the model file %s does not match the sha256 fingerprint recorded when it "
-                 "was downloaded; it may be corrupted or altered." % path,
-                 "Delete the file and run again to download it afresh.")
-
-        try:
-            st = os.stat(path)
-        except OSError:
-            st = None
-
-        recorded[key] = {"size": st.st_size if st else 0,
-                         "mtime": st.st_mtime if st else 0,
-                         "sha256": digest}
-        changed = True
-
-    if not had_entries:
-        write_ok("recorded sha256 fingerprints of %d model files in %s"
-                 % (len(recorded), MODEL_INTEGRITY_PATH))
-    elif not to_hash:
-        write_ok("model files match their recorded sha256 fingerprints (%d files)" % trusted)
-    else:
-        write_ok("model files re-verified: sha256 fingerprints match (%d files)" % len(shards))
-
-    if changed or pruned or len(recorded) != len(current):
-        try:
-            os.makedirs(APP_DIR, exist_ok=True)
-            write_text_file(MODEL_INTEGRITY_PATH, json.dumps({"files": recorded}, indent=2))
-        except OSError as exc:
-            write_warn("could not save the model fingerprints (%s)" % exc)
+def check_model_integrity(tag, variant, data_dir):
+    """the sha256 fingerprint check of the model's shard files. The policy lives
+    in localcode_lib.integrity (size+mtime trust without a re-hash, re-hash what
+    changed, fail the run on a sha256 mismatch, prune records of files gone from
+    disk); the entry only supplies the shard list (project naming) and the tag.
+    The manifest is per-tag now: a manifest written by the old flat format is
+    not read, so the first run after the migration re-hashes once and rewrites."""
+    integrity.check_sha256(tag, _model_shard_paths(variant, data_dir))
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -903,10 +784,9 @@ def _phase_launch(run):
                    "stopped manually: strata-coder -Stop (or scode -Stop)")
         sys.exit(0)
 
-    write_step("Opening OpenCode in a %s sandbox from %s"
-               % ((run.sandbox_backend["label"] if run.sandbox_backend else "WSL"), PROJECT_DIR)
-               if (run.sandbox_backend or run.wsl_handle)
-               else "Opening OpenCode in " + PROJECT_DIR)
+    if run.sandbox_backend or run.wsl_handle:
+        write_step("Opening OpenCode in a %s sandbox from %s"
+                   % (run.sandbox_backend["label"] if run.sandbox_backend else "WSL", PROJECT_DIR))
 
     os.environ["OPENCODE_CONFIG"] = OPENCODE_CFG
     os.environ["OPENCODE_CONFIG_DIR"] = APP_DIR
@@ -981,7 +861,13 @@ def _phase_launch(run):
         elif run.wsl_handle:
             run_opencode_wsl(run.wsl_handle, run.port, run.open_code_json)
         else:
-            subprocess.run([OPENCODE_EXE, "--standalone", PROJECT_DIR], cwd=PROJECT_DIR)
+            # the library launcher copies the environment (the sinkhole vars set
+            # above flow through), pins OPENCODE_CONFIG_DIR at the project's app
+            # dir and adds the ripgrep folder to PATH itself
+            opencode_mod.launch_opencode(
+                PROJECT_DIR, OPENCODE_EXE, OPENCODE_CFG, APP_DIR,
+                rg_exe=RG_EXE,
+                fail_hint="Run %s -Setup to (re)install it." % brand.get().alias)
     finally:
         reset_terminal_mouse()
         os.environ.pop("OPENCODE_CONFIG_CONTENT", None)
@@ -1057,38 +943,15 @@ def _phase_verify_and_config(run):
     except (TypeError, ValueError):
         pass
 
-    output_limit = min(MAX_OUTPUT_LIMIT, max(MIN_OUTPUT_LIMIT, context_limit // 4))
-
-    open_code_config = {
-        "$schema": "https://opencode.ai/config.json",
-        "provider": {
-            "strata": {
-                "npm": "@ai-sdk/openai-compatible",
-                "name": "Strata (local)",
-                "options": {
-                    "baseURL": "http://127.0.0.1:%d/v1" % run.port,
-                    "apiKey": run.api_key or "local",
-                },
-                "models": {
-                    run.model_id: {
-                        "name": display_name,
-                        "limit": {
-                            "context": context_limit,
-                            "output": output_limit,
-                        },
-                    }
-                },
-            }
-        },
-        "model": "strata/%s" % run.model_id,
-        "small_model": "strata/%s" % run.model_id,
-        "enabled_providers": ["strata"],
-        "share": "disabled",
-        "autoupdate": False,
-    }
-
-    if run.isolation != "none":
-        open_code_config["permission"] = offline_permission_block()
+    # the shared builder: one local provider, one model, sharing disabled, the
+    # output limit derived from the context limit, owner-only when written
+    open_code_config = opencode_mod.build_opencode_config(
+        "strata",
+        "%s (local)" % brand.get().engine_display,
+        run.model_id,
+        display_name,
+        run.port, run.api_key, context_limit,
+        permission_block=offline_permission_block() if run.isolation != "none" else None)
 
     run.open_code_json = json.dumps(open_code_config, indent=2)
 
@@ -1104,10 +967,9 @@ def _phase_verify_and_config(run):
                 pass
 
         if old_open_code_json.strip() != run.open_code_json.strip():
-            write_text_file(OPENCODE_CFG, run.open_code_json)
             # the config carries the API key, so it gets the same owner-only
-            # protection as the key file itself
-            protect_private_file(OPENCODE_CFG)
+            # protection as the key file itself (write_config_file does both)
+            opencode_mod.write_config_file(OPENCODE_CFG, open_code_config)
             write_ok("OpenCode config written: " + OPENCODE_CFG)
         else:
             write_skip("OpenCode config is already current")
@@ -1151,47 +1013,30 @@ def _phase_server(run):
     run.api_key = None
 
     if use_api_key:
-        run.api_key = load_api_key()
-        created = settings.get("createdAt")
-        rotate_due = (isinstance(rotate_days, int) and rotate_days > 0
-                      and isinstance(created, (int, float)) and not isinstance(created, bool)
-                      and time.time() - float(created) >= rotate_days * 86400)
+        old_key = load_api_key()
 
-        if run.state["rotate_api_key"] and not run.api_key:
+        if run.state["rotate_api_key"] and not old_key:
             write_warn("-RotateApiKey needs an API key, but none is configured; a new one "
                        "will be generated")
 
-        if run.state["rotate_api_key"] or rotate_due or not run.api_key:
-            fresh = rotate_api_key()
+        # the shared policy makes the generate/rotate decision (first use, the
+        # recorded rotation window, -RotateApiKey) with the shared messages
+        run.api_key = ensure_api_key(force=run.state["rotate_api_key"])
 
-            if fresh:
-                run.api_key = fresh
+        if run.api_key and run.api_key != old_key:
+            if run.server_running:
+                # the running server still enforces the old key, so every client
+                # using the new one would get 401: stop it and let the startup
+                # below bring it back with the new key
+                write_info("stopping the running server so it picks up the new key")
+                stop_strata_servers(run.port)
+                run.server_running = False
+        elif run.api_key:
+            created = settings.get("createdAt")
 
-                if run.server_running:
-                    # the running server still enforces the old key, so every client
-                    # using the new one would get 401: stop it and let the startup
-                    # below bring it back with the new key
-                    write_info("stopping the running server so it picks up the new key")
-                    stop_strata_servers(run.port)
-                    run.server_running = False
-
-                if run.state["rotate_api_key"]:
-                    write_ok("rotated the API key; the new key is stored in " + API_KEY_PATH)
-                elif rotate_due:
-                    write_ok("the API key passed its %d-day rotation window; generated a "
-                             "new one, stored in %s" % (rotate_days, API_KEY_PATH))
-                else:
-                    write_ok("generated an API key and stored it in " + API_KEY_PATH
-                             + " (it stays on this PC and is never committed to git)")
-            else:
-                if not run.api_key:
-                    write_warn("the API key could not be stored in %s" % API_KEY_PATH)
-                else:
-                    write_warn("the API key could not be stored in %s; keeping the existing "
-                               "key" % API_KEY_PATH)
-        elif run.api_key and (not isinstance(created, (int, float)) or isinstance(created, bool)):
-            # a key that predates rotation tracking: start the window from now
-            save_api_key_settings(createdAt=int(time.time()))
+            if not isinstance(created, (int, float)) or isinstance(created, bool):
+                # a key that predates rotation tracking: start the window from now
+                save_api_key_settings(createdAt=int(time.time()))
     else:
         if run.state["rotate_api_key"]:
             write_warn("-RotateApiKey was ignored: no API key is configured")
@@ -1376,7 +1221,7 @@ def _phase_setup_and_integrity(run):
 
     # the model is configured and about to be served: make sure the shards on disk
     # still match the sha256 fingerprints recorded when they were downloaded
-    check_model_integrity(run.variant, run.data_dir)
+    check_model_integrity(run.tag, run.variant, run.data_dir)
 
 
 def _phase_wsl_sandbox_prep(run):
@@ -1476,7 +1321,14 @@ def _phase_ripgrep_install(run):
     if not run.rg_present or run.rg_release:
         write_step("Updating ripgrep" if run.rg_release else "Installing ripgrep")
 
-        install_ripgrep(run.rg_release)
+        # the shared installer stages, verifies and replaces atomically and
+        # records the version; the entry keeps the step/skip wording and the
+        # success line
+        release = install_ripgrep(run.rg_release, fail_hint="OpenCode content search will be slower")
+
+        if release:
+            write_ok("ripgrep %s is ready at %s"
+                     % (str(release.get("tag_name") or "").strip() or "unknown", RG_EXE))
     else:
         write_skip("ripgrep already installed")
 
@@ -1488,98 +1340,17 @@ def _phase_opencode_install(run):
     elif not run.open_code_present or run.open_code_release:
         write_step("Updating OpenCode" if run.open_code_release else "Installing OpenCode")
 
-        release = run.open_code_release or get_latest_release("anomalyco/opencode")
+        # the shared installer picks the baseline asset when the CPU has no
+        # AVX2, stages and verifies the download, replaces atomically and
+        # records the version; the entry keeps the step/skip wording
+        release = install_opencode(release=run.open_code_release,
+                                   baseline=run.spec["avx2"] is False)
 
-        if not isinstance(release, dict):
-            fail("could not contact GitHub for the OpenCode release.",
+        if not release:
+            fail("could not install OpenCode.",
                  "Check network access and run the script again.")
 
-        release_tag = release.get("tag_name")
-        if not is_safe_version(release_tag):
-            fail("the OpenCode release tag '%s' is not a safe version string."
-                 % _clean_server_text(release_tag))
-
-        if run.spec["avx2"] is False:
-            asset_name = "opencode-windows-x64-baseline.zip" if IS_WINDOWS \
-                else "opencode-linux-x64-baseline.tar.gz"
-        else:
-            asset_name = "opencode-windows-x64.zip" if IS_WINDOWS \
-                else "opencode-linux-x64.tar.gz"
-
-        assets = release.get("assets") if isinstance(release.get("assets"), list) else []
-        asset = next(
-            (a for a in assets if isinstance(a, dict) and a.get("name") == asset_name
-             and isinstance(a.get("browser_download_url"), str)),
-            None,
-        )
-
-        if not asset:
-            fail("OpenCode release %s does not contain %s."
-                 % (release_tag, asset_name))
-
-        zip_path = os.path.join(DOWNLOAD_DIR, asset_name)
-        stage = os.path.join(APP_DIR, "opencode-unpack")
-
-        try:
-            staged_exe = get_downloaded_file(
-                asset["browser_download_url"], zip_path, stage,
-                "opencode.exe" if IS_WINDOWS else "opencode",
-                asset_digest_sha256(asset))
-        except Exception as exc:
-            fail("the OpenCode archive could not be prepared (%s); it was removed." % exc,
-                 "Run the script again to download a fresh copy.")
-
-        os.makedirs(OPENCODE_DIR, exist_ok=True)
-        if console._is_symlink_or_reparse(OPENCODE_DIR) or console._is_symlink_or_reparse(OPENCODE_EXE):
-            shutil.rmtree(stage, ignore_errors=True)
-            fail("refusing to install opencode into a symlink or reparse point: %s" % OPENCODE_EXE)
-
-        old_exe = OPENCODE_EXE + ".old"
-        if console._is_symlink_or_reparse(old_exe):
-            try:
-                os.remove(old_exe)
-            except OSError:
-                pass
-
-        if os.path.isfile(old_exe):
-            try:
-                os.remove(old_exe)
-            except OSError:
-                pass
-
-        if os.path.isfile(OPENCODE_EXE):
-            if os.path.isfile(old_exe):
-                old_exe = "%s.%s.old" % (OPENCODE_EXE, time.strftime("%Y%m%d%H%M%S"))
-
-            try:
-                os.replace(OPENCODE_EXE, old_exe)
-            except OSError:
-                pass
-
-        try:
-            shutil.move(staged_exe, OPENCODE_EXE)
-        except Exception as exc:
-            if os.path.isfile(old_exe):
-                try:
-                    os.replace(old_exe, OPENCODE_EXE)
-                except OSError:
-                    pass
-
-            fail("could not install opencode (%s)." % exc)
-
-        if not IS_WINDOWS:
-            try:
-                os.chmod(OPENCODE_EXE, 0o755)
-            except OSError:
-                pass
-
-        shutil.rmtree(stage, ignore_errors=True)
-        if os.path.isfile(zip_path):
-            os.remove(zip_path)
-
-        save_state({"OpenCodeVersion": release["tag_name"]})
-
-        write_ok("OpenCode %s" % release["tag_name"])
+        write_ok("OpenCode %s" % (release.get("tag_name") or "installed"))
     else:
         write_skip("OpenCode already installed")
 
@@ -1993,7 +1764,7 @@ def _phase_discover(run):
     if not run.strata_present:
         run.strata_target = PINNED_STRATA
     elif run.state["update"]:
-        latest_release = get_latest_release(STRATA_REPO)
+        latest_release = get_latest_release(brand.get().engine_repo)
 
         if not latest_release:
             write_warn("skipping the Strata update check; continuing with the installed version")
@@ -2006,14 +1777,14 @@ def _phase_discover(run):
         else:
             write_ok("Strata is up to date (%s)" % latest_release["tag_name"])
     elif not run.state["check_only"]:
-        newest_strata = check_repo_update(STRATA_REPO, run.strata_version, "engine")
+        newest_strata = check_repo_update(brand.get().engine_repo, run.strata_version, "engine")
 
         if newest_strata:
             write_info("Strata %s is available (%s installed); run strata-coder -Update "
                        "to upgrade" % (newest_strata, run.strata_version))
 
     if not run.state["check_only"]:
-        newest_coder = check_repo_update(CODER_REPO, CODER_VERSION, "coder")
+        newest_coder = check_repo_update(brand.get().coder_repo, CODER_VERSION, "coder")
 
         if newest_coder:
             if run.state["update"] and not os.environ.get("STRATA_CODER_SELF_UPDATED"):

@@ -71,24 +71,6 @@ def _safe_cli_path(path):
     return norm
 
 
-def install_ripgrep(release):
-    release = util.install_tool_from_release(
-        "BurntSushi/ripgrep", release, sc_paths.RG_ASSET_FILTER,
-        "rg.exe" if sc_paths.IS_WINDOWS else "rg", sc_paths.RG_EXE, "ripgrep",
-        "OpenCode content search will be slower")
-
-    if not release or not isinstance(release, dict):
-        return False
-
-    tag_name = str(release.get("tag_name") or "").strip()
-    if tag_name and util.is_safe_version(tag_name):
-        util.save_state({"RipgrepVersion": tag_name})
-
-    console.write_ok("ripgrep %s is ready at %s" % (tag_name or "unknown", sc_paths.RG_EXE))
-
-    return True
-
-
 def test_setup_drift(root, tag, context_tokens, kv_quant, data_dir):
     if not root or not tag:
         return False
