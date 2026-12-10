@@ -382,6 +382,16 @@ def build_offline_bundle(selection):
             trees.append({"root": sc_paths.SANDBOX_DIR, "arc": "sandbox",
                           "exclude_dirs": ("strata-run", "images", "unpack-opencode", "unpack-rg")})
 
+        # the shared library rides along inside scripts/: reconstruct.py restores
+        # scripts/ paths as they are, so the offline machine gets a working
+        # localcode_lib next to the entry (the package only - the submodule's
+        # docs stay out, and __pycache__ never travels)
+        lib_package = os.path.join(scripts_dir, "localcode_lib", "localcode_lib")
+
+        if os.path.isdir(lib_package):
+            trees.append({"root": lib_package, "arc": "scripts/localcode_lib/localcode_lib",
+                          "exclude_dirs": {"__pycache__"}})
+
         offline_mod.write_bundle_zip(dest, file_entries, manifest, trees)
     finally:
         offline_mod.cleanup_staged(staged_downloads)
