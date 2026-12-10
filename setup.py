@@ -318,39 +318,44 @@ def isolation_info(which):
     return texts.get(which, "")
 
 
+# single source for the isolation modes: these rows drive the console menus
+# (isolation_options()/strata_isolation_options()), the GUI radio columns, and
+# the saved-value validation below. wsl is Windows-only (that is where WSL
+# exists); "local" applies to OpenCode alone - Strata cannot run in it.
+ISOLATION_ROWS = (
+    {"value": "none", "name": "None", "gui": "None", "allow_strata": True,
+     "label": "None - nothing extra",
+     "strata_label": "None - run Strata directly on this PC"},
+    {"value": "local", "name": "Local", "gui": "Local Only", "allow_strata": False,
+     "label": "Local Only - block web access for OpenCode on this PC"},
+    {"value": "docker", "name": "Docker", "gui": "Docker", "allow_strata": True,
+     "label": "Docker - OpenCode in a container with no internet",
+     "strata_label": "Docker - Strata in a container with no internet"},
+    {"value": "podman", "name": "Podman", "gui": "Podman", "allow_strata": True,
+     "label": "Podman - the same container wall, Podman engine",
+     "strata_label": "Podman - the same container wall, Podman engine"},
+    {"value": "wsl", "name": "WSL", "gui": "WSL Containers", "allow_strata": True,
+     "windows_only": True,
+     "label": "WSL Containers - the same container inside WSL 2, no container engine",
+     "strata_label": "WSL Containers - Strata in a WSL 2 container, no container engine"},
+)
+
+
+def _isolation_rows_here():
+    return [r for r in ISOLATION_ROWS if not r.get("windows_only") or os.name == "nt"]
+
+
 def isolation_options():
     """the console setup's OpenCode isolation options; WSL Containers is only offered on Windows,
     where WSL exists."""
-    options = [{"value": "none", "name": "None", "label": "None - nothing extra"},
-               {"value": "local", "name": "Local", "label": "Local Only - block web access for "
-                                                            "OpenCode on this PC"},
-               {"value": "docker", "name": "Docker", "label": "Docker - OpenCode in a container "
-                                                              "with no internet"},
-               {"value": "podman", "name": "Podman", "label": "Podman - the same container wall, "
-                                                              "Podman engine"}]
-
-    if os.name == "nt":
-        options.append({"value": "wsl", "name": "WSL",
-                        "label": "WSL Containers - the same container inside WSL 2, "
-                                 "no container engine"})
-
-    return options
+    return [{"value": r["value"], "name": r["name"], "label": r["label"]}
+            for r in _isolation_rows_here()]
 
 
 def strata_isolation_options():
     """the console setup's Strata isolation options (Local Only applies only to OpenCode)."""
-    options = [{"value": "none", "name": "None", "label": "None - run Strata directly on this PC"},
-               {"value": "docker", "name": "Docker", "label": "Docker - Strata in a container "
-                                                              "with no internet"},
-               {"value": "podman", "name": "Podman", "label": "Podman - the same container wall, "
-                                                              "Podman engine"}]
-
-    if os.name == "nt":
-        options.append({"value": "wsl", "name": "WSL",
-                        "label": "WSL Containers - Strata in a WSL 2 container, "
-                                 "no container engine"})
-
-    return options
+    return [{"value": r["value"], "name": r["name"], "label": r["strata_label"]}
+            for r in _isolation_rows_here() if r["allow_strata"]]
 
 
 def start_opencode_info_text():
@@ -698,7 +703,7 @@ def run_setup_gui(sc, overrides=None):
         else sc.saved_setup_port(saved)
     )
 
-    valid_isolations = ("none", "local", "docker", "podman") + (("wsl",) if os.name == "nt" else ())
+    valid_isolations = tuple(r["value"] for r in _isolation_rows_here())
     default_isolation = sc.saved_isolation(saved)
 
     if "isolation" in overrides and isinstance(overrides["isolation"], str):
@@ -707,7 +712,7 @@ def run_setup_gui(sc, overrides=None):
     if default_isolation not in valid_isolations:
         default_isolation = "none"
 
-    valid_strata_isolations = ("none", "docker", "podman") + (("wsl",) if os.name == "nt" else ())
+    valid_strata_isolations = tuple(r["value"] for r in _isolation_rows_here() if r["allow_strata"])
     default_strata_isolation = (
         sc.saved_strata_isolation(saved)
         if hasattr(sc, "saved_strata_isolation")
@@ -987,13 +992,7 @@ def run_setup_gui(sc, overrides=None):
     strata_header = ttk.Label(iso_frame, text="Strata Server", font=("TkDefaultFont", 9, "bold"))
     strata_header.grid(row=0, column=1, sticky="w", padx=(0, 14), pady=(0, 2))
 
-    isolation_rows = [("none", "None", True),
-                      ("local", "Local Only", False),
-                      ("docker", "Docker", True),
-                      ("podman", "Podman", True)]
-
-    if os.name == "nt":
-        isolation_rows.append(("wsl", "WSL Containers", True))
+    isolation_rows = [(r["value"], r["gui"], r["allow_strata"]) for r in _isolation_rows_here()]
 
     opencode_radios = []
     strata_radios = []

@@ -1222,6 +1222,16 @@ def _phase_server(run):
             env["PYTHONUNBUFFERED"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
 
+            # Strata reads STRATA_API_KEY as the default of its --api-key option
+            # (serve/server.py), so the key goes through the environment instead
+            # of the command line, where process listings and EDR/ETW telemetry
+            # can read it. Popping when no key is configured keeps "no key"
+            # deterministic even if the user's shell carries a stale variable.
+            if run.api_key:
+                env["STRATA_API_KEY"] = run.api_key
+            else:
+                env.pop("STRATA_API_KEY", None)
+
             host_bind_args = (
                 sandbox_host_bind_args(run.sandbox_backend, run.sandbox_tool) if run.sandbox_backend else []
             )
@@ -1256,7 +1266,6 @@ def _phase_server(run):
                 server_process = subprocess.Popen(
                     [python, os.path.join(run.strata_root, "serve", "server.py"),
                      "--engine", "strata", "--config", strata_config_path, "--port", str(run.port)] +
-                    (["--api-key", run.api_key] if run.api_key else []) +
                     host_bind_args,
                     cwd=run.strata_root,
                     stdin=subprocess.DEVNULL,

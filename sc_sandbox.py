@@ -644,8 +644,14 @@ def try_load_cached_image(tool, tag, tar_filename, ref_prefix=None):
         return None
 
     sc_console.write_info("loading pre-built container image from %s" % tar_filename)
-    proc = subprocess.run([tool, "load", "-i", tar_path],
-                          capture_output=True, text=True, errors="replace")
+    # a multi-GB image takes a while to unpack; bound it like the build path does
+    try:
+        proc = subprocess.run([tool, "load", "-i", tar_path],
+                              capture_output=True, text=True, errors="replace", timeout=3600)
+    except subprocess.TimeoutExpired:
+        sc_console.write_warn("loading %s did not finish within an hour; treating it as absent"
+                              % tar_filename)
+        return None
     if proc.returncode != 0:
         return None
 
@@ -661,59 +667,83 @@ def try_load_cached_image(tool, tag, tar_filename, ref_prefix=None):
                 return found
 
     return None
-def prune_old_sandbox_images(tool, keep_tag):
-    rc, tags = sc_util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % sc_data.SANDBOX_IMAGE,
+def _prune_old_images(tool, keep_tag, repo):
+    rc, tags = sc_util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % repo,
                                  "--format", "{{.Repository}}:{{.Tag}}"])
 
     for old_tag in tags:
         if old_tag and old_tag != keep_tag:
             sc_util.run_native(tool, ["rmi", old_tag])
-def ensure_sandbox_image(backend, tool, avx2):
-    version = sandbox_opencode_version()
-    tag = sandbox_image_tag(version)
 
+
+def prune_old_sandbox_images(tool, keep_tag):
+    _prune_old_images(tool, keep_tag, sc_data.SANDBOX_IMAGE)
+
+
+def prune_old_strata_sandbox_images(tool, keep_tag):
+    _prune_old_images(tool, keep_tag, sc_data.STRATA_SANDBOX_IMAGE)
+
+
+def _ensure_sandbox_image(backend, tool, tag, repo, cache_tar, noun, prepare_build,
+                          build_note, reuse_existing=False):
+    """The image lifecycle shared by the OpenCode and Strata sandboxes: use the
+    built image, else a cached tarball, else (only on the OpenCode side, and only
+    when no version is known) any existing image of the repo, else build.
+    prepare_build() runs only when a build is actually needed, so an already
+    present image never triggers the staging downloads."""
     rc, _lines = sc_util.run_native(tool, ["image", "inspect", tag])
 
     if rc == 0:
-        sc_console.write_skip("sandbox image is already built (%s)" % tag)
-        prune_old_sandbox_images(tool, tag)
+        sc_console.write_skip("%s is already built (%s)" % (noun, tag))
+        _prune_old_images(tool, tag, repo)
         return tag
 
-    loaded_tag = try_load_cached_image(tool, tag, "opencode-sandbox.tar", ref_prefix=sc_data.SANDBOX_IMAGE)
+    loaded_tag = try_load_cached_image(tool, tag, cache_tar, ref_prefix=repo)
     if loaded_tag:
-        sc_console.write_ok("loaded pre-built sandbox image (%s)" % loaded_tag)
-        prune_old_sandbox_images(tool, loaded_tag)
+        sc_console.write_ok("loaded pre-built %s (%s)" % (noun, loaded_tag))
+        _prune_old_images(tool, loaded_tag, repo)
         return loaded_tag
 
-    if not version:
-        rc, tags = sc_util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % sc_data.SANDBOX_IMAGE,
+    if reuse_existing:
+        rc, tags = sc_util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % repo,
                                      "--format", "{{.Repository}}:{{.Tag}}"])
         for found in tags:
             if found and "<none>" not in found:
-                sc_console.write_skip("using existing sandbox image (%s)" % found)
+                sc_console.write_skip("using existing %s (%s)" % (noun, found))
                 return found
 
-    sc_console.write_info("staging the linux OpenCode and ripgrep binaries for the sandbox image")
+    build = prepare_build()
 
-    try:
-        build = stage_sandbox_binaries(version, avx2)
-    except Exception as exc:
-        sc_console.fail("the sandbox image inputs could not be prepared (%s)." % exc,
-             "Check network access and run the script again.")
-
-    sc_console.write_info("building the sandbox image %s "
-               "(the first build downloads the debian base and the toolchain, so it can take a few minutes)" % tag)
+    sc_console.write_info("building the %s %s%s" % (noun, tag, build_note))
     proc = subprocess.run([tool, "build", "-t", tag, build],
                           capture_output=True, text=True, errors="replace", timeout=3600)
 
     if proc.returncode:
         tail = ((proc.stderr or "") + (proc.stdout or "")).strip().splitlines()[-4:]
-        sc_console.fail("the sandbox image build failed (%s)." % " | ".join(tail),
+        sc_console.fail("the %s build failed (%s)." % (noun, " | ".join(tail)),
              "Check that %s is running and try again." % backend.get("noun", backend["label"]))
 
-    prune_old_sandbox_images(tool, tag)
-
+    _prune_old_images(tool, tag, repo)
     return tag
+
+
+def ensure_sandbox_image(backend, tool, avx2):
+    version = sandbox_opencode_version()
+    tag = sandbox_image_tag(version)
+
+    def stage():
+        sc_console.write_info("staging the linux OpenCode and ripgrep binaries for the sandbox image")
+        try:
+            return stage_sandbox_binaries(version, avx2)
+        except Exception as exc:
+            sc_console.fail("the sandbox image inputs could not be prepared (%s)." % exc,
+                 "Check network access and run the script again.")
+
+    return _ensure_sandbox_image(
+        backend, tool, tag, sc_data.SANDBOX_IMAGE, "opencode-sandbox.tar",
+        "sandbox image", stage,
+        " (the first build downloads the debian base and the toolchain, so it can take a few minutes)",
+        reuse_existing=not version)
 def sandbox_models_reachable(backend, tool, tag, url, api_key=None):
     arguments = (
         ["run", "--rm", "--network", sc_data.SANDBOX_NETWORK] + host_gateway_arguments(backend) +
@@ -725,35 +755,38 @@ def sandbox_models_reachable(backend, tool, tag, url, api_key=None):
     rc, _lines = sc_util.run_native(tool, arguments)
 
     return rc == 0
-def start_sandbox_relay(backend, tool, port):
-    valid_port = sc_server._valid_port(port)
-    if valid_port is None:
-        return False
-
-    sc_util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_RELAY])
+def _start_relay_container(tool, name, run_options, socat_args):
+    """Shared skeleton for both socat relays: drop a stale copy, make sure the
+    relay image exists locally, start the detached container, attach it to the
+    internal network, and clean it up if the attach fails."""
+    sc_util.run_native(tool, ["rm", "-f", name])
 
     rc, _lines = sc_util.run_native(tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
     if rc != 0:
         try_load_cached_image(tool, sc_data.SANDBOX_RELAY_IMAGE, "sandbox-relay.tar")
 
-    rc, lines = sc_util.run_native(tool, [
-        "run", "-d", "--rm", "--name", sc_data.SANDBOX_RELAY,
-        "--security-opt", "no-new-privileges",
-        "--cap-drop", "ALL"] + host_gateway_arguments(backend) +
-        [sc_data.SANDBOX_RELAY_IMAGE,
-         "tcp-listen:%d,fork,reuseaddr" % sc_data.SANDBOX_RELAY_PORT,
-         "tcp-connect:host.docker.internal:%d" % valid_port])
-
+    rc, _lines = sc_util.run_native(tool, ["run", "-d", "--rm", "--name", name] + run_options +
+                                    [sc_data.SANDBOX_RELAY_IMAGE] + socat_args)
     if rc != 0:
         return False
 
-    rc, _lines = sc_util.run_native(tool, ["network", "connect", sc_data.SANDBOX_NETWORK, sc_data.SANDBOX_RELAY])
-
+    rc, _lines = sc_util.run_native(tool, ["network", "connect", sc_data.SANDBOX_NETWORK, name])
     if rc != 0:
-        sc_util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_RELAY])
+        sc_util.run_native(tool, ["rm", "-f", name])
         return False
 
     return True
+
+def start_sandbox_relay(backend, tool, port):
+    valid_port = sc_server._valid_port(port)
+    if valid_port is None:
+        return False
+
+    return _start_relay_container(
+        tool, sc_data.SANDBOX_RELAY,
+        ["--security-opt", "no-new-privileges", "--cap-drop", "ALL"] + host_gateway_arguments(backend),
+        ["tcp-listen:%d,fork,reuseaddr" % sc_data.SANDBOX_RELAY_PORT,
+         "tcp-connect:host.docker.internal:%d" % valid_port])
 def sandbox_config_content(open_code_json, base_url, port):
     config = json.loads(open_code_json)
 
@@ -1222,45 +1255,20 @@ def run_opencode_wsl(handle, port, open_code_json):
 def strata_sandbox_image_tag(strata_version):
     return "%s:%s-%s" % (sc_data.STRATA_SANDBOX_IMAGE, sc_util.sanitize_version_tag(strata_version) or "latest",
                          sc_data.STRATA_SANDBOX_IMAGE_REVISION)
-def prune_old_strata_sandbox_images(tool, keep_tag):
-    rc, tags = sc_util.run_native(tool, ["image", "ls", "--filter", "reference=%s" % sc_data.STRATA_SANDBOX_IMAGE,
-                                 "--format", "{{.Repository}}:{{.Tag}}"])
 
-    for old_tag in tags:
-        if old_tag and old_tag != keep_tag:
-            sc_util.run_native(tool, ["rmi", old_tag])
 def ensure_strata_sandbox_image(backend, tool, strata_version):
     tag = strata_sandbox_image_tag(strata_version)
 
-    rc, _lines = sc_util.run_native(tool, ["image", "inspect", tag])
+    def stage():
+        build = os.path.join(sc_paths.SANDBOX_DIR, "strata-build")
+        os.makedirs(build, exist_ok=True)
+        sc_util.write_text_file(os.path.join(build, "Dockerfile"), sc_data.STRATA_SANDBOX_DOCKERFILE)
+        return build
 
-    if rc == 0:
-        sc_console.write_skip("Strata sandbox image is already built (%s)" % tag)
-        prune_old_strata_sandbox_images(tool, tag)
-        return tag
-
-    loaded_tag = try_load_cached_image(tool, tag, "strata-sandbox.tar", ref_prefix=sc_data.STRATA_SANDBOX_IMAGE)
-    if loaded_tag:
-        sc_console.write_ok("loaded pre-built Strata sandbox image (%s)" % loaded_tag)
-        prune_old_strata_sandbox_images(tool, loaded_tag)
-        return loaded_tag
-
-    build = os.path.join(sc_paths.SANDBOX_DIR, "strata-build")
-    os.makedirs(build, exist_ok=True)
-    sc_util.write_text_file(os.path.join(build, "Dockerfile"), sc_data.STRATA_SANDBOX_DOCKERFILE)
-
-    sc_console.write_info("building the Strata sandbox image %s "
-               "(the first build downloads the debian base and Python runtime packages)" % tag)
-    proc = subprocess.run([tool, "build", "-t", tag, build],
-                          capture_output=True, text=True, errors="replace", timeout=3600)
-
-    if proc.returncode:
-        tail = ((proc.stderr or "") + (proc.stdout or "")).strip().splitlines()[-4:]
-        sc_console.fail("the Strata sandbox image build failed (%s)." % " | ".join(tail),
-             "Check that %s is running and try again." % backend.get("noun", backend["label"]))
-
-    prune_old_strata_sandbox_images(tool, tag)
-    return tag
+    return _ensure_sandbox_image(
+        backend, tool, tag, sc_data.STRATA_SANDBOX_IMAGE, "strata-sandbox.tar",
+        "Strata sandbox image", stage,
+        " (the first build downloads the debian base and Python runtime packages)")
 def _parse_config_component_shape(strata_config):
     if not isinstance(strata_config, dict):
         return None, "strata"
@@ -1554,31 +1562,12 @@ def start_strata_host_relay(tool, port):
     if valid_port is None:
         return False
 
-    sc_util.run_native(tool, ["rm", "-f", sc_data.STRATA_SANDBOX_HOST_RELAY])
-
-    rc, _lines = sc_util.run_native(tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
-    if rc != 0:
-        try_load_cached_image(tool, sc_data.SANDBOX_RELAY_IMAGE, "sandbox-relay.tar")
-
-    rc, _lines = sc_util.run_native(tool, [
-        "run", "-d", "--rm", "--name", sc_data.STRATA_SANDBOX_HOST_RELAY,
-        "--security-opt", "no-new-privileges",
-        "-p", "127.0.0.1:%d:%d" % (valid_port, valid_port),
-        sc_data.SANDBOX_RELAY_IMAGE,
-        "tcp-listen:%d,fork,reuseaddr" % valid_port,
-        "tcp-connect:%s:%d" % (sc_data.STRATA_SANDBOX_CONTAINER, valid_port),
-    ])
-
-    if rc != 0:
-        return False
-
-    rc, _lines = sc_util.run_native(tool, ["network", "connect", sc_data.SANDBOX_NETWORK, sc_data.STRATA_SANDBOX_HOST_RELAY])
-
-    if rc != 0:
-        sc_util.run_native(tool, ["rm", "-f", sc_data.STRATA_SANDBOX_HOST_RELAY])
-        return False
-
-    return True
+    return _start_relay_container(
+        tool, sc_data.STRATA_SANDBOX_HOST_RELAY,
+        ["--security-opt", "no-new-privileges",
+         "-p", "127.0.0.1:%d:%d" % (valid_port, valid_port)],
+        ["tcp-listen:%d,fork,reuseaddr" % valid_port,
+         "tcp-connect:%s:%d" % (sc_data.STRATA_SANDBOX_CONTAINER, valid_port)])
 def start_strata_container_server(backend_name, image_tag, strata_root, tag, strata_config, port, server_log):
     valid_port = sc_server._valid_port(port)
     if valid_port is None:
