@@ -20,8 +20,10 @@ belongs to the environment — is documented in [SECURITY.md](SECURITY.md).
    permanent location, e.g.:
 
    ```
-   git clone https://github.com/ggilman/strata_coder.git D:\tools\strata_coder
+   git clone --recurse-submodules https://github.com/ggilman/strata_coder.git D:\tools\strata_coder
    ```
+
+   (The shared engine code lives in the `localcode_lib` submodule.)
 
 2. Run the setup once, from PowerShell, Git Bash, or Command Prompt:
 
@@ -39,16 +41,17 @@ belongs to the environment — is documented in [SECURITY.md](SECURITY.md).
    the `scode` shortcut, and run `scode` to start using it.
 
 The repo is three scripts that must stay in the same folder — `strata-coder.py` (the command
-itself), `setup.py` (the setup menu, its GUI, and all the menu text), and `status.py` (the status
-dashboard and its GUI) — plus the `sc_*.py` companion modules `strata-coder.py` imports
-(`sc_data.py`, `sc_console.py`, `sc_paths.py`, `sc_util.py`, `sc_server.py`, `sc_system.py`,
-`sc_sandbox.py`, `sc_cli.py`, `sc_install.py`, `sc_offline.py`). Keep every file in one folder;
-do not move the companions into a subfolder. Because you cloned the repo, `strata-coder -Update`
+itself), `setup.py` (the setup menu text and option builders), and `status.py` (the status dashboard) —
+plus the project-side modules `strata-coder.py` imports (`sc_data.py`, `sc_paths.py`, `sc_engine.py`,
+`sc_system.py`, `sc_sandbox.py`, `sc_install.py`, `sc_offline.py`) and the shared library in the
+`localcode_lib/` git submodule (console, downloads, probing, prompts, alias install, server/key
+management, isolation, the offline bundle). Keep every file in one folder; do not move the modules or
+the submodule into a subfolder. Because you cloned the repo, `strata-coder -Update`
 later refreshes these scripts too — no re-clone needed.
 
 **Or skip git entirely and install from the release zip in a single line.** From PowerShell this
-downloads the `strata_coder.zip` asset of the newest release (a flat archive - the scripts sit at
-its root), unpacks it into `%USERPROFILE%\strata_coder`, and runs the setup:
+downloads the `strata_coder.zip` asset of the newest release (a flat archive - the scripts sit at its
+root with the `localcode_lib/` package beside them), unpacks it into `%USERPROFILE%\strata_coder`, and runs the setup:
 
 ```
 curl.exe -sSL https://github.com/ggilman/strata_coder/releases/latest/download/strata_coder.zip -o $env:TEMP\strata_coder.zip; Expand-Archive $env:TEMP\strata_coder.zip $env:USERPROFILE\strata_coder -Force; python $env:USERPROFILE\strata_coder\strata-coder.py -Setup
@@ -57,7 +60,9 @@ curl.exe -sSL https://github.com/ggilman/strata_coder/releases/latest/download/s
 `curl.exe` (not the `curl` alias) so it works in every PowerShell; point the destination at another
 folder if you prefer. `-Update` works the same from a zip install: with no `.git` present it swaps
 in the newer release archive's scripts instead of running `git pull --ff-only`. Every release
-carries the `strata_coder.zip` asset (a flat `git archive` of the tagged tree) that this line uses.
+carries the `strata_coder.zip` asset (a flat archive of the tagged tree with `localcode_lib/`
+included - a plain `git archive` leaves the submodule out, so the release build has to add it)
+that this line uses.
 
 ## Daily use
 
@@ -343,7 +348,7 @@ model config), OpenCode, ripgrep, `setup.json` (both isolation settings included
 the container assets under `containers\` (`opencode-sandbox.tar`, `strata-sandbox.tar`, `sandbox-relay.tar` —
 reconstruct.py loads them into Docker or Podman when one is running, and otherwise leaves them under
 `strata-coder\sandbox\images` for the first sandboxed run to pick up), and the scripts
-(including every `sc_*.py` companion) — plus
+(all `sc_*.py` modules, plus the `localcode_lib/` package the entry imports) — plus
 the chosen model folders copied **loose** beside the zip (too big to zip), a `models` folder that is
 kept even when empty (drop GGUF folders you copied off by hand into it), `reconstruct.py`, and
 `README-offline.txt`. When no models were chosen the run says so: without models anywhere the offline
@@ -377,7 +382,7 @@ machine's GPU is very different, a `-Setup` run on a networked machine is the wa
    `%LOCALAPPDATA%\strata-coder\setup.json`; `strata-coder -Setup` asks for them again and re-saves the file, and
    every other run reads them to fill in whatever the command line did not decide.
 4. **Installs** Strata, the model, OpenCode, and [ripgrep](https://github.com/BurntSushi/ripgrep) into `%LOCALAPPDATA%\strata-coder\`. If interrupted, run it again and the download resumes. Once the model files are in place, the run records a sha256 fingerprint of each GGUF shard in `%LOCALAPPDATA%\strata-coder\model_integrity.json` and re-checks them on later runs — an unchanged size and mtime is trusted without re-hashing, a changed file is re-hashed, and a fingerprint mismatch stops the run before the server loads the model (delete the file and run again to re-download). ripgrep is the `rg` command OpenCode uses for content search; its folder is added to `PATH` when OpenCode starts, and a failed ripgrep download is only a warning (search still works, just slower).
-5. **Starts the server** hidden on `http://127.0.0.1:8080/v1`, with its output in `%LOCALAPPDATA%\strata-coder\logs\server.log`. The server is OpenAI- and Anthropic-compatible. Because it speaks plain HTTP, protecting its `/v1` endpoints with an API key is the safer choice: the first run suggests generating a random key and records the answer in `%LOCALAPPDATA%\strata-coder\api_key_setting.json`, so you are only ever asked once. With the suggestion accepted the key is stored in `%LOCALAPPDATA%\strata-coder\api_key` (in the user app data folder, never inside the repository, so it can never be committed) and the run tells you where; it is passed to the Strata server in every isolation mode, sent by OpenCode (its generated config carries it), and attached to the status panel and every readiness probe. If you decline, no key is used and no further prompts appear. With the key enabled, Strata's web interface needs it too: open the interface at `http://127.0.0.1:8080` and add the key (copy it from `%LOCALAPPDATA%\strata-coder\api_key`) on its **About** page; after a rotation, paste the new key there the same way. Rotation follows the same record-once pattern: with a key in place, the first run suggests rotating it every 90 days (accepted by default) so a quietly leaked key stops working, and `-RotateApiKey` rotates on demand. The key file and the OpenCode config that carries it are owner-only on both platforms (POSIX `0600`, a Windows ACL that strips inheritance). One honest limitation: the key reaches the server through its environment (containers get it through `-e`), which other local accounts on a shared machine can read — see [SECURITY.md](SECURITY.md) §1; it is no longer on a command line — the sandbox isolation modes are the answer for that threat. The key is never written to the run logs, and the incident bundle written on an unexpected crash redacts it. Each run also keeps a transcript in `logs\run-*.log`. A fresh install uses the Strata release pinned and tested in the code (`PINNED_STRATA` in `sc_data.py`, currently v0.2.29); `strata-coder -Update` moves Strata, OpenCode, and ripgrep to their newest GitHub releases and keeps the old Strata if the new one fails to set up. When Strata is already installed, an ordinary run checks GitHub at most once a day (one shared cache in `%LOCALAPPDATA%\strata-coder\updates.json`, 5-second cap, silent on failure) and prints a one-line hint naming `strata-coder -Update` when a newer Strata — or a newer strata-coder, compared against the `CODER_VERSION` stamp in `sc_data.py` — exists; nothing changes without `-Update`. `-Update` self-updates the scripts first: `git pull --ff-only` when the folder is a git clone (the very command Install step 1 created), release archive otherwise, then restarts the run on the new code so everything else updates with it. With **Strata isolation** on, the server starts inside its own container instead of as a local process, its output still lands in `logs\server.log`, and the endpoint stays `http://127.0.0.1:<port>/v1` because a small relay publishes the container's port back onto the Windows loopback.
+5. **Starts the server** hidden on `http://127.0.0.1:8080/v1`, with its output in `%LOCALAPPDATA%\strata-coder\logs\server.log`. The server is OpenAI- and Anthropic-compatible. Because it speaks plain HTTP, protecting its `/v1` endpoints with an API key is the safer choice: the first run suggests generating a random key and records the answer in `%LOCALAPPDATA%\strata-coder\api_key_setting.json`, so you are only ever asked once. With the suggestion accepted the key is stored in `%LOCALAPPDATA%\strata-coder\api_key` (in the user app data folder, never inside the repository, so it can never be committed) and the run tells you where; it is passed to the Strata server in every isolation mode, sent by OpenCode (its generated config carries it), and attached to the status panel and every readiness probe. If you decline, no key is used and no further prompts appear. With the key enabled, Strata's web interface needs it too: open the interface at `http://127.0.0.1:8080` and add the key (copy it from `%LOCALAPPDATA%\strata-coder\api_key`) on its **About** page; after a rotation, paste the new key there the same way. Rotation follows the same record-once pattern: with a key in place, the first run suggests rotating it every 90 days (accepted by default) so a quietly leaked key stops working, and `-RotateApiKey` rotates on demand. The key file and the OpenCode config that carries it are owner-only on both platforms (POSIX `0600`, a Windows ACL that strips inheritance). One honest limitation: the key reaches the server through its environment (containers get it through `-e`), which other local accounts on a shared machine can read — see [SECURITY.md](SECURITY.md) §1; it is no longer on a command line — the sandbox isolation modes are the answer for that threat. The key is never written to the run logs, and the incident bundle written on an unexpected crash redacts it. Each run also keeps a transcript in `logs\run-*.log`. A fresh install uses the Strata release pinned and tested in the code (`PINNED_STRATA` in `sc_data.py`, currently v0.2.29); `strata-coder -Update` moves Strata, OpenCode, and ripgrep to their newest GitHub releases and keeps the old Strata if the new one fails to set up. When Strata is already installed, an ordinary run checks GitHub at most once a day (one shared cache in `%LOCALAPPDATA%\strata-coder\updates.json`, 5-second cap, silent on failure) and prints a one-line hint naming `strata-coder -Update` when a newer Strata — or a newer strata-coder, compared against the `CODER_VERSION` stamp in `sc_data.py` — exists; nothing changes without `-Update`. `-Update` self-updates the scripts first: `git pull --ff-only` (plus a `git submodule update`, so `localcode_lib/` moves with it) when the folder is a git clone (the very command Install step 1 created), release archive otherwise, then restarts the run on the new code so everything else updates with it. With **Strata isolation** on, the server starts inside its own container instead of as a local process, its output still lands in `logs\server.log`, and the endpoint stays `http://127.0.0.1:<port>/v1` because a small relay publishes the container's port back onto the Windows loopback.
 6. **Opens OpenCode** in the current folder. Its config is in `%LOCALAPPDATA%\strata-coder\opencode.json`, so nothing is
    written into your project. With Start OpenCode unchecked (`-NoOpencode`), OpenCode is never installed and the
    run instead ends holding the server in a small window that names its local endpoint.

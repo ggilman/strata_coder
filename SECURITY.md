@@ -1,9 +1,11 @@
 # Security
 
 This document lists every security measure strata-coder implements, why it is there, and
-where in the code it lives. It also states plainly what the tool covers on its own, what
-depends on the surrounding environment, and how the controls line up with the publicly
-published OWASP Top 10 lists for LLM and agentic applications.
+where in the code it lives. The shared measures live in the `localcode_lib/` submodule
+(the references below name the library module); the project-side tail is in
+`strata-coder.py` and the `sc_*.py` modules. It also states plainly what the tool covers
+on its own, what depends on the surrounding environment, and how the controls line up
+with the publicly published OWASP Top 10 lists for LLM and agentic applications.
 
 ## Threat model
 
@@ -28,12 +30,12 @@ The Strata server speaks plain HTTP, so every `/v1` endpoint can require a Beare
 
 | Measure | Where |
 |---|---|
-| Key is suggested (not forced) on first run, and the answer is recorded so the prompt never repeats | `strata-coder.py` (Start Strata section), `sc_server.load_api_key_settings` / `save_api_key_settings` |
-| Key is a 256-bit random hex string, validated by a strict regex on every read (`[0-9a-f]{32,128}`) | `sc_server.generate_api_key`, `_safe_api_key` |
-| Key lives in `%LOCALAPPDATA%\strata-coder\` — never inside the repository, so it can never be committed (`.gitignore` backstop) | `sc_paths.API_KEY_PATH` |
-| Owner-only protection on both platforms: POSIX `0600`, and on Windows an ACL that strips inheritance and grants only the current user | `sc_server.protect_private_file`, applied to the key file, the settings file, and the OpenCode config (which carries the key) |
-| **Rotation**: best practice (every 90 days) is offered once and recorded; an expired key is regenerated automatically before the server starts; `-RotateApiKey` rotates on demand | `sc_server.rotate_api_key`, `API_KEY_ROTATE_DEFAULT_DAYS`, `strata-coder.py` |
-| The key is attached as `Authorization: Bearer` to the status panel and every readiness probe | `sc_server.api_key_headers`, `status.py` |
+| Key is suggested (not forced) on first run, and the answer is recorded so the prompt never repeats | `strata-coder.py` (the key prompt), `localcode_lib.server.load_api_key_settings` / `save_api_key_settings` |
+| Key is a 256-bit random hex string, validated by a strict regex on every read (`[0-9a-f]{32,128}`) | `localcode_lib.server.generate_api_key`, `_safe_api_key` |
+| Key lives in `%LOCALAPPDATA%\strata-coder\` — never inside the repository, so it can never be committed (`.gitignore` backstop) | `localcode_lib.paths.API_KEY_PATH` |
+| Owner-only protection on both platforms: POSIX `0600`, and on Windows an ACL that strips inheritance and grants only the current user | `localcode_lib.server.protect_private_file`, applied to the key file, the settings file, and the OpenCode config (which carries the key, via `localcode_lib.opencode.write_config_file`) |
+| **Rotation**: best practice (every 90 days) is offered once and recorded; an expired key is regenerated automatically before the server starts; `-RotateApiKey` rotates on demand | `localcode_lib.server.ensure_api_key` / `rotate_api_key`, `API_KEY_ROTATE_DEFAULT_DAYS`, `strata-coder.py` |
+| The key is attached as `Authorization: Bearer` to the status panel and every readiness probe | `localcode_lib.server.api_key_headers`, `localcode_lib.status_ui` |
 | The key is **never written to the run logs**; the incident bundle redacts both the raw key and `STRATA_API_KEY=<hex>` occurrences | `write_incident_bundle` |
 
 **Honest limitation:** the key reaches the server process in a form other local accounts on a
@@ -44,18 +46,18 @@ listings capture it. The sandbox isolation modes (§3) are the answer for the sh
 threat; on a single-user machine the loopback-only binding
 (§4) already removes the remote attack surface. Per-run scratch files that carry the key
 (the WSL extras files) are removed on clean exit; stale ones from a hard-killed run are swept
-at startup (`sc_sandbox.cleanup_stale_scratch`).
+at startup (`localcode_lib.sandbox.cleanup_stale_scratch`).
 
 ## 2. Supply chain: downloads, updates, and model files
 
 | Measure | Where |
 |---|---|
-| Every downloaded artifact (Strata, OpenCode, ripgrep, cached images) is verified against a **SHA-256** hash before use; a mismatch deletes the file and fails the run | `sc_util.download_file`, `_verify_sha256`, `asset_digest_sha256` |
-| Downloads go to a temp file and are atomically moved into place only after the check passes | `sc_util.download_file` |
+| Every downloaded artifact (Strata, OpenCode, ripgrep, cached images) is verified against a **SHA-256** hash before use; a mismatch deletes the file and fails the run | `localcode_lib.util.download_file`, `_verify_sha256`, `asset_digest_sha256` |
+| Downloads go to a temp file and are atomically moved into place only after the check passes | `localcode_lib.util.download_file` |
 | A fresh install uses the Strata release **pinned and tested in code** (`PINNED_STRATA`); `-Update` only moves to real GitHub releases and keeps the old Strata if the new one fails | `sc_data.PINNED_STRATA`, `sc_install.py` |
-| Version strings from the network are validated before they touch a filesystem path or a URL | `sc_util.is_safe_version`, `sanitize_version_tag`, `SAFE_VERSION_RE` |
-| `-Update` self-update is `git pull --ff-only` on a clone (no merge, no rebase, refuses divergence) | `sc_util.self_update_code` |
-| **Model-file integrity**: after setup, a SHA-256 fingerprint of every GGUF shard is recorded in `model_integrity.json`. Later runs trust an unchanged size+mtime without re-hashing; a changed file is re-hashed, and a **fingerprint mismatch stops the run before the server loads the model** | `check_model_integrity`, `_model_shard_paths` in `strata-coder.py` |
+| Version strings from the network are validated before they touch a filesystem path or a URL | `localcode_lib.util.is_safe_version`, `sanitize_version_tag`, `SAFE_VERSION_RE` |
+| `-Update` self-update is `git pull --ff-only` on a clone (no merge, no rebase, refuses divergence) | `localcode_lib.util.self_update_code` (plus a `git submodule update`, so localcode_lib moves with it) |
+| **Model-file integrity**: after setup, a SHA-256 fingerprint of every GGUF shard is recorded in `model_integrity.json`. Later runs trust an unchanged size+mtime without re-hashing; a changed file is re-hashed, and a **fingerprint mismatch stops the run before the server loads the model** | `check_model_integrity` / `_model_shard_paths` in `strata-coder.py`, the policy in `localcode_lib.integrity.check_sha256` |
 | An offline installer bundle can move a fully verified install to a machine with no network | `sc_offline.py` |
 
 **Honest limitation:** the GGUF fingerprints are recorded at first download, so they detect
@@ -70,41 +72,41 @@ network. Both are optional; neither is needed for the local-exposure threat (§1
 | Measure | Where |
 |---|---|
 | **Strata isolation** runs the server in its own Docker/Podman container (or inside WSL 2): attached only to an **internal container network with no internet route**, `--security-opt no-new-privileges`, GPU passed through, model and engine folders mounted **read-only** | `sc_sandbox.start_strata_container_server`, `prepare_isolated_strata_config` |
-| **OpenCode isolation** runs the agent in a `debian:bookworm-slim` container as a **non-root `sandbox` user**, with no network interfaces (only the relay's loopback) | `sc_data.SANDBOX_DOCKERFILE`, `sc_sandbox.run_opencode_sandbox` |
-| Relay containers run with `--cap-drop ALL` and `no-new-privileges` | `sc_sandbox.start_sandbox_relay` |
-| Inside an isolated OpenCode session, web tools are **denied by policy** (`webfetch`, `websearch`) and a list of network/diagnostic shell commands is denied in the bash tool | `sc_sandbox.offline_permission_block`, `sc_data.OFFLINE_DENY_COMMANDS` |
-| A **dead-proxy sinkhole** (`http://127.0.0.1:9`) is set for every process the agent spawns, so even tools that ignore the policy hit a wall; `NO_PROXY` keeps the local endpoint working; existing proxy settings are saved and restored on exit (and via `atexit` if the run is killed) | `sc_sandbox.set_offline_proxy_sinkhole` / `clear_offline_proxy_sinkhole`, wired in `strata-coder.py` |
-| The sinkhole is stripped from the environment before Strata's own setup runs, so isolation never blocks the launcher's legitimate downloads | `sc_sandbox.without_sinkhole_proxy` |
+| **OpenCode isolation** runs the agent in a `debian:bookworm-slim` container as a **non-root `sandbox` user**, with no network interfaces (only the relay's loopback) | `localcode_lib.sandbox.SANDBOX_DOCKERFILE`, `run_opencode_sandbox` |
+| Relay containers run with `--cap-drop ALL` and `no-new-privileges` | `localcode_lib.sandbox.start_sandbox_relay` |
+| Inside an isolated OpenCode session, web tools are **denied by policy** (`webfetch`, `websearch`) and a list of network/diagnostic shell commands is denied in the bash tool | `localcode_lib.sandbox.offline_permission_block` (its default is the deny list) |
+| A **dead-proxy sinkhole** (`http://127.0.0.1:9`) is set for every process the agent spawns, so even tools that ignore the policy hit a wall; `NO_PROXY` keeps the local endpoint working; existing proxy settings are saved and restored on exit (and via `atexit` if the run is killed) | `localcode_lib.sandbox.set_offline_proxy_sinkhole` / `clear_offline_proxy_sinkhole`, wired in `strata-coder.py` |
+| The sinkhole is stripped from the environment before Strata's own setup runs, so isolation never blocks the launcher's legitimate downloads | `localcode_lib.sandbox.without_sinkhole_proxy` |
 
 ## 4. Network exposure
 
 | Measure | Where |
 |---|---|
 | The Strata server binds **127.0.0.1 only** in every mode; nothing listens on the LAN | server launch arguments in `strata-coder.py`, `sc_sandbox.py`, `sc_data.py` |
-| Container/WSL ports are published back onto the Windows loopback (`-p 127.0.0.1:<port>`) or via Unix-socket relays — never `0.0.0.0` | `sc_sandbox.start_strata_host_relay`, `sc_data.WSL_RELAY_PY` |
-| Every port that reaches a socket or a relay is range-validated | `sc_server._valid_port`, `sc_data` port checks |
-| The status panel refuses any URL that is not `http://127.0.0.1:` | `status.py._fetch_json_dict` |
-| All outbound HTTP(S) is scheme-validated, and **redirect targets are re-validated** at every hop | `sc_util._validate_http_url`, `_SafeRedirectHandler` |
+| Container/WSL ports are published back onto the Windows loopback (`-p 127.0.0.1:<port>`) or via Unix-socket relays — never `0.0.0.0` | `sc_sandbox.start_strata_host_relay`, `localcode_lib.sandbox.WSL_RELAY_PY` |
+| Every port that reaches a socket or a relay is range-validated | `localcode_lib.server._valid_port`, `sc_data` port checks |
+| The status panel refuses any URL that is not `http://127.0.0.1:` | `localcode_lib.status_ui._fetch_json_dict` |
+| All outbound HTTP(S) is scheme-validated, and **redirect targets are re-validated** at every hop | `localcode_lib.util._validate_http_url`, `_SafeRedirectHandler` |
 
 ## 5. Untrusted input hardening
 
 | Measure | Where |
 |---|---|
-| **Archive extraction**: rejects absolute paths, drive letters, `..` traversal, NUL bytes, symlinks/hardlinks/FIFOs/device files, and extraction into any symlink or reparse point; uses Python's `filter="data"` on modern tarfile | `sc_util._validate_archive_member_path`, `extract_archive` |
-| **Symlink/reparse defenses** everywhere a file is created or opened with privileges that matter: lock files, log files, server logs, extraction targets, model directories | `sc_console._is_symlink_or_reparse`, used across `sc_console.py`, `strata-coder.py`, `sc_util.py` |
-| Server responses are **size-capped** before parsing (1 MB for API reads, a separate cap for the status panel) | `sc_server._MAX_RESPONSE_BYTES`, `status.py.MAX_STATUS_BYTES` |
-| Text returned by the server is stripped of control characters, ANSI escapes, and Unicode bidi overrides before it reaches the terminal (terminal-injection defense) | `sc_console._clean_server_text` |
-| The API key is only ever accepted in the exact hex format above — no commas (Strata splits on commas), no header-unsafe bytes | `sc_server._safe_api_key` |
-| Lock files refuse to open through symlinks and are created `0600` | `sc_console._open_lock_handle` |
+| **Archive extraction**: rejects absolute paths, drive letters, `..` traversal, NUL bytes, symlinks/hardlinks/FIFOs/device files, and extraction into any symlink or reparse point; uses Python's `filter="data"` on modern tarfile | `localcode_lib.util._validate_archive_member_path`, `extract_archive` |
+| **Symlink/reparse defenses** everywhere a file is created or opened with privileges that matter: lock files, log files, server logs, extraction targets, model directories | `localcode_lib.console._is_symlink_or_reparse`, used across the library and `strata-coder.py` |
+| Server responses are **size-capped** before parsing (1 MB for API reads, a separate cap for the status panel) | `localcode_lib.server._MAX_RESPONSE_BYTES`, `localcode_lib.status_ui.MAX_STATUS_BYTES` |
+| Text returned by the server is stripped of control characters, ANSI escapes, and Unicode bidi overrides before it reaches the terminal (terminal-injection defense) | `localcode_lib.console._clean_server_text` |
+| The API key is only ever accepted in the exact hex format above — no commas (Strata splits on commas), no header-unsafe bytes | `localcode_lib.server._safe_api_key` |
+| Lock files refuse to open through symlinks and are created `0600` | `localcode_lib.console._open_lock_handle` |
 
 ## 6. Incident handling and forensics
 
 | Measure | Where |
 |---|---|
-| Every run keeps a transcript (`logs\run-*.log`, capped retention) | `sc_console.open_transcript`, `strata-coder.py` |
+| Every run keeps a transcript (`logs\run-*.log`, capped retention) | `localcode_lib.console.open_transcript`, `strata-coder.py` |
 | The server's output always lands in `logs\server.log` (previous run kept as `server.prev.log`) | `strata-coder.py` (Start Strata) |
 | On an unexpected crash, an **incident bundle** (`logs\incident-<timestamp>.log`) captures the reason, version, saved state, the run-log path, and the last 200 lines of both server logs — with the API key redacted | `write_incident_bundle` |
-| Setup runs are serialized by a lock file so two runs cannot race on the same install | `sc_console` lock helpers |
+| Setup runs are serialized by a lock file so two runs cannot race on the same install | `localcode_lib.console` lock helpers |
 
 ## 7. What the tool covers, and what belongs to the environment
 
