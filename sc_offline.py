@@ -169,7 +169,20 @@ def _copy_model_folder(src, target, label):
     files = []
     total_bytes = 0
 
-    for current, _dirs, names in os.walk(src):
+    # follow symlinked directories the way the old shutil.copytree did (an
+    # HF-cache-style model folder can link whole snapshot directories); the
+    # visited set makes a link cycle terminate instead of recursing forever
+    visited = {os.path.realpath(src)}
+
+    for current, dirs, names in os.walk(src, followlinks=True):
+        keep = []
+        for d in dirs:
+            real = os.path.realpath(os.path.join(current, d))
+            if real not in visited:
+                visited.add(real)
+                keep.append(d)
+        dirs[:] = keep
+
         for name in names:
             full = os.path.join(current, name)
             if not os.path.isfile(full) and not os.path.islink(full):
@@ -436,7 +449,9 @@ def build_offline_bundle(selection):
                 rc, _lines = sc_util.run_native(active_tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
                 if rc != 0:
                     sc_console.write_info("pulling %s for the offline bundle" % sc_data.SANDBOX_RELAY_IMAGE)
-                    sc_util.run_native(active_tool, ["pull", sc_data.SANDBOX_RELAY_IMAGE])
+                    # small image, but a slow registry should not be cut off by the
+                    # 600 s run_native default either
+                    sc_util.run_native(active_tool, ["pull", sc_data.SANDBOX_RELAY_IMAGE], timeout=1800)
                 rc, _lines = sc_util.run_native(active_tool, ["image", "inspect", sc_data.SANDBOX_RELAY_IMAGE])
                 if rc == 0:
                     images_to_export.append(("sandbox-relay.tar", sc_data.SANDBOX_RELAY_IMAGE))

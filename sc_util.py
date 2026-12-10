@@ -298,6 +298,24 @@ def download_file(url, out_file, expected_sha256=None):
         download_lock = sc_console.lock_file_blocking(lock_path)
 
     try:
+        # the other run may have finished the download while this one waited on
+        # the lock; re-check before starting a second full transfer
+        if os.path.isfile(out_file):
+            complete = False
+            if expected_norm:
+                try:
+                    complete = sha256_of(out_file) == expected_norm
+                except OSError:
+                    complete = False
+            elif remote_size:
+                try:
+                    complete = os.path.getsize(out_file) == remote_size
+                except OSError:
+                    complete = False
+            if complete:
+                sc_console.write_info("the file is already fully downloaded")
+                return
+
         _download_into_tmp(url, out_file, expected_norm, remote_size)
     finally:
         sc_console.unlock_file(download_lock)
@@ -331,11 +349,14 @@ def _download_into_tmp(url, out_file, expected_norm, remote_size):
     if curl:
         curl_args = [curl, "-L", "--proto", "=http,https", "--proto-redir", "=http,https",
                      "--fail", "--retry", "3", "--retry-delay", "5", "--connect-timeout", "20",
-                     "-C", "-", "-o", tmp_file, "-w", "%{http_code}", "--", url]
+                     "-C", "-", "-o", tmp_file, "-w", "%{http_code}"]
+        # every option must come BEFORE the "--" URL terminator: a flag appended
+        # after it is treated as a second URL, not an option
         if show_progress:
             curl_args.append("--progress-bar")
         else:
             curl_args[1:1] = ["-sS"]
+        curl_args += ["--", url]
         # stdout stays a pipe (it carries the -w http code); stderr is inherited so
         # the progress bar is visible while the download runs
         proc = subprocess.run(

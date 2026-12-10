@@ -365,6 +365,10 @@ else:
     import termios
     import tty
 
+# shared by the hardware-check and variant-selection phases: the message used
+# when no configured variant fits this PC
+CANNOT_RUN_VARIANTS = "this PC cannot run any configured Qwen3.8-Flash-Next variant properly"
+
 # ----------------------------------------------------------------------------------------------------
 # Setup, candidates, and system discovery
 # ----------------------------------------------------------------------------------------------------
@@ -965,6 +969,10 @@ def _phase_launch(run):
 
 
 def _phase_verify_and_config(run):
+
+    # the error paths below point the user at the server log; it is computed in
+    # _phase_server, so recompute it here rather than relying on that local
+    server_log = os.path.join(LOG_DIR, "server.log")
 
     write_step("Verifying the Strata API for OpenCode")
 
@@ -2206,7 +2214,7 @@ def _phase_select_variant(run):
             fail("the requested variant will not run properly here: %s" % message,
                  "Run without -Family or -Model to select a fitting variant automatically.")
 
-        fail("%s: %s" % (cannot_run, message))
+        fail("%s: %s" % (CANNOT_RUN_VARIANTS, message))
 
     run.tag = run.variant["model"] if run.variant["family"] == "qwen" else "%s-%s" % (run.variant["family"], run.variant["model"])
     run.tag = run.tag.lower()
@@ -2239,21 +2247,19 @@ def _phase_hardware(run):
     else:
         write_info("GPU:  %s (no NVIDIA GPU found)" % ", ".join(run.spec["other_gpus"]))
 
-    cannot_run = "this PC cannot run any configured Qwen3.8-Flash-Next variant properly"
-
     if IS_WINDOWS:
         if sys.getwindowsversion().major < 10:
-            fail("%s: Windows 10 or Windows 11 is required." % cannot_run)
+            fail("%s: Windows 10 or Windows 11 is required." % CANNOT_RUN_VARIANTS)
     elif platform_machine() != "x86_64":
-        fail("%s: this script supports x86_64 Linux only." % cannot_run)
+        fail("%s: this script supports x86_64 Linux only." % CANNOT_RUN_VARIANTS)
 
     if not run.spec["gpu"]:
-        fail("%s: an NVIDIA GPU with at least 12 GB VRAM is required." % cannot_run,
+        fail("%s: an NVIDIA GPU with at least 12 GB VRAM is required." % CANNOT_RUN_VARIANTS,
              "This script supports NVIDIA GPUs only.")
 
     if run.spec["gpu"]["vram_mib"] < MIN_VRAM_MIB:
         fail("%s: the GPU has %.1f GB VRAM; at least 12 GB is required."
-             % (cannot_run, run.spec["gpu"]["vram_mib"] / 1024))
+             % (CANNOT_RUN_VARIANTS, run.spec["gpu"]["vram_mib"] / 1024))
 
     driver_major = get_int_setting(str(run.spec["gpu"]["driver"]).split(".")[0], 0)
 
@@ -2263,7 +2269,7 @@ def _phase_hardware(run):
              "Update the NVIDIA driver and run this script again.")
 
     if run.spec["gpu"]["compute_cap"] < MIN_COMPUTE_CAP:
-        fail("%s: the GPU is older than the supported RTX 20-series baseline." % cannot_run,
+        fail("%s: the GPU is older than the supported RTX 20-series baseline." % CANNOT_RUN_VARIANTS,
              "This script requires compute capability 7.5 or newer.")
 
     if run.spec["avx2"] is False:

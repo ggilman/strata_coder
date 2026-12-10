@@ -172,15 +172,24 @@ def cleanup_sandbox_containers():
                                         % (backend["label"], name))
 
     return found
-def cleanup_stale_scratch():
+def cleanup_stale_scratch(min_age_seconds=120):
     """Remove key-bearing scratch files left behind by a hard-killed session. The WSL
     extras files carry the API key and the sandbox config and are deleted only in the
     launcher's finally block; a taskkilled run orphans them on disk until the next
-    startup sweep."""
+    startup sweep.
+
+    Only files older than min_age_seconds are removed: a file written seconds ago
+    may belong to a run that is mid-startup right now (the launcher writes the
+    extras, then starts the container); sweeping it would start that container
+    without the sinkhole environment. A genuinely orphaned file simply gets swept
+    by the run after next."""
+    cutoff = time.time() - min_age_seconds
+
     for name in ("extras.txt", "strata-extras.txt"):
         path = os.path.join(sc_paths.WSL_DIR, name)
         try:
-            if os.path.isfile(path) and not sc_console._is_symlink_or_reparse(path):
+            if (os.path.isfile(path) and not sc_console._is_symlink_or_reparse(path)
+                    and os.path.getmtime(path) < cutoff):
                 os.remove(path)
         except OSError:
             pass
@@ -492,14 +501,21 @@ def ensure_sandbox_network(tool):
         rc, container_ids = sc_util.run_native(tool, ["ps", "-aq", "--filter", "network=%s" % sc_data.SANDBOX_NETWORK])
 
         if container_ids:
-            # recreating the network means removing every attached container; a live
-            # strata-coder container (a running server or sandboxed session) belongs
-            # to someone else's run and must not be torn down silently - name them
-            # and refuse, with the recovery command, instead
-            rc_names, name_lines = sc_util.run_native(
-                tool, ["inspect", "-f", "{{.Names}}"] + list(container_ids))
-            names = [n.strip() for n in (name_lines or []) if n.strip()] if rc_names == 0 else []
-            busy = [n for n in names if n in _SANDBOX_OWNED_CONTAINERS]
+            # recreating the network means removing every attached container; a
+            # RUNNING strata-coder container (a live server or sandboxed session)
+            # belongs to someone else's run and must not be torn down silently -
+            # name it and refuse, with the recovery command, instead. Stopped
+            # owned containers are the crash leftovers this path should clean, so
+            # only running ones trigger the guard.
+            rc_run, running_ids = sc_util.run_native(
+                tool, ["ps", "-q", "--filter", "network=%s" % sc_data.SANDBOX_NETWORK])
+            busy = []
+
+            if rc_run == 0 and running_ids:
+                rc_names, name_lines = sc_util.run_native(
+                    tool, ["inspect", "-f", "{{.Names}}"] + list(running_ids))
+                names = [n.strip() for n in (name_lines or []) if n.strip()] if rc_names == 0 else []
+                busy = [n for n in names if n in _SANDBOX_OWNED_CONTAINERS]
 
             if busy:
                 sc_console.fail(
@@ -837,8 +853,15 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
         # files are not writable; each uid gets its own home volume for sessions
         uid_gid = "%d:%d" % (os.getuid(), os.getgid())
         home_volume = "%s-%d" % (sc_data.SANDBOX_HOME_VOLUME, os.getuid())
-        sc_util.run_native(tool, ["run", "--rm", "--user", "0:0", "-v", "%s:/home/sandbox" % home_volume,
-                          "--entrypoint", "chown", tag, "-R", uid_gid, "/home/sandbox"])
+        # a large home directory can take a while to chown; the 600 s run_native
+        # default would kill it mid-way and leave mixed ownership
+        chown_rc, _chown_lines = sc_util.run_native(
+            tool, ["run", "--rm", "--user", "0:0", "-v", "%s:/home/sandbox" % home_volume,
+                   "--entrypoint", "chown", tag, "-R", uid_gid, "/home/sandbox"],
+            timeout=3600)
+        if chown_rc != 0:
+            sc_console.write_warn("the sandbox home volume could not be fully prepared (exit %d); "
+                                  "file permissions inside the sandbox may be wrong" % chown_rc)
         arguments += ["--user", uid_gid, "-v", "%s:/home/sandbox" % home_volume]
 
     arguments += [tag, "--standalone"]
