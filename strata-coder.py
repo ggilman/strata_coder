@@ -284,14 +284,10 @@ from sc_install import (  # noqa: E402
 )
 
 from sc_offline import (  # noqa: E402
-    stage_release_asset,
     ask_offline_selection,
-    make_offline_bundle,
     build_offline_bundle,
-    OFFLINE_SELECTION_ENV,
-    OFFLINE_GUI_CHILD_ENV,
-    BUNDLE_ZIP_NAME,
 )
+from localcode_lib import offline as offline_mod  # noqa: E402
 from sc_data import (  # noqa: E402  (constants moved in the split; re-exported)
     SANDBOX_NETWORK,
     SANDBOX_IMAGE,
@@ -2252,7 +2248,7 @@ def main():
         # --------------------------------------------------------------------------------------------
 
         if args.make_offline:
-            make_offline_bundle(state)
+            offline_mod.make_bundle(state, ask_offline_selection, build_offline_bundle)
             close_session_resources()
             sys.exit(0)
 

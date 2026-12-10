@@ -1,15 +1,20 @@
-# offline bundle: stage the release assets and pack a self-reconstructing
-# bundle that survives an air-gapped transfer
+# offline bundle: the composition is strata's - engine staging (the install
+# folders, the Linux engine, the sandbox images), the manifest's engine fields,
+# the engine archive, the README lines and the model discovery - while the
+# shared pieces live in localcode_lib.offline and are called under their
+# library names: the helpers, release staging, the console menu
+# (prompt_selection), the -MakeOffline dispatch (make_bundle, called by the
+# entry) and the build pieces (ensure_dest, copy_chosen_models,
+# pick_container_backend, export_images, check_free_space, write_bundle_zip,
+# write_reconstruct, write_readme, cleanup_staged). The bundle survives an
+# air-gapped transfer.
 
-import fnmatch
-import json
 import os
 import shutil
-import subprocess
 import time
-import zipfile
 from localcode_lib import cli
 from localcode_lib import console
+from localcode_lib import offline as offline_mod
 import sc_data
 import sc_install
 import sc_paths
@@ -17,83 +22,11 @@ import sc_sandbox
 import sc_system
 from localcode_lib import util
 
-OFFLINE_SELECTION_ENV = "STRATA_OFFLINE_SELECTION"
-OFFLINE_GUI_CHILD_ENV = "STRATA_OFFLINE_GUI_CHILD"
-BUNDLE_ZIP_NAME = "offline-bundle.zip"
-def _is_safe_single_name(value):
-    return (isinstance(value, str)
-            and value not in ("", ".", "..")
-            and os.path.basename(value) == value
-            and not any(sep in value for sep in ("/", "\\"))
-            and "\x00" not in value)
+OFFLINE_SELECTION_ENV = offline_mod.SELECTION_ENV
+OFFLINE_GUI_CHILD_ENV = offline_mod.GUI_CHILD_ENV
+BUNDLE_ZIP_NAME = offline_mod.BUNDLE_ZIP_NAME
 
 
-def _sanitize_log_text(text):
-    if not isinstance(text, str):
-        text = str(text or "")
-    # the shared control-character filter first, then the printable-ASCII mapping
-    # this log format requires
-    cleaned = console.sanitize_text(text)
-    return "".join(ch if (ch == " " or (33 <= ord(ch) <= 126)) else " " for ch in cleaned).strip()
-
-
-def _same_or_under(path, parent):
-    norm_path = os.path.normcase(os.path.abspath(path))
-    norm_parent = os.path.normcase(os.path.abspath(parent))
-    return norm_path == norm_parent or sc_system.path_is_under(norm_path, norm_parent)
-
-
-def stage_release_asset(repo, asset_name, exe_name, stage_name):
-    """Download a release asset and stage its executable (kept out of the installs)."""
-    if not _is_safe_single_name(stage_name):
-        console.write_warn("could not stage %s: invalid stage directory name" % exe_name)
-        return None
-
-    release = util.get_latest_release(repo)
-    assets = (release or {}).get("assets") if isinstance(release, dict) else None
-    if not isinstance(assets, list):
-        assets = []
-    asset = next(
-        (a for a in assets
-         if isinstance(a, dict) and fnmatch.fnmatch(str(a.get("name") or ""), asset_name)),
-        None)
-
-    if not asset:
-        console.write_warn("could not stage %s: %s release has no %s" % (exe_name, repo, asset_name))
-        return None
-
-    safe_asset_name = os.path.basename(str(asset.get("name") or ""))
-    if not _is_safe_single_name(safe_asset_name):
-        console.write_warn("could not stage %s: unsafe release asset name" % exe_name)
-        return None
-
-    download_url = asset.get("browser_download_url")
-    if not isinstance(download_url, str) or not download_url.startswith("https://"):
-        console.write_warn("could not stage %s: release asset has no valid HTTPS download URL" % exe_name)
-        return None
-
-    stage = os.path.join(sc_paths.APP_DIR, stage_name)
-    zip_path = os.path.join(sc_paths.DOWNLOAD_DIR, safe_asset_name)
-    if not sc_system.path_is_under(stage, sc_paths.APP_DIR) or not sc_system.path_is_under(zip_path, sc_paths.DOWNLOAD_DIR):
-        console.write_warn("could not stage %s: staging path is outside allowed directory" % exe_name)
-        return None
-
-    os.makedirs(sc_paths.DOWNLOAD_DIR, exist_ok=True)
-
-    try:
-        staged = util.get_downloaded_file(download_url, zip_path, stage, exe_name,
-                                     util.asset_digest_sha256(asset))
-    except Exception as exc:
-        console.write_warn("could not stage %s (%s)" % (exe_name, exc))
-        staged = None
-    finally:
-        if os.path.isfile(zip_path) or os.path.islink(zip_path):
-            try:
-                os.remove(zip_path)
-            except OSError:
-                pass
-
-    return staged
 def ask_offline_selection(dest_arg):
     """The console bundle menu: destination, the tools and container assets, each found model."""
     menu = cli.load_setup()
@@ -101,143 +34,13 @@ def ask_offline_selection(dest_arg):
     if not isinstance(saved, dict):
         saved = {}
 
-    if dest_arg:
-        dest = dest_arg
-    else:
-        dest = cli.prompt_text(menu.OFFLINE_QUESTIONS["dest"], util.default_bundle_folder())
+    return offline_mod.prompt_selection(
+        menu.OFFLINE_QUESTIONS,
+        ("strata", "opencode", "ripgrep", "containers"),
+        sc_system.find_local_models(saved),
+        dest_arg)
 
-    items = {
-        "strata": cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["strata"], True),
-        "opencode": cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["opencode"], True),
-        "ripgrep": cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["ripgrep"], True),
-        "containers": cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["containers"], True),
-    }
 
-    models = {}
-
-    for name, path, gb in sc_system.find_local_models(saved):
-        models[name] = {"path": path,
-                        "include": cli.prompt_yes_no(menu.OFFLINE_QUESTIONS["model"] % (name, gb),
-                                                 True)}
-
-    return {"dest": dest, "items": items, "models": models}
-def make_offline_bundle(state):
-    console.write_step("Offline installer bundle")
-
-    if not state["no_gui"] and not os.environ.get(OFFLINE_SELECTION_ENV):
-        if cli.is_available():
-            prefill = {}
-
-            if state["dest"]:
-                prefill["dest"] = state["dest"]
-
-            cli.spawn_detached_gui(sc_paths.MENU_PATH, {OFFLINE_GUI_CHILD_ENV: json.dumps({"prefill": prefill})})
-
-            console.write_step("Bundle window opened in the background - this command finished; press OK in the window "
-                       "and the bundle builds in its own console window")
-            return
-
-        console.write_warn("no display available - the console bundle menu runs instead")
-
-    selection = None
-
-    if os.environ.get(OFFLINE_SELECTION_ENV):
-        try:
-            selection = json.loads(os.environ[OFFLINE_SELECTION_ENV])
-            if not isinstance(selection, dict):
-                selection = None
-                console.write_warn("the bundle selection was unreadable; the console menu will ask instead")
-        except (ValueError, TypeError):
-            selection = None
-            console.write_warn("the bundle selection was unreadable; the console menu will ask instead")
-
-    if not selection:
-        selection = ask_offline_selection(state["dest"])
-
-    build_offline_bundle(selection)
-def _copy_model_folder(src, target, label):
-    """Copy a model folder into the bundle with per-file progress.
-
-    Unlike shutil.copytree this (a) never deletes a partial result, so an
-    interrupted build resumes instead of losing hours of copying (files already
-    present at the right size are skipped), (b) shows what it is doing - a
-    multi-GB copy is otherwise silent for the whole operation, and (c) tolerates
-    dangling symlinks (HF-cache-style model folders can contain them) instead of
-    failing the entire model."""
-    os.makedirs(target, exist_ok=True)
-
-    files = []
-    total_bytes = 0
-
-    # follow symlinked directories the way the old shutil.copytree did (an
-    # HF-cache-style model folder can link whole snapshot directories); the
-    # visited set makes a link cycle terminate instead of recursing forever
-    visited = {os.path.realpath(src)}
-
-    for current, dirs, names in os.walk(src, followlinks=True):
-        keep = []
-        for d in dirs:
-            real = os.path.realpath(os.path.join(current, d))
-            if real not in visited:
-                visited.add(real)
-                keep.append(d)
-        dirs[:] = keep
-
-        for name in names:
-            full = os.path.join(current, name)
-            if not os.path.isfile(full) and not os.path.islink(full):
-                continue
-            files.append(full)
-            try:
-                total_bytes += os.path.getsize(full)
-            except OSError:
-                pass
-
-    done_files = 0
-    done_bytes = 0
-    last_beat = 0.0
-
-    for full in files:
-        rel = os.path.relpath(full, src)
-        dest_file = os.path.join(target, rel)
-        dest_dir = os.path.dirname(dest_file)
-
-        try:
-            if dest_dir and not os.path.isdir(dest_dir):
-                os.makedirs(dest_dir, exist_ok=True)
-
-            if os.path.isfile(dest_file):
-                try:
-                    full_size = os.path.getsize(full)
-                    if os.path.getsize(dest_file) == full_size:
-                        done_files += 1
-                        done_bytes += full_size
-                        continue
-                except OSError:
-                    pass
-
-            shutil.copy2(full, dest_file)
-        except OSError as exc:
-            if os.path.islink(full):
-                console.write_warn("  skipped the symlink %s (its target is not readable)" % rel)
-                done_files += 1
-                continue
-            raise RuntimeError("could not copy %s (%s)" % (rel, exc))
-
-        done_files += 1
-        try:
-            done_bytes += os.path.getsize(dest_file)
-        except OSError:
-            pass
-
-        now = time.time()
-        if now - last_beat >= 0.5:
-            last_beat = now
-            pct = (done_bytes * 100.0 / total_bytes) if total_bytes else 0.0
-            console.write_info("  %s: %d%% copied (%.1f/%.1f GB, %d/%d files)"
-                                  % (label, min(100, int(pct)),
-                                     done_bytes / (1024.0 ** 3), total_bytes / (1024.0 ** 3),
-                                     done_files, len(files)))
 def build_offline_bundle(selection):
     """Stage the checked pieces, write one offline-bundle.zip (everything but the
     models), the loose models folder (kept even when empty), reconstruct.py and
@@ -245,23 +48,9 @@ def build_offline_bundle(selection):
     if not isinstance(selection, dict):
         selection = {}
 
-    raw_dest = selection.get("dest")
-    if not isinstance(raw_dest, str) or not raw_dest.strip():
-        raw_dest = util.default_bundle_folder()
-    dest = os.path.abspath(os.path.normpath(raw_dest))
     scripts_dir = os.path.abspath(os.path.dirname(sc_paths.SCRIPT_PATH))
-
-    for forbidden_dir in (sc_paths.APP_DIR, sc_paths.SANDBOX_DIR, scripts_dir):
-        if _same_or_under(dest, forbidden_dir) or _same_or_under(forbidden_dir, dest):
-            console.fail("the bundle folder cannot overlap with an application or script folder: %s" % dest)
-
-    try:
-        os.makedirs(dest, exist_ok=True)
-    except OSError as exc:
-        console.fail("the bundle folder cannot be created: %s (%s)" % (dest, exc.strerror or exc))
-
-    if os.path.isfile(os.path.join(dest, BUNDLE_ZIP_NAME)):
-        console.write_info("the previous bundle zip at %s will be replaced" % dest)
+    dest = offline_mod.ensure_dest(
+        selection, forbidden_dirs=(sc_paths.APP_DIR, sc_paths.SANDBOX_DIR, scripts_dir))
 
     raw_items = selection.get("items")
     items = raw_items if isinstance(raw_items, dict) else {}
@@ -290,12 +79,14 @@ def build_offline_bundle(selection):
                 strata_source = sc_install.install_strata_code(sc_data.PINNED_STRATA)
 
             if strata_source:
-                if _same_or_under(dest, strata_source) or _same_or_under(strata_source, dest):
+                if (offline_mod.same_or_under(dest, strata_source)
+                        or offline_mod.same_or_under(strata_source, dest)):
                     console.fail("the bundle folder cannot overlap with the Strata install folder: %s" % dest)
 
                 comp_dir = sc_system.strata_components_dir()
                 if comp_dir and os.path.isdir(comp_dir):
-                    if _same_or_under(dest, comp_dir) or _same_or_under(comp_dir, dest):
+                    if (offline_mod.same_or_under(dest, comp_dir)
+                            or offline_mod.same_or_under(comp_dir, dest)):
                         console.fail("the bundle folder cannot overlap with the Strata components folder: %s" % dest)
                 sc_system.prune_broken_strata_components(strata_source)
                 engine_names = (
@@ -322,17 +113,17 @@ def build_offline_bundle(selection):
         opencode_version = state_json.get("OpenCodeVersion")
 
         if items.get("opencode", True):
-            if os.path.isfile(sc_paths.OPENCODE_EXE):
-                opencode_source = sc_paths.OPENCODE_EXE
-            else:
+            if not os.path.isfile(sc_paths.OPENCODE_EXE):
                 console.write_step("OpenCode is not on this PC - downloading the baseline build for the bundle")
-                opencode_source = stage_release_asset(
-                    "anomalyco/opencode",
-                    "opencode-windows-x64-baseline.zip" if sc_paths.IS_WINDOWS else "opencode-linux-x64-baseline.tar.gz",
-                    "opencode.exe" if sc_paths.IS_WINDOWS else "opencode", "opencode-unpack")
 
-                if opencode_source:
-                    staged_downloads.append(os.path.join(sc_paths.APP_DIR, "opencode-unpack"))
+            opencode_source, staged_dir = offline_mod.stage_host_or_download(
+                sc_paths.OPENCODE_EXE,
+                "anomalyco/opencode",
+                "opencode-windows-x64-baseline.zip" if sc_paths.IS_WINDOWS else "opencode-linux-x64-baseline.tar.gz",
+                "opencode.exe" if sc_paths.IS_WINDOWS else "opencode", "opencode-unpack")
+
+            if staged_dir:
+                staged_downloads.append(staged_dir)
 
             if not opencode_version:
                 rel = util.get_latest_release("anomalyco/opencode")
@@ -347,15 +138,15 @@ def build_offline_bundle(selection):
         rg_version = state_json.get("RipgrepVersion")
 
         if items.get("ripgrep", True):
-            if os.path.isfile(sc_paths.RG_EXE):
-                rg_source = sc_paths.RG_EXE
-            else:
+            if not os.path.isfile(sc_paths.RG_EXE):
                 console.write_step("ripgrep is not on this PC - downloading it for the bundle")
-                rg_source = stage_release_asset("BurntSushi/ripgrep", sc_paths.RG_ASSET_FILTER,
-                                                "rg.exe" if sc_paths.IS_WINDOWS else "rg", "ripgrep-unpack")
 
-                if rg_source:
-                    staged_downloads.append(os.path.join(sc_paths.APP_DIR, "ripgrep-unpack"))
+            rg_source, staged_dir = offline_mod.stage_host_or_download(
+                sc_paths.RG_EXE, "BurntSushi/ripgrep", sc_paths.RG_ASSET_FILTER,
+                "rg.exe" if sc_paths.IS_WINDOWS else "rg", "ripgrep-unpack")
+
+            if staged_dir:
+                staged_downloads.append(staged_dir)
 
             if not rg_version:
                 rel = util.get_latest_release("BurntSushi/ripgrep")
@@ -404,19 +195,12 @@ def build_offline_bundle(selection):
             except Exception as exc:
                 console.write_warn("could not stage the Linux OpenCode/ripgrep sandbox binaries (%s)" % exc)
 
-            active_backend = None
-            active_tool = None
             preferred_backends = []
             for cand in (util.saved_isolation(saved_cfg), util.saved_engine_isolation(saved_cfg), "docker", "podman"):
                 if cand in sc_sandbox.CONTAINER_BACKENDS and cand not in preferred_backends:
                     preferred_backends.append(cand)
 
-            for name in preferred_backends:
-                tool, _detail = sc_sandbox.container_ready(sc_sandbox.CONTAINER_BACKENDS[name])
-                if tool:
-                    active_backend = sc_sandbox.CONTAINER_BACKENDS[name]
-                    active_tool = tool
-                    break
+            _backend_name, active_backend, active_tool = offline_mod.pick_container_backend(preferred_backends)
 
             if active_tool and active_backend:
                 images_stage_dir = os.path.join(sc_paths.APP_DIR, "container-images-stage")
@@ -458,37 +242,8 @@ def build_offline_bundle(selection):
                 else:
                     console.write_warn("could not pull %s for the offline bundle" % sc_data.SANDBOX_RELAY_IMAGE)
 
-                for tar_name, img_tag in images_to_export:
-                    tar_path = os.path.join(images_stage_dir, tar_name)
-                    console.write_info("exporting container image %s -> %s" % (img_tag, tar_name))
-                    try:
-                        proc = subprocess.run([active_tool, "save", "-o", tar_path, img_tag],
-                                              capture_output=True, text=True, errors="replace", timeout=600)
-                    except (OSError, subprocess.SubprocessError) as exc:
-                        if os.path.isfile(tar_path) or os.path.islink(tar_path):
-                            try:
-                                os.remove(tar_path)
-                            except OSError:
-                                pass
-                        console.write_warn("could not export container image %s (%s)"
-                                   % (img_tag, _sanitize_log_text(exc) or "save failed"))
-                        continue
-
-                    if proc.returncode == 0 and os.path.isfile(tar_path):
-                        exported_images.append({"arcname": "containers/" + tar_name,
-                                                "file": tar_name,
-                                                "tag": img_tag,
-                                                "path": tar_path})
-                    else:
-                        if os.path.isfile(tar_path) or os.path.islink(tar_path):
-                            try:
-                                os.remove(tar_path)
-                            except OSError:
-                                pass
-                        raw_lines = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip().splitlines()[-2:]
-                        detail = [_sanitize_log_text(line) for line in raw_lines if _sanitize_log_text(line)]
-                        console.write_warn("could not export container image %s (%s)"
-                                   % (img_tag, " | ".join(detail) if detail else "save failed"))
+                exported_images.extend(
+                    offline_mod.export_images(active_tool, images_to_export, images_stage_dir))
             else:
                 console.write_info("neither Docker nor Podman is running on this PC - Linux binaries and Dockerfiles "
                            "are packed, but pre-built container image tarballs could not be exported")
@@ -497,24 +252,21 @@ def build_offline_bundle(selection):
 
         # free space check
         found_models = sc_system.find_local_models(saved_cfg)
-        found_models_by_name = {}
-        model_reports = []
+
+        # the space estimate needs the chosen models' size before the copy runs:
+        # the same include logic copy_chosen_models applies
         model_gb = 0.0
 
-        for name, path, gb in found_models:
-            if not _is_safe_single_name(name):
-                console.write_warn("skipping model with unsafe folder name: %r" % (name,))
+        for name, _path, gb in found_models:
+            if not offline_mod.is_safe_single_name(name):
                 continue
 
-            found_models_by_name[name] = path
-            entry = models_choice.get(name)
+            entry = models_choice.get(name) if isinstance(models_choice, dict) else None
 
             if isinstance(entry, dict):
                 include = bool(entry.get("include", True))
             else:
                 include = True if entry is None else bool(entry)
-
-            model_reports.append({"name": name, "path": path, "size_gb": gb, "included": include})
 
             if include:
                 model_gb += gb
@@ -540,97 +292,16 @@ def build_offline_bundle(selection):
 
         need_gb = round(model_gb + tools_gb * 0.6 + 1, 1)
 
-        if sc_system.get_free_gb(dest) < need_gb:
-            console.fail("not enough free space on the bundle drive: about %s GB needed at %s." % (need_gb, dest),
-                 "Pick another -Dest folder with room, or uncheck the models.")
+        offline_mod.check_free_space(dest, need_gb)
 
         # models: loose copies in the bundle (never zipped)
-        models_out = os.path.abspath(os.path.join(dest, "models"))
-        os.makedirs(models_out, exist_ok=True)
         configured_model_dir = os.path.abspath(
             state_json.get("DataDir") or util.default_model_folder(saved_cfg, lambda: util.read_json(sc_paths.STRATA_SETTINGS_PATH)))
 
-        copied_models = 0
-
-        for report in model_reports:
-            if not report["included"]:
-                continue
-
-            model_name = report["name"]
-            if not _is_safe_single_name(model_name):
-                console.write_warn("skipping model with invalid name: %r" % (model_name,))
-                continue
-
-            target = os.path.abspath(os.path.normpath(os.path.join(models_out, model_name)))
-            if (not sc_system.path_is_under(target, models_out)
-                    or os.path.normcase(target) == os.path.normcase(models_out)):
-                console.write_warn("skipping model %s: target path is outside bundle models folder" % model_name)
-                continue
-
-            discovered_src = found_models_by_name.get(model_name)
-            entry = models_choice.get(model_name)
-            candidate_src = entry.get("path") if isinstance(entry, dict) else None
-            src = discovered_src
-
-            if isinstance(candidate_src, str) and candidate_src.strip():
-                norm_cand = os.path.abspath(os.path.normpath(candidate_src))
-                if (discovered_src
-                        and os.path.normcase(norm_cand) == os.path.normcase(os.path.abspath(discovered_src))):
-                    src = norm_cand
-                elif (os.path.isdir(norm_cand)
-                        and not os.path.islink(norm_cand)
-                        and sc_system.path_is_under(norm_cand, configured_model_dir)
-                        and not _same_or_under(norm_cand, dest)
-                        and not _same_or_under(dest, norm_cand)):
-                    src = norm_cand
-                else:
-                    console.write_warn("ignoring untrusted model path for %s; using discovered model folder"
-                               % model_name)
-
-            if not src or not os.path.isdir(src) or os.path.islink(src):
-                console.write_warn("model folder for %s is gone; nothing copied" % model_name)
-                continue
-
-            src = os.path.abspath(os.path.normpath(src))
-            if os.path.normcase(src) == os.path.normcase(target):
-                copied_models += 1
-                continue
-
-            if _same_or_under(dest, src) or _same_or_under(src, dest):
-                console.write_warn("skipping model %s: source folder overlaps with bundle destination" % model_name)
-                continue
-
-            if os.path.islink(target) or os.path.isfile(target):
-                console.write_warn("a model folder named %s already exists in the bundle - it will be replaced"
-                           % model_name)
-                try:
-                    os.remove(target)
-                except OSError:
-                    pass
-            elif os.path.isdir(target):
-                console.write_info("an existing bundle copy of %s was found - resuming into it "
-                           "(files already copied at the right size are skipped)" % model_name)
-
-            console.write_step("Copying model %s (%.1f GB) into the bundle - this can take a long time"
-                       % (model_name, report["size_gb"]))
-
-            try:
-                _copy_model_folder(src, target, model_name)
-                copied_models += 1
-            except Exception as exc:
-                console.write_warn("the model folder copy failed (%s)" % exc)
-                console.write_warn("the partial copy at %s was kept; running -MakeOffline again "
-                           "resumes it instead of starting over" % target)
-
-        if not model_reports:
-            console.write_info("the models folder in the bundle is empty and kept: drop GGUF files into it by hand "
-                       "before the offline machine runs reconstruct.py")
+        model_reports, _model_gb, copied_models = offline_mod.copy_chosen_models(
+            found_models, models_choice, dest, configured_model_dir)
 
         # the zip
-        zip_path = os.path.join(dest, BUNDLE_ZIP_NAME)
-        tmp_zip_path = "%s.tmp.%d" % (zip_path, os.getpid())
-        console.write_step("Writing the bundle zip (everything except the models)")
-
         file_entries = []
 
         companions = ["strata-coder.py"]
@@ -694,95 +365,28 @@ def build_offline_bundle(selection):
             },
         }
 
-        try:
-            with zipfile.ZipFile(tmp_zip_path, "w", zipfile.ZIP_DEFLATED) as handle:
-                for arcname, src in file_entries:
-                    if os.path.isfile(src):
-                        # docker save tarballs are already compressed layers;
-                        # re-deflating them burns minutes of CPU for ~0% gain
-                        compress = (zipfile.ZIP_STORED if arcname.lower().endswith(".tar")
-                                    else zipfile.ZIP_DEFLATED)
-                        handle.write(src, arcname, compress_type=compress)
+        # the directory trees: the engine install, the components folder and the
+        # staged sandbox files (the top-level staging leftovers stay out)
+        trees = []
 
-                if strata_install and os.path.isdir(strata_install):
-                    arc_root = "strata/" + os.path.basename(strata_install)
+        if strata_install and os.path.isdir(strata_install):
+            trees.append({"root": strata_install,
+                          "arc": "strata/" + os.path.basename(strata_install)})
 
-                    for current, _dirs, files in os.walk(strata_install):
-                        _dirs[:] = [
-                            d for d in _dirs
-                            if not os.path.islink(os.path.join(current, d))
-                            and not _same_or_under(os.path.join(current, d), dest)
-                        ]
-                        rel = os.path.relpath(current, strata_install)
-                        arc = arc_root if rel == "." else arc_root + "/" + rel.replace(os.sep, "/")
+        if strata_comp_dir and os.path.isdir(strata_comp_dir) and not os.path.islink(strata_comp_dir):
+            trees.append({"root": strata_comp_dir, "arc": "components",
+                          "exclude_files": {"update.lock"}})
 
-                        for name in files:
-                            full_path = os.path.join(current, name)
-                            if not os.path.islink(full_path) and os.path.isfile(full_path):
-                                handle.write(full_path, arc + "/" + name)
+        if sandbox_staged and os.path.isdir(sc_paths.SANDBOX_DIR):
+            trees.append({"root": sc_paths.SANDBOX_DIR, "arc": "sandbox",
+                          "exclude_dirs": ("strata-run", "images", "unpack-opencode", "unpack-rg")})
 
-                if strata_comp_dir and os.path.isdir(strata_comp_dir) and not os.path.islink(strata_comp_dir):
-                    for current, _dirs, files in os.walk(strata_comp_dir):
-                        _dirs[:] = [
-                            d for d in _dirs
-                            if not os.path.islink(os.path.join(current, d))
-                            and d != "partial"
-                            and not _same_or_under(os.path.join(current, d), dest)
-                        ]
-                        rel = os.path.relpath(current, strata_comp_dir)
-                        arc = "components" if rel == "." else "components/" + rel.replace(os.sep, "/")
-
-                        for name in files:
-                            if name == "update.lock":
-                                continue
-                            full_path = os.path.join(current, name)
-                            if not os.path.islink(full_path) and os.path.isfile(full_path):
-                                handle.write(full_path, arc + "/" + name)
-
-                if sandbox_staged and os.path.isdir(sc_paths.SANDBOX_DIR):
-                    excluded_sandbox_dirs = ("strata-run", "images", "unpack-opencode", "unpack-rg")
-                    for current, _dirs, files in os.walk(sc_paths.SANDBOX_DIR):
-                        rel = os.path.relpath(current, sc_paths.SANDBOX_DIR)
-                        _dirs[:] = [
-                            d for d in _dirs
-                            if not os.path.islink(os.path.join(current, d))
-                            and not (rel == "." and d in excluded_sandbox_dirs)
-                            and not _same_or_under(os.path.join(current, d), dest)
-                        ]
-                        parts = [] if rel == "." else rel.split(os.sep)
-                        if parts and parts[0] in excluded_sandbox_dirs:
-                            continue
-                        arc = "sandbox" if rel == "." else "sandbox/" + rel.replace(os.sep, "/")
-
-                        for name in files:
-                            full_path = os.path.join(current, name)
-                            if not os.path.islink(full_path) and os.path.isfile(full_path):
-                                handle.write(full_path, arc + "/" + name)
-
-                handle.writestr("manifest.json", json.dumps(manifest, indent=2))
-
-            os.replace(tmp_zip_path, zip_path)
-        except BaseException as exc:
-            if os.path.isfile(tmp_zip_path) or os.path.islink(tmp_zip_path):
-                try:
-                    os.remove(tmp_zip_path)
-                except OSError:
-                    pass
-            if isinstance(exc, Exception):
-                console.fail("the bundle zip could not be written (%s)" % exc)
-            raise
+        offline_mod.write_bundle_zip(dest, file_entries, manifest, trees)
     finally:
-        for stage in staged_downloads:
-            shutil.rmtree(stage, ignore_errors=True)
+        offline_mod.cleanup_staged(staged_downloads)
 
     # the reconstitution script and the how-to notes
-    util.write_text_file(os.path.join(dest, "reconstruct.py"), sc_data.OFFLINE_RECONSTRUCT_TEXT)
-
-    if not sc_paths.IS_WINDOWS:
-        try:
-            os.chmod(os.path.join(dest, "reconstruct.py"), 0o755)
-        except OSError:
-            pass
+    offline_mod.write_reconstruct(dest, sc_data.OFFLINE_RECONSTRUCT_TEXT)
 
     readme_lines = [
         "STRATA CODER OFFLINE BUNDLE - built %s" % time.strftime("%Y-%m-%d"),
@@ -825,7 +429,7 @@ def build_offline_bundle(selection):
         readme_lines.append("    (or straight into ai-models\\models) before this machine can serve")
         readme_lines.append("    anything - without models the setup is not functional")
 
-    util.write_text_file(os.path.join(dest, "README-offline.txt"), "\n".join(readme_lines) + "\n")
+    offline_mod.write_readme(dest, readme_lines)
 
     console.write_ok("offline bundle ready: %s (zip: %s, loose models folder kept, reconstruct.py beside it)"
              % (dest, BUNDLE_ZIP_NAME))
