@@ -15,6 +15,7 @@ import time
 from localcode_lib import cli
 from localcode_lib import console
 from localcode_lib import offline as offline_mod
+from localcode_lib import system
 import sc_data
 import sc_install
 import sc_paths
@@ -274,17 +275,17 @@ def build_offline_bundle(selection):
         tools_gb = 0.0
 
         if strata_source:
-            tools_gb += sc_system.get_folder_gb(strata_source)
+            tools_gb += system.get_folder_gb(strata_source)
             comp_dir_for_size = sc_system.strata_components_dir()
             if comp_dir_for_size and os.path.isdir(comp_dir_for_size):
-                tools_gb += sc_system.get_folder_gb(comp_dir_for_size)
+                tools_gb += system.get_folder_gb(comp_dir_for_size)
 
         for source in (opencode_source, rg_source):
             if source and os.path.isfile(source):
                 tools_gb += os.path.getsize(source) / (1024 ** 3)
 
         if sandbox_staged and os.path.isdir(sc_paths.SANDBOX_DIR):
-            tools_gb += sc_system.get_folder_gb(sc_paths.SANDBOX_DIR)
+            tools_gb += system.get_folder_gb(sc_paths.SANDBOX_DIR)
 
         for img in exported_images:
             if os.path.isfile(img["path"]):

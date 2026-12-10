@@ -1,74 +1,22 @@
 # install, update, and setup-invocation helpers for strata-coder
 
-import glob
 import os
 import queue
 import re
 import shutil
-import signal
 import subprocess
 import threading
 import time
 import sys
-if sys.platform == "win32":
-    import winreg
-    import msvcrt
 from localcode_lib import console
+from localcode_lib import system
 import sc_data
 import sc_paths
 import sc_sandbox
 import sc_system
 from localcode_lib import util
 
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 _SAFE_UNQUOTED_ARG_RE = re.compile(r"[A-Za-z0-9._:/=-]+\Z")
-
-
-def _clean_process_line(line):
-    cleaned = _ANSI_ESCAPE_RE.sub("", str(line or "").rstrip("\r\n"))
-    return console._console_safe(cleaned)
-
-
-def _terminate_process_tree(process):
-    if process is None or process.poll() is not None:
-        return
-    if sc_paths.IS_WINDOWS:
-        try:
-            subprocess.run(
-                ["taskkill.exe", "/T", "/F", "/PID", str(process.pid)],
-                capture_output=True,
-                timeout=15,
-            )
-        except Exception:
-            try:
-                process.kill()
-            except Exception:
-                pass
-    else:
-        try:
-            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
-        except Exception:
-            try:
-                process.kill()
-            except Exception:
-                pass
-    try:
-        process.wait(timeout=5)
-    except Exception:
-        pass
-
-
-def _norm_compare_path(path):
-    if not isinstance(path, str) or not path.strip():
-        return ""
-    return os.path.normcase(os.path.abspath(os.path.expanduser(path.strip())))
-
-
-def _safe_cli_path(path):
-    norm = os.path.normpath(str(path))
-    if sc_paths.IS_WINDOWS and norm.endswith("\\"):
-        return norm + "."
-    return norm
 
 
 def test_setup_drift(root, tag, context_tokens, kv_quant, data_dir):
@@ -109,19 +57,19 @@ def test_setup_drift(root, tag, context_tokens, kv_quant, data_dir):
     native = resolve_cfg_path(sc_system.get_config_arg_value(config, "--native"))
 
     if native and data_dir:
-        if not os.path.isfile(native) or not sc_system.path_is_under(native, data_dir):
+        if not os.path.isfile(native) or not system.path_is_under(native, data_dir):
             return True
 
     model_file = resolve_cfg_path(sc_system.get_config_arg_value(config, "--model"))
 
     if model_file and data_dir:
-        if not os.path.isfile(model_file) or not sc_system.path_is_under(model_file, data_dir):
+        if not os.path.isfile(model_file) or not system.path_is_under(model_file, data_dir):
             return True
 
     pack = resolve_cfg_path(sc_system.get_config_arg_value(config, "--pack"))
 
     if pack and data_dir:
-        if not os.path.isdir(pack) or not sc_system.path_is_under(pack, data_dir):
+        if not os.path.isdir(pack) or not system.path_is_under(pack, data_dir):
             return True
 
     return False
@@ -165,10 +113,10 @@ def get_strata_version(root, state):
             return match.group(1)
 
     if isinstance(state, dict) and root:
-        state_root = _norm_compare_path(state.get("StrataRoot"))
+        state_root = util.norm_compare_path(state.get("StrataRoot"))
         state_ver = str(state.get("StrataVersion") or "").strip()
         if state_root and state_ver and util.is_safe_version(state_ver):
-            if state_root in (_norm_compare_path(root), _norm_compare_path(strata_install_dir(root))):
+            if state_root in (util.norm_compare_path(root), util.norm_compare_path(strata_install_dir(root))):
                 return state_ver
 
     return "unknown"
@@ -275,7 +223,7 @@ def invoke_strata_setup(root, arguments):
         tokens = []
         for idx, val in enumerate(str_args):
             key = "_SC_SETUP_ARG_%d" % idx
-            env[key] = _safe_cli_path(val) if idx > 0 and val.endswith("\\") else val
+            env[key] = util.safe_cli_path(val) if idx > 0 and val.endswith("\\") else val
             if idx == 0 or not _SAFE_UNQUOTED_ARG_RE.match(val):
                 tokens.append('"%' + key + '%"')
             else:
@@ -348,10 +296,10 @@ def invoke_strata_setup(root, arguments):
             else:
                 last_output = now
 
-                line = _clean_process_line(raw_line)
+                line = util.clean_process_line(raw_line)
 
                 if re.search(r"has to be compiled|Install them now\?|Windows will ask for permission", line):
-                    _terminate_process_tree(process)
+                    util.terminate_process_tree(process)
 
                     console.fail("Strata has no ready-made engine for this GPU and is requesting build tools "
                          "that require administrator rights.",
@@ -374,7 +322,7 @@ def invoke_strata_setup(root, arguments):
                     console.write_warn("Strata setup produced no output for %d minutes; "
                           "it looks wedged, so the run is being stopped"
                           % int((now - last_output) // 60))
-                    _terminate_process_tree(process)
+                    util.terminate_process_tree(process)
                     break
                 if now - last_beat >= SETUP_HEARTBEAT_EVERY:
                     last_beat = now
@@ -390,21 +338,21 @@ def invoke_strata_setup(root, arguments):
                 break
             if raw_line is None:
                 continue
-            line = _clean_process_line(raw_line)
+            line = util.clean_process_line(raw_line)
             if line.strip():
                 console._emit(None, "    | " + line)
 
         try:
             process.wait(timeout=30)
         except subprocess.TimeoutExpired:
-            _terminate_process_tree(process)
+            util.terminate_process_tree(process)
 
         if stalled:
             return 1
 
         return process.returncode if process.returncode is not None else 1
     finally:
-        _terminate_process_tree(process)
+        util.terminate_process_tree(process)
         try:
             process.stdout.close()
         except Exception:
@@ -420,7 +368,7 @@ def get_setup_args(variant, directory, server_port, context_tokens, kv_quant, gg
         "--family", str(variant["family"]),
         "--model", str(variant["model"]),
         "--vision", "no",
-        "--data-dir", _safe_cli_path(directory),
+        "--data-dir", util.safe_cli_path(directory),
         "--port", str(port_num),
         "--no-browser",
         "--no-start",
@@ -435,7 +383,7 @@ def get_setup_args(variant, directory, server_port, context_tokens, kv_quant, gg
         arguments += ["--kv", str(kv_quant).strip()]
 
     if gguf_dir:
-        arguments += ["--gguf-dir", _safe_cli_path(gguf_dir)]
+        arguments += ["--gguf-dir", util.safe_cli_path(gguf_dir)]
 
     return arguments
 
@@ -482,14 +430,14 @@ def invoke_model_tuning(root, config_path, mode):
 
     try:
         for raw_line in iter(process.stdout.readline, ""):
-            line = _clean_process_line(raw_line)
+            line = util.clean_process_line(raw_line)
 
             if line.strip():
                 console._emit(None, "    | " + line)
 
         process.wait()
     finally:
-        _terminate_process_tree(process)
+        util.terminate_process_tree(process)
         try:
             process.stdout.close()
         except Exception:

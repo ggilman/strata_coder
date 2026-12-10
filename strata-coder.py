@@ -119,47 +119,31 @@ from localcode_lib import integrity  # noqa: E402
 from localcode_lib import opencode as opencode_mod  # noqa: E402
 
 from sc_system import (  # noqa: E402
-    grade_variant,
-    pick_best_variant,
-    spec_vram_mib,
-    variants_for,
-    pick_variant_default,
-    get_free_gb,
-    get_folder_gb,
-    get_candidates,
     resolve_strata_root,
-    find_strata_roots,
-    variant_tag,
-    variant_present,
     find_local_models,
-    get_smart_app_control_state,
-    get_smart_app_control_blocks,
-    assert_not_blocked_by_smart_app_control,
-    _ram_gb,
-    _cpu_spec,
-    get_system_spec,
     venv_python,
-    test_strata_model_files,
     test_strata_config,
     test_strata_engine_missing,
-    _read_exact,
-    read_gguf_string,
-    read_gguf_value,
-    read_gguf_meta,
-    get_gguf_arch,
-    get_kv_weights_per_token,
-    get_gguf_trained_context,
-    get_kv_bytes,
-    get_kv_cache_gb,
-    get_config_arg_value,
-    get_configured_context,
     model_shard_filter,
     variant_shard_prefix,
     count_matching,
     find_model_shard,
     show_ram_stability,
-    path_is_under,
     SMART_APP_CONTROL_HINT,
+)
+# setup.py reads find_local_models off the entry (the offline window's model
+# discovery); the rest of the machine probing and variant policy come from the
+# library's system module (migration doc section 5.6)
+from localcode_lib.system import (  # noqa: E402
+    grade_variant,
+    pick_best_variant,
+    spec_vram_mib,
+    get_free_gb,
+    get_folder_gb,
+    get_candidates,
+    get_smart_app_control_state,
+    assert_not_blocked_by_smart_app_control,
+    get_system_spec,
 )
 
 from sc_sandbox import (  # noqa: E402
