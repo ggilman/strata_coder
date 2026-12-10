@@ -1267,6 +1267,1536 @@ def write_incident_bundle(reason):
         return None
 
 
+class _Run:
+    """The mutable state shared by main()'s phase functions. Each phase sets the
+    attributes it produces and reads the ones earlier phases left; the defaults
+    cover the exception handlers in main(), which can fire before a phase ran.
+
+    server_started_by_this_run is the important one: True only when this run
+    started the Strata server itself - an adopted server (already running when
+    scode launched) belongs to whoever started it and must survive this run's
+    exit; a self-started one must not leak when the run ends."""
+
+    def __init__(self, args, state):
+        self.args = args
+        self.state = state
+        self.spec = None
+        self.run_started = time.time()
+        self.variant = None
+        self.tag = None
+        self.isolation = "none"
+        self.strata_isolation = "none"
+        self.local_guard = False
+        self.container_backend = None
+        self.wsl_active = False
+        self.strata_container_backend = None
+        self.strata_wsl_active = False
+        self.opencode_off = False
+        self.strata_root = None
+        self.model_ready = False
+        self.strata_present = False
+        self.strata_version = None
+        self.strata_target = None
+        self.strata_settings = None
+        self.state_json = None
+        self.open_code_present = False
+        self.open_code_version = None
+        self.open_code_release = None
+        self.rg_present = False
+        self.rg_release = None
+        self.server_running = False
+        self.stopped_for_tune = False
+        self.port = state["port"]
+        self.health = None
+        self.data_dir = None
+        self.gguf_dir = None
+        self.sandbox_backend = None
+        self.sandbox_tool = None
+        self.sandbox_tag = None
+        self.strata_sandbox_backend = None
+        self.strata_sandbox_tag = None
+        self.wsl_handle = None
+        self.strata_wsl_handle = None
+        self.api_key = None
+        self.model_id = None
+        self.open_code_json = None
+        self.server_started_by_this_run = False
+
+
+
+def _phase_launch(run):
+
+    close_session_resources()
+
+    if run.state["no_launch"]:
+        write_step("Ready")
+        write_info("server: http://127.0.0.1:%d/v1" % run.port)
+        write_info("OpenCode config: " + OPENCODE_CFG)
+        write_info("OpenCode model: strata/%s" % run.model_id)
+
+        if run.local_guard:
+            write_info("OpenCode web access: blocked (web tools denied, network shell commands denied)")
+            write_info("a dead proxy will be set for OpenCode and its child processes: " + OFFLINE_PROXY_URL)
+
+        if run.wsl_active:
+            write_info("OpenCode will run in a systemd-nspawn WSL container with no network "
+                       "interfaces; the model is reached through a WSL-side relay")
+
+        write_info("stop the Strata server with: strata-coder -Stop (or scode -Stop)")
+        sys.exit(0)
+
+    if run.opencode_off:
+        if is_available():
+            try:
+                spawn_detached_gui(SCRIPT_PATH, {SESSION_HOLD_ENV: json.dumps({"port": run.port})})
+
+                write_step("Ready - this command finished; the terminal is free")
+                write_info("Strata is running on http://127.0.0.1:%d/v1" % run.port)
+                write_info("a small window now holds the session instead of OpenCode: click its "
+                           "Close button to stop the Strata server and end the process")
+
+                sys.exit(0)
+            except OSError as exc:
+                write_warn("the hold window could not be opened (%s)" % exc)
+
+        write_step("Ready")
+        write_info("server: http://127.0.0.1:%d/v1" % run.port)
+        write_info("OpenCode is off (Start OpenCode unchecked) and no hold window could be opened "
+                   "for this display")
+        write_info("the Strata server stays running and keeps RAM/VRAM in use - it must be "
+                   "stopped manually: strata-coder -Stop (or scode -Stop)")
+        sys.exit(0)
+
+    write_step("Opening OpenCode in a %s sandbox from %s"
+               % ((run.sandbox_backend["label"] if run.sandbox_backend else "WSL"), PROJECT_DIR)
+               if (run.sandbox_backend or run.wsl_handle)
+               else "Opening OpenCode in " + PROJECT_DIR)
+
+    os.environ["OPENCODE_CONFIG"] = OPENCODE_CFG
+    os.environ["OPENCODE_CONFIG_DIR"] = APP_DIR
+
+    if os.path.isfile(RG_EXE):
+        path_entries = os.environ.get("PATH", "").split(os.pathsep)
+        if RG_DIR not in path_entries:
+            os.environ["PATH"] = RG_DIR + os.pathsep + os.environ.get("PATH", "")
+
+    os.environ["OPENCODE_CONFIG_CONTENT"] = run.open_code_json
+
+    write_info("OpenCode config: " + OPENCODE_CFG)
+    write_info("OpenCode provider: strata")
+    write_info("OpenCode model: strata/%s" % run.model_id)
+    write_info("Strata endpoint: http://127.0.0.1:%d/v1" % run.port)
+
+    if run.sandbox_backend:
+        write_info("OpenCode runs in container '%s' on internal network '%s'"
+                   % (SANDBOX_CONTAINER, SANDBOX_NETWORK))
+        write_info("container egress is blocked by %s; only the local model endpoint is reachable"
+                   % run.sandbox_backend["label"])
+    elif run.wsl_handle:
+        write_info("OpenCode runs in a systemd-nspawn container in WSL distro '%s'"
+                   % run.wsl_handle["distro"])
+        write_info("the container has no network interfaces at all; only the local model endpoint "
+                   "is reachable through the WSL-side relay")
+    elif run.local_guard:
+        write_info("OpenCode web access: blocked (web tools denied, network shell commands denied)")
+        write_info("dead proxy set for OpenCode and its child processes: " + OFFLINE_PROXY_URL)
+
+    if not os.path.isfile(OPENCODE_CFG):
+        fail("the generated OpenCode configuration file does not exist: " + OPENCODE_CFG)
+
+    debug_config_path = os.path.join(LOG_DIR, "opencode-resolved-config.log")
+
+    try:
+        debug_proc = subprocess.run(
+            [OPENCODE_EXE, "--standalone", "debug", "config"],
+            capture_output=True, text=True, errors="replace", cwd=PROJECT_DIR, timeout=60)
+        debug_text = (debug_proc.stdout or "") + (debug_proc.stderr or "")
+        write_text_file(debug_config_path, debug_text)
+
+        model_matched = (
+            "strata/%s" % run.model_id in debug_text
+            or ('"providerID": "strata"' in debug_text and '"%s"' % run.model_id in debug_text)
+        )
+
+        if '"strata"' not in debug_text:
+            write_warn("OpenCode resolved configuration did not show the Strata provider.")
+            write_warn("resolved config log: " + debug_config_path)
+        elif not model_matched:
+            write_warn("OpenCode resolved configuration did not show strata/%s." % run.model_id)
+            write_warn("resolved config log: " + debug_config_path)
+        else:
+            write_ok("OpenCode resolved the Strata provider and selected model")
+    except Exception as exc:
+        write_warn("could not run 'opencode debug config' (%s)" % exc)
+
+    # sinkhole: OpenCode and everything its bash tool spawns inherit a dead
+    # proxy; NO_PROXY keeps the local Strata endpoint working. Any pre-existing
+    # proxy settings are saved and restored as soon as OpenCode exits; atexit
+    # is the fallback in case the run itself is interrupted before the finally.
+    # The sandbox container gets its own copies via the engine's -e instead.
+    offline_proxy_saved = {}
+    if run.local_guard:
+        offline_proxy_saved = set_offline_proxy_sinkhole()
+        atexit.register(clear_offline_proxy_sinkhole, offline_proxy_saved)
+
+    try:
+        if run.sandbox_backend:
+            run_opencode_sandbox(run.container_backend, run.sandbox_tag, run.port, run.open_code_json)
+        elif run.wsl_handle:
+            run_opencode_wsl(run.wsl_handle, run.port, run.open_code_json)
+        else:
+            subprocess.run([OPENCODE_EXE, "--standalone", PROJECT_DIR], cwd=PROJECT_DIR)
+    finally:
+        reset_terminal_mouse()
+        os.environ.pop("OPENCODE_CONFIG_CONTENT", None)
+        os.environ.pop("OPENCODE_CONFIG_DIR", None)
+        os.environ.pop("OPENCODE_CONFIG", None)
+        clear_offline_proxy_sinkhole(offline_proxy_saved)
+
+    if run.server_started_by_this_run:
+        write_step("Stopping the Strata server")
+
+        if stop_strata_servers(run.port) == 0:
+            write_skip("no Strata server process was found")
+    else:
+        write_skip("the Strata server was already running before this run; leaving it running "
+                   "(stop it with: scode -Stop)")
+
+
+
+def _phase_verify_and_config(run):
+
+    write_step("Verifying the Strata API for OpenCode")
+
+    served_models = [
+        m for m in (strata_models(run.port) or [])
+        if isinstance(m, dict) and m.get("id") is not None
+    ]
+
+    if len(served_models) == 0:
+        fail("Strata is healthy on port %d, but /v1/models returned no usable model IDs." % run.port,
+             "Review %s and check http://127.0.0.1:%d/v1/models." % (server_log, run.port))
+
+    model_info = next(
+        (m for m in served_models if str(m.get("id")) == str(run.health.get("model"))), None)
+
+    if not model_info and len(served_models) == 1:
+        model_info = served_models[0]
+
+    if not model_info:
+        available_ids = ", ".join(_clean_server_text(m.get("id")) for m in served_models)
+        fail("could not match Strata health model '%s' to a /v1/models model ID."
+             % _clean_server_text(run.health.get("model")),
+             "Available model IDs: %s" % available_ids)
+
+    run.model_id = _clean_server_text(model_info["id"]).strip()
+    if not run.model_id:
+        fail("Strata /v1/models returned an empty model ID on port %d." % run.port,
+             "Review %s and check http://127.0.0.1:%d/v1/models." % (server_log, run.port))
+
+    write_info("Strata health model: %s" % _clean_server_text(run.health.get("model")))
+    write_info("OpenAI API model ID: %s" % run.model_id)
+
+    ok, error, _reply = strata_chat_completion(run.port, run.model_id)
+
+    if not ok:
+        fail("Strata is healthy, but /v1/chat/completions rejected model '%s'." % run.model_id,
+             "Request error: %s" % error)
+
+    write_ok("Strata accepted an OpenAI-compatible chat request for '%s'" % run.model_id)
+
+    display_name = run.variant["title"].rsplit(" (", 1)[0] + " (local)"
+
+    context_limit = DEFAULT_CONTEXT_LIMIT
+
+    try:
+        if run.health.get("max_context"):
+            reported_context = int(run.health["max_context"])
+
+            if reported_context > 0:
+                context_limit = reported_context
+    except (TypeError, ValueError):
+        pass
+
+    output_limit = min(MAX_OUTPUT_LIMIT, max(MIN_OUTPUT_LIMIT, context_limit // 4))
+
+    open_code_config = {
+        "$schema": "https://opencode.ai/config.json",
+        "provider": {
+            "strata": {
+                "npm": "@ai-sdk/openai-compatible",
+                "name": "Strata (local)",
+                "options": {
+                    "baseURL": "http://127.0.0.1:%d/v1" % run.port,
+                    "apiKey": run.api_key or "local",
+                },
+                "models": {
+                    run.model_id: {
+                        "name": display_name,
+                        "limit": {
+                            "context": context_limit,
+                            "output": output_limit,
+                        },
+                    }
+                },
+            }
+        },
+        "model": "strata/%s" % run.model_id,
+        "small_model": "strata/%s" % run.model_id,
+        "enabled_providers": ["strata"],
+        "share": "disabled",
+        "autoupdate": False,
+    }
+
+    if run.isolation != "none":
+        open_code_config["permission"] = offline_permission_block()
+
+    run.open_code_json = json.dumps(open_code_config, indent=2)
+
+    if run.opencode_off:
+        write_skip("OpenCode config not written (Start OpenCode is off)")
+    else:
+        old_open_code_json = ""
+        if os.path.isfile(OPENCODE_CFG):
+            try:
+                with open(OPENCODE_CFG, "r", encoding="utf-8-sig") as handle:
+                    old_open_code_json = handle.read()
+            except OSError:
+                pass
+
+        if old_open_code_json.strip() != run.open_code_json.strip():
+            write_text_file(OPENCODE_CFG, run.open_code_json)
+            # the config carries the API key, so it gets the same owner-only
+            # protection as the key file itself
+            protect_private_file(OPENCODE_CFG)
+            write_ok("OpenCode config written: " + OPENCODE_CFG)
+        else:
+            write_skip("OpenCode config is already current")
+
+
+
+def _phase_server(run):
+
+    # Strata serves plain HTTP, so protecting its /v1 endpoints with an API key is the
+    # safer choice. The first run suggests it and records the answer, so the question is
+    # only ever asked once: with the setting on, the key is generated (if needed) and
+    # handed to the server, OpenCode, and every probe; with it off, no key is used. The
+    # key lives in APP_DIR (outside the repository, so it can never be committed). When
+    # the key is on, rotation is suggested once too (best practice: every 90 days) and
+    # recorded; -RotateApiKey regenerates the key on demand. When a rotation changes the
+    # key while a server from an earlier session is still running, that server is
+    # stopped and started again below so it enforces the new key (old key = 401s).
+    settings = load_api_key_settings()
+    use_api_key = settings.get("useApiKey")
+
+    if not isinstance(use_api_key, bool):
+        use_api_key = prompt_yes_no("For security purposes, it is best to protect the local "
+                                    "Strata server with an API key, since it speaks plain "
+                                    "HTTP. Would you like to generate a random API key and "
+                                    "use it?", True)
+        save_api_key_settings(useApiKey=use_api_key)
+        settings["useApiKey"] = use_api_key
+
+    rotate_days = settings.get("rotateDays")
+
+    if not isinstance(rotate_days, int) or rotate_days < 0:
+        rotate_days = None
+
+    if use_api_key and rotate_days is None:
+        rotate = prompt_yes_no("The API key lasts as long as the file it lives in, so the "
+                               "best practice is to rotate it every %d days: a key that "
+                               "leaks quietly stops working. Enable automatic rotation?"
+                               % API_KEY_ROTATE_DEFAULT_DAYS, True)
+        rotate_days = API_KEY_ROTATE_DEFAULT_DAYS if rotate else 0
+        save_api_key_settings(rotateDays=rotate_days)
+
+    run.api_key = None
+
+    if use_api_key:
+        run.api_key = load_api_key()
+        created = settings.get("createdAt")
+        rotate_due = (isinstance(rotate_days, int) and rotate_days > 0
+                      and isinstance(created, (int, float)) and not isinstance(created, bool)
+                      and time.time() - float(created) >= rotate_days * 86400)
+
+        if run.state["rotate_api_key"] and not run.api_key:
+            write_warn("-RotateApiKey needs an API key, but none is configured; a new one "
+                       "will be generated")
+
+        if run.state["rotate_api_key"] or rotate_due or not run.api_key:
+            fresh = rotate_api_key()
+
+            if fresh:
+                run.api_key = fresh
+
+                if run.server_running:
+                    # the running server still enforces the old key, so every client
+                    # using the new one would get 401: stop it and let the startup
+                    # below bring it back with the new key
+                    write_info("stopping the running server so it picks up the new key")
+                    stop_strata_servers(run.port)
+                    run.server_running = False
+
+                if run.state["rotate_api_key"]:
+                    write_ok("rotated the API key; the new key is stored in " + API_KEY_PATH)
+                elif rotate_due:
+                    write_ok("the API key passed its %d-day rotation window; generated a "
+                             "new one, stored in %s" % (rotate_days, API_KEY_PATH))
+                else:
+                    write_ok("generated an API key and stored it in " + API_KEY_PATH
+                             + " (it stays on this PC and is never committed to git)")
+            else:
+                if not run.api_key:
+                    write_warn("the API key could not be stored in %s" % API_KEY_PATH)
+                else:
+                    write_warn("the API key could not be stored in %s; keeping the existing "
+                               "key" % API_KEY_PATH)
+        elif run.api_key and (not isinstance(created, (int, float)) or isinstance(created, bool)):
+            # a key that predates rotation tracking: start the window from now
+            save_api_key_settings(createdAt=int(time.time()))
+    else:
+        if run.state["rotate_api_key"]:
+            write_warn("-RotateApiKey was ignored: no API key is configured")
+
+        write_ok("continuing without an API key: anyone who can reach the port can use "
+                 "the model. your choice is recorded, so you will not be asked again")
+
+    server_log = os.path.join(LOG_DIR, "server.log")
+
+    if not run.server_running:
+        run.server_started_by_this_run = True
+
+        write_step("Starting the Strata server" + (
+            " in the %s sandbox" % run.strata_sandbox_backend["label"] if run.strata_sandbox_backend
+            else (" in the WSL sandbox" if run.strata_wsl_handle else "")
+        ))
+
+        strata_config_path = os.path.join(run.strata_root, "strata-%s.json" % run.tag)
+        strata_config = read_json(strata_config_path)
+        python = venv_python(run.strata_root)
+
+        if not os.path.isfile(python):
+            fail("Strata Python environment was not found: %s" % python)
+
+        if not os.path.isfile(strata_config_path) or not isinstance(strata_config, dict):
+            fail("Strata model configuration was not found or is invalid: %s" % strata_config_path)
+
+        os.makedirs(LOG_DIR, exist_ok=True)
+        prev_server_log = os.path.join(LOG_DIR, "server.prev.log")
+        if (sc_console._is_symlink_or_reparse(LOG_DIR)
+                or sc_console._is_symlink_or_reparse(server_log)
+                or sc_console._is_symlink_or_reparse(prev_server_log)):
+            fail("refusing to write server log through a symlink or reparse point in %s" % LOG_DIR)
+
+        if os.path.isfile(server_log):
+            try:
+                shutil.move(server_log, prev_server_log)
+            except OSError:
+                pass
+
+        if run.strata_sandbox_backend:
+            write_info("Strata runs in container '%s' on internal network '%s' "
+                       "(host relay '%s' forwards 127.0.0.1:%d)"
+                       % (STRATA_SANDBOX_CONTAINER, SANDBOX_NETWORK,
+                          STRATA_SANDBOX_HOST_RELAY, run.port))
+            server_process = start_strata_container_server(
+                run.strata_container_backend, run.strata_sandbox_tag,
+                run.strata_root, run.tag, strata_config, run.port, server_log
+            )
+        elif run.strata_wsl_handle:
+            write_info("Strata runs in a systemd-nspawn container in WSL distro '%s' "
+                       "with --private-network (reverse relay forwards 127.0.0.1:%d)"
+                       % (run.strata_wsl_handle["distro"], run.port))
+            server_process = start_strata_wsl_server(
+                run.strata_wsl_handle, run.strata_root, run.tag, strata_config, run.port, server_log
+            )
+        else:
+            env = dict(os.environ)
+            env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+
+            host_bind_args = (
+                sandbox_host_bind_args(run.sandbox_backend, run.sandbox_tool) if run.sandbox_backend else []
+            )
+
+            if run.sandbox_backend:
+                env["STRATA_ALLOWED_HOSTS"] = "%s,host.docker.internal" % SANDBOX_RELAY
+
+                if host_bind_args and host_bind_args[-1] == "0.0.0.0":
+                    write_info("the server will listen on 0.0.0.0 so the container can reach it; "
+                               "the machine's firewall must block other devices")
+                elif host_bind_args:
+                    write_info("the server will listen on %s (the sandbox bridge) so the "
+                               "container can reach it" % host_bind_args[-1])
+
+            popen_kwargs = {}
+            if IS_WINDOWS:
+                # CREATE_NO_WINDOW, not DETACHED_PROCESS: the server needs a
+                # windowless console so the engine processes it spawns inherit
+                # one. A fully detached server makes each console child create
+                # its own new visible console window.
+                flags = 0
+                if hasattr(subprocess, "CREATE_NO_WINDOW"):
+                    flags |= subprocess.CREATE_NO_WINDOW
+                if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+                    flags |= subprocess.CREATE_NEW_PROCESS_GROUP
+                popen_kwargs["creationflags"] = flags
+            else:
+                popen_kwargs["start_new_session"] = True
+
+            log_handle = open(server_log, "wb")
+            try:
+                server_process = subprocess.Popen(
+                    [python, os.path.join(run.strata_root, "serve", "server.py"),
+                     "--engine", "strata", "--config", strata_config_path, "--port", str(run.port)] +
+                    (["--api-key", run.api_key] if run.api_key else []) +
+                    host_bind_args,
+                    cwd=run.strata_root,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_handle,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    **popen_kwargs
+                )
+            finally:
+                log_handle.close()
+
+        write_info("loading the model; the first start may take several minutes")
+        write_info("server output: %s" % server_log)
+
+        if not wait_strata_ready(server_process, run.port):
+            reason = "it stopped" if server_process.poll() is not None \
+                else "it was not ready after %d minutes" % LOAD_MINUTES
+
+            show_log_tail(server_log)
+
+            if run.strata_sandbox_backend:
+                iso_log = os.path.join(SANDBOX_DIR, "strata-run", "engine.log")
+                if os.path.isfile(iso_log):
+                    show_log_tail(iso_log, 15)
+            elif run.strata_wsl_handle:
+                iso_log = os.path.join(WSL_DIR, "strata-run", "engine.log")
+                if os.path.isfile(iso_log):
+                    show_log_tail(iso_log, 15)
+            elif strata_config and isinstance(strata_config.get("log"), str) and strata_config["log"]:
+                show_log_tail(strata_config["log"], 15)
+
+            if server_process.poll() is None or run.strata_sandbox_backend or run.strata_wsl_handle:
+                stop_strata_servers(run.port)
+
+            assert_not_blocked_by_smart_app_control(run.run_started)
+
+            fail("the Strata server did not come up: %s." % reason,
+                 "Review the logs above and %s."
+                 % strata_setup_script(run.strata_root))
+    elif not strata_ready(run.port):
+        write_step("Waiting for the running Strata server to finish loading")
+
+        if not wait_strata_ready(None, run.port):
+            show_log_tail(server_log)
+
+            fail("the running Strata server did not become ready within %d minutes." % LOAD_MINUTES,
+                 "Stop it with -Stop and run the script again.")
+    else:
+        write_skip("server already running")
+
+    run.health = strata_health(run.port)
+
+    if not run.health:
+        fail("the Strata server stopped answering on port %d." % run.port, "See %s" % server_log)
+
+    write_ok("Strata is serving %s on http://127.0.0.1:%d (context %s)"
+             % (_clean_server_text(run.health.get("model")), run.port,
+                _clean_server_text(run.health.get("max_context"))))
+
+
+
+def _phase_setup_and_integrity(run):
+
+    if run.state["setup"]:
+        write_step("Setup complete")
+        if run.stopped_for_tune:
+            write_info("the running server was stopped for tuning and was not restarted; "
+                       "OpenCode was not opened")
+        else:
+            write_info("the server was not started and OpenCode was not opened")
+        write_info("run scode (or strata-coder) in a project folder when you are ready to use it")
+
+        show_ram_stability(run.spec, run.variant, run.state["context"], run.state["kv"],
+                           run.strata_root, run.tag, run.data_dir, run.gguf_dir)
+
+        close_session_resources()
+        sys.exit(0)
+
+    # the model is configured and about to be served: make sure the shards on disk
+    # still match the sha256 fingerprints recorded when they were downloaded
+    check_model_integrity(run.variant, run.data_dir)
+
+
+
+def _phase_wsl_sandbox_prep(run):
+
+    run.wsl_handle = None
+
+    if run.wsl_active:
+        write_step("Preparing the WSL sandbox")
+
+        run.wsl_handle, wsl_detail = wsl_ready()
+
+        if not run.wsl_handle:
+            fail_no_wsl(wsl_detail)
+
+        write_info("distro: %s" % wsl_detail)
+        ensure_wsl_packages(run.wsl_handle["wsl"], run.wsl_handle["distro"])
+        ensure_wsl_rootfs(run.wsl_handle["wsl"], run.wsl_handle["distro"], run.spec["avx2"])
+
+        if not wsl_is_mirrored(run.wsl_handle["wsl"], run.wsl_handle["distro"]):
+            write_warn("mirrored networking was not detected inside WSL (no 10.255.255.254 on lo)")
+            write_warn("if the model connection fails, add [wsl2] and networkingMode=mirrored to "
+                       "%UserProfile%\\.wslconfig, then run: wsl --shutdown")
+
+    run.strata_wsl_handle = None
+
+    if run.strata_wsl_active:
+        write_step("Preparing the WSL sandbox for Strata")
+
+        if run.wsl_handle:
+            run.strata_wsl_handle = run.wsl_handle
+        else:
+            run.strata_wsl_handle, strata_wsl_detail = wsl_ready()
+
+            if not run.strata_wsl_handle:
+                fail_no_wsl(strata_wsl_detail)
+
+            write_info("distro: %s" % strata_wsl_detail)
+            ensure_wsl_packages(run.strata_wsl_handle["wsl"], run.strata_wsl_handle["distro"])
+
+            if not wsl_is_mirrored(run.strata_wsl_handle["wsl"], run.strata_wsl_handle["distro"]):
+                write_warn("mirrored networking was not detected inside WSL (no 10.255.255.254 on lo)")
+                write_warn("if the model connection fails, add [wsl2] and networkingMode=mirrored to "
+                           "%UserProfile%\\.wslconfig, then run: wsl --shutdown")
+
+        ensure_wsl_strata_rootfs(
+            run.strata_wsl_handle["wsl"], run.strata_wsl_handle["distro"], run.spec["avx2"]
+        )
+        ensure_linux_strata_engine(
+            run.strata_root, read_json(os.path.join(run.strata_root, "strata-%s.json" % run.tag))
+        )
+
+
+
+def _phase_container_sandbox_prep(run):
+
+    run.sandbox_tag = None
+    run.sandbox_backend = CONTAINER_BACKENDS.get(run.container_backend) if run.container_backend else None
+
+    if run.sandbox_backend:
+        write_step("Preparing the %s sandbox" % run.sandbox_backend["label"])
+
+        run.sandbox_tool, sandbox_detail = container_ready(run.sandbox_backend)
+
+        if not run.sandbox_tool:
+            fail_no_container(run.sandbox_backend, sandbox_detail)
+
+        write_info("%s version %s" % (run.sandbox_backend["label"], sandbox_detail))
+        ensure_sandbox_network(run.sandbox_tool)
+        run.sandbox_tag = ensure_sandbox_image(run.sandbox_backend, run.sandbox_tool, run.spec["avx2"])
+
+    run.strata_sandbox_tag = None
+    run.strata_sandbox_backend = (
+        CONTAINER_BACKENDS.get(run.strata_container_backend) if run.strata_container_backend else None
+    )
+
+    if run.strata_sandbox_backend:
+        write_step("Preparing the %s sandbox for Strata" % run.strata_sandbox_backend["label"])
+
+        strata_tool, strata_detail = container_ready(run.strata_sandbox_backend)
+
+        if not strata_tool:
+            fail_no_container(run.strata_sandbox_backend, strata_detail)
+
+        if run.strata_sandbox_backend != run.sandbox_backend:
+            write_info("%s version %s" % (run.strata_sandbox_backend["label"], strata_detail))
+            ensure_sandbox_network(strata_tool)
+
+        run.strata_sandbox_tag = ensure_strata_sandbox_image(
+            run.strata_sandbox_backend, strata_tool, run.strata_version
+        )
+        ensure_linux_strata_engine(
+            run.strata_root, read_json(os.path.join(run.strata_root, "strata-%s.json" % run.tag))
+        )
+
+
+
+def _phase_ripgrep_install(run):
+
+    if not run.rg_present or run.rg_release:
+        write_step("Updating ripgrep" if run.rg_release else "Installing ripgrep")
+
+        install_ripgrep(run.rg_release)
+    else:
+        write_skip("ripgrep already installed")
+
+
+
+def _phase_opencode_install(run):
+
+    if run.opencode_off:
+        write_skip("OpenCode not installed (Start OpenCode is off)")
+    elif not run.open_code_present or run.open_code_release:
+        write_step("Updating OpenCode" if run.open_code_release else "Installing OpenCode")
+
+        release = run.open_code_release or get_latest_release("anomalyco/opencode")
+
+        if not isinstance(release, dict):
+            fail("could not contact GitHub for the OpenCode release.",
+                 "Check network access and run the script again.")
+
+        release_tag = release.get("tag_name")
+        if not is_safe_version(release_tag):
+            fail("the OpenCode release tag '%s' is not a safe version string."
+                 % _clean_server_text(release_tag))
+
+        if run.spec["avx2"] is False:
+            asset_name = "opencode-windows-x64-baseline.zip" if IS_WINDOWS \
+                else "opencode-linux-x64-baseline.tar.gz"
+        else:
+            asset_name = "opencode-windows-x64.zip" if IS_WINDOWS \
+                else "opencode-linux-x64.tar.gz"
+
+        assets = release.get("assets") if isinstance(release.get("assets"), list) else []
+        asset = next(
+            (a for a in assets if isinstance(a, dict) and a.get("name") == asset_name
+             and isinstance(a.get("browser_download_url"), str)),
+            None,
+        )
+
+        if not asset:
+            fail("OpenCode release %s does not contain %s."
+                 % (release_tag, asset_name))
+
+        zip_path = os.path.join(DOWNLOAD_DIR, asset_name)
+        stage = os.path.join(APP_DIR, "opencode-unpack")
+
+        try:
+            staged_exe = get_downloaded_file(
+                asset["browser_download_url"], zip_path, stage,
+                "opencode.exe" if IS_WINDOWS else "opencode",
+                asset_digest_sha256(asset))
+        except Exception as exc:
+            fail("the OpenCode archive could not be prepared (%s); it was removed." % exc,
+                 "Run the script again to download a fresh copy.")
+
+        os.makedirs(OPENCODE_DIR, exist_ok=True)
+        if sc_console._is_symlink_or_reparse(OPENCODE_DIR) or sc_console._is_symlink_or_reparse(OPENCODE_EXE):
+            shutil.rmtree(stage, ignore_errors=True)
+            fail("refusing to install opencode into a symlink or reparse point: %s" % OPENCODE_EXE)
+
+        old_exe = OPENCODE_EXE + ".old"
+        if sc_console._is_symlink_or_reparse(old_exe):
+            try:
+                os.remove(old_exe)
+            except OSError:
+                pass
+
+        if os.path.isfile(old_exe):
+            try:
+                os.remove(old_exe)
+            except OSError:
+                pass
+
+        if os.path.isfile(OPENCODE_EXE):
+            if os.path.isfile(old_exe):
+                old_exe = "%s.%s.old" % (OPENCODE_EXE, time.strftime("%Y%m%d%H%M%S"))
+
+            try:
+                os.replace(OPENCODE_EXE, old_exe)
+            except OSError:
+                pass
+
+        try:
+            shutil.move(staged_exe, OPENCODE_EXE)
+        except Exception as exc:
+            if os.path.isfile(old_exe):
+                try:
+                    os.replace(old_exe, OPENCODE_EXE)
+                except OSError:
+                    pass
+
+            fail("could not install opencode (%s)." % exc)
+
+        if not IS_WINDOWS:
+            try:
+                os.chmod(OPENCODE_EXE, 0o755)
+            except OSError:
+                pass
+
+        shutil.rmtree(stage, ignore_errors=True)
+        if os.path.isfile(zip_path):
+            os.remove(zip_path)
+
+        save_state({"OpenCodeVersion": release["tag_name"]})
+
+        write_ok("OpenCode %s" % release["tag_name"])
+    else:
+        write_skip("OpenCode already installed")
+
+
+
+def _phase_model_config(run):
+
+    config_drift = False
+
+    if run.model_ready:
+        config_drift = test_setup_drift(
+            run.strata_root, run.tag, run.state["context"], run.state["kv"], run.data_dir)
+
+        if config_drift:
+            write_info("the setup settings differ from the configured model; reconfiguring")
+
+    if not run.model_ready or config_drift:
+        reconfigure = config_drift and run.model_ready
+
+        if reconfigure:
+            write_step("Reconfiguring %s with the new settings" % run.variant["title"])
+
+            if run.server_running:
+                write_info("stopping the running server so the new settings take effect")
+                stop_strata_servers(run.port)
+                run.server_running = False
+        else:
+            write_step("Setting up %s" % run.variant["title"])
+
+        if not reconfigure:
+            if run.gguf_dir:
+                write_info("reusing the GGUF files already on disk in %s; no model download" % run.gguf_dir)
+            else:
+                write_info("this may download about %d GB and can take a long time"
+                           % round(run.variant["download_gb"]))
+            write_info("If interrupted, run the script again; supported downloads resume.")
+
+        if not run.model_ready and run.strata_root and test_strata_engine_missing(run.strata_root, run.tag):
+            write_warn("the model is configured but its engine file is missing "
+                       "(the setup window's Delete Strata engine button removed it)")
+            write_info("Strata re-creates the engine during setup, so this run needs network access")
+
+        # a model swap on an already-installed runner re-routes the new expert
+        # counts, sizes and quants across the memory tiers and PCIe bus, so it
+        # earns the thorough sweep; a fresh install or a settings-only change
+        # just re-establishes the baseline and only needs the quick pass
+        tune = run.state["tune"] or ("thorough" if (run.strata_present and not run.strata_target
+                                                and not run.model_ready and not config_drift)
+                                 else "quick")
+
+        exit_code, configured = invoke_model_setup(
+            run.strata_root, run.variant, run.data_dir, run.port, run.state["context"], run.state["kv"], run.gguf_dir, run.tag,
+            tune)
+
+        if not configured:
+            assert_not_blocked_by_smart_app_control(run.run_started)
+
+            fail("Strata model setup did not finish successfully (exit code %d)." % exit_code,
+                 "Review the setup output, correct the reported issue, and run the script again.")
+
+        run.model_ready = True
+
+        save_state({
+            "StrataRoot": run.strata_root,
+            "Model": run.tag,
+            "DataDir": run.data_dir,
+        })
+
+        write_ok("model %s is configured" % run.tag)
+    elif run.state["tune"]:
+        write_step("Tuning %s (%s)" % (run.variant["title"], run.state["tune"]))
+
+        if run.server_running:
+            write_info("stopping the running server so tuning can use the GPU")
+            stop_strata_servers(run.port)
+            run.server_running = False
+            run.stopped_for_tune = True
+
+        if invoke_model_tuning(
+                run.strata_root, os.path.join(run.strata_root, "strata-%s.json" % run.tag), run.state["tune"]):
+            write_ok("model %s tuned (%s)" % (run.tag, run.state["tune"]))
+        else:
+            write_warn("the tuning did not finish; the model runs with its standard settings")
+
+        save_state({
+            "StrataRoot": run.strata_root,
+            "Model": run.tag,
+            "DataDir": run.data_dir,
+        })
+    else:
+        write_skip("model already configured")
+
+        if run.server_running:
+            target_cfg = read_json(os.path.join(run.strata_root, "strata-%s.json" % run.tag))
+            if not isinstance(target_cfg, dict):
+                target_cfg = {}
+            expected_model = str(target_cfg.get("model_name") or "").strip()
+            running_health = run.health or strata_health(run.port)
+            running_model = _clean_server_text((running_health or {}).get("model")).strip()
+
+            if expected_model and running_model and running_model != expected_model:
+                write_info("stopping the running server (%s) so %s can start"
+                           % (running_model, expected_model))
+                stop_strata_servers(run.port)
+                run.server_running = False
+
+        if (run.state_json or {}).get("Model") != run.tag or (run.state_json or {}).get("StrataRoot") != run.strata_root:
+            save_state({
+                "StrataRoot": run.strata_root,
+                "Model": run.tag,
+                "DataDir": run.data_dir,
+            })
+
+
+
+def _phase_strata_install(run):
+
+    if run.strata_target:
+        is_update = run.strata_present
+
+        write_step("Updating Strata %s -> %s" % (run.strata_version, run.strata_target) if is_update
+                   else "Installing Strata %s" % run.strata_target)
+
+        old_root = run.strata_root
+        new_root = install_strata_code(run.strata_target)
+
+        write_ok("Strata %s unpacked in %s" % (run.strata_target, new_root))
+
+        if is_update:
+            stopped_server_for_update = False
+            if run.server_running:
+                write_info("stopping the running server so the updated version can take over")
+                stop_strata_servers(run.port)
+                run.server_running = False
+                stopped_server_for_update = True
+
+            # a runner version update re-baselines the same way a fresh install
+            # does, so it only needs the quick pass
+            exit_code, configured = invoke_model_setup(
+                new_root, run.variant, run.data_dir, run.port, run.state["context"], run.state["kv"], run.gguf_dir, run.tag,
+                run.state["tune"] or "quick")
+
+            if not configured:
+                shutil.rmtree(strata_install_dir(new_root), ignore_errors=True)
+
+                assert_not_blocked_by_smart_app_control(run.run_started)
+
+                fail("Strata %s setup did not finish successfully (exit code %d)."
+                     % (run.strata_target, exit_code),
+                     "The previous version remains installed. Run without -Update to use it."
+                     + (" The server that was running was stopped by the update; "
+                        "run scode to start the previous version again."
+                        if stopped_server_for_update else ""))
+
+            run.strata_root = new_root
+            run.model_ready = True
+
+            save_state({
+                "StrataRoot": run.strata_root,
+                "StrataVersion": run.strata_target,
+                "Model": run.tag,
+                "DataDir": run.data_dir,
+            })
+
+            old_install_dir = strata_install_dir(old_root)
+            new_install_dir = strata_install_dir(new_root)
+
+            if (old_install_dir and _is_under_dir(old_install_dir, APP_DIR)
+                    and _norm_host_path(old_install_dir) != _norm_host_path(APP_DIR)
+                    and _norm_host_path(old_install_dir) != _norm_host_path(new_install_dir)):
+                try:
+                    shutil.rmtree(old_install_dir)
+                    write_ok("removed prior Strata version: %s" % old_install_dir)
+                except OSError as exc:
+                    write_warn("could not remove old Strata folder %s (%s)" % (old_install_dir, exc))
+
+            write_ok("Strata updated to %s" % run.strata_target)
+        else:
+            run.strata_root = new_root
+
+            save_state({
+                "StrataRoot": run.strata_root,
+                "StrataVersion": run.strata_target,
+            })
+    else:
+        write_skip("Strata already installed")
+
+
+
+def _phase_disk_and_summary(run):
+
+    write_step("Checking disk space")
+
+    known_data_dir = None
+
+    if (run.strata_settings and isinstance(run.strata_settings.get("data_dir"), str)
+            and run.strata_settings["data_dir"] and os.path.exists(run.strata_settings["data_dir"])):
+        known_data_dir = run.strata_settings["data_dir"]
+
+    if run.state["data_dir"]:
+        run.data_dir = os.path.abspath(os.path.expanduser(run.state["data_dir"]))
+    elif known_data_dir:
+        run.data_dir = known_data_dir
+        write_info("using the model folder previously used by Strata")
+    else:
+        run.data_dir = os.path.join(os.path.expanduser("~"), "ai-models", "models")
+
+    run.gguf_dir = None
+
+    if not run.model_ready:
+        shard_filter = model_shard_filter(run.variant["model"], True, variant_shard_prefix(run.variant))
+        any_shard_filter = model_shard_filter(run.variant["model"], False, variant_shard_prefix(run.variant))
+
+        if os.environ.get("HF_HUB_CACHE"):
+            hf_hub = os.environ["HF_HUB_CACHE"]
+        elif os.environ.get("HF_HOME"):
+            hf_hub = os.path.join(os.environ["HF_HOME"], "hub")
+        else:
+            hf_hub = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
+
+        repo_dir = os.path.join(hf_hub, "models--" + run.variant["repo"].replace("/", "--"))
+        snapshots_dir = os.path.join(repo_dir, "snapshots")
+
+        if os.path.isdir(snapshots_dir):
+            try:
+                snap_names = sorted(os.listdir(snapshots_dir))
+            except OSError:
+                snap_names = []
+            for snap_name in snap_names:
+                snap = os.path.join(snapshots_dir, snap_name)
+                for candidate in (snap, os.path.join(snap, run.variant["model"])):
+                    if (count_matching(candidate, shard_filter) >= 1
+                            and count_matching(candidate, any_shard_filter) >= 2):
+                        run.gguf_dir = candidate
+                        break
+                if run.gguf_dir:
+                    break
+
+        if not run.gguf_dir and os.path.isdir(run.data_dir):
+            first_shard = find_model_shard(run.data_dir, shard_filter)
+
+            if first_shard and count_matching(os.path.dirname(first_shard), any_shard_filter) >= 2:
+                run.gguf_dir = os.path.dirname(first_shard)
+
+        if run.gguf_dir:
+            write_ok("model files already downloaded: %s" % run.gguf_dir)
+
+    need_gb = 0
+
+    if not run.model_ready:
+        download_gb = 0 if run.gguf_dir else run.variant["download_gb"]
+
+        full_requirement = (download_gb + run.variant.get("mtp_gb", MTP_GB)
+                            + run.variant["arena_gb"] + SLACK_GB) * MARGIN
+
+        existing_gb = get_folder_gb(run.data_dir)
+
+        need_gb = max(round(full_requirement - existing_gb, 1), 2)
+
+        if existing_gb > 0:
+            write_info("%s GB already exists in %s" % (existing_gb, run.data_dir))
+
+    free_gb = get_free_gb(run.data_dir)
+
+    tools_need_gb = 0
+
+    if run.strata_target or not run.model_ready:
+        tools_need_gb += 3
+
+    if not run.opencode_off and (not run.open_code_present or run.open_code_release):
+        tools_need_gb += 1
+
+    if IS_WINDOWS:
+        same_drive = (os.path.splitdrive(run.data_dir)[0].lower()
+                      == os.path.splitdrive(APP_DIR)[0].lower())
+    else:
+        try:
+            same_drive = (os.stat(existing_ancestor(run.data_dir)).st_dev
+                          == os.stat(existing_ancestor(APP_DIR)).st_dev)
+        except OSError:
+            same_drive = True
+
+    tools_free_gb = get_free_gb(APP_DIR)
+
+    if same_drive:
+        need_gb += tools_need_gb
+
+    write_info("model folder: %s (%s GB free; %s GB required)" % (run.data_dir, free_gb, need_gb))
+
+    if free_gb < need_gb:
+        alternate = first_mount_with_space(need_gb, run.data_dir)
+
+        if alternate:
+            hint = "Run again with -DataDir %s" % os.path.join(alternate, "ai-models", "models")
+        else:
+            hint = "Free disk space. No fixed local drive has %s GB free." % need_gb
+
+        fail("not enough free disk space: %s GB required in %s; %s GB available."
+             % (need_gb, run.data_dir, free_gb), hint)
+
+    if not same_drive and tools_free_gb < tools_need_gb:
+        fail("not enough disk space for tools in %s: %d GB required; %s GB available."
+             % (APP_DIR, tools_need_gb, tools_free_gb))
+
+    write_ok("enough disk space")
+
+    if run.state["check_only"]:
+        write_step("Check only: no changes were made")
+
+        if not run.strata_present:
+            strata_line = "would be installed (%s)" % PINNED_STRATA
+        elif run.strata_target:
+            strata_line = "would be updated to %s" % run.strata_target
+        else:
+            strata_line = "installed (%s)" % run.strata_version
+
+        if run.model_ready:
+            model_line = ("ready (would be tuned: %s)" % run.state["tune"]) if run.state["tune"] else "ready"
+        elif run.gguf_dir:
+            model_line = "would be configured from existing GGUF files"
+        else:
+            model_line = "would be downloaded (about %s GB)" % run.variant["download_gb"]
+
+        if run.opencode_off:
+            opencode_line = "off (Start OpenCode unchecked; not checked or installed)"
+        elif run.open_code_release:
+            opencode_line = "would be updated to %s" % run.open_code_release["tag_name"]
+        elif run.open_code_present:
+            opencode_line = "installed"
+        else:
+            opencode_line = "would be installed"
+
+        if run.rg_release:
+            rg_line = "would be updated to %s" % run.rg_release["tag_name"]
+        elif run.rg_present:
+            rg_line = "installed"
+        else:
+            rg_line = "would be installed"
+
+        server_line = ("running on port %d" % run.port) if run.server_running \
+            else ("would be started on port %d" % run.port)
+
+        write_info("Strata:   %s" % strata_line)
+        write_info("Model:    %s" % model_line)
+        write_info("OpenCode: %s" % opencode_line)
+        write_info("ripgrep:  %s" % rg_line)
+        write_info("Server:   %s" % server_line)
+        write_info("Project:  %s" % PROJECT_DIR)
+
+        close_session_resources()
+        sys.exit(0)
+
+    os.makedirs(APP_DIR, exist_ok=True)
+
+    # key-bearing scratch files from a hard-killed session must not persist
+    cleanup_stale_scratch()
+
+
+
+def _phase_discover(run):
+
+    write_step("Looking for existing installations")
+
+    run.strata_settings = read_json(STRATA_SETTINGS_PATH)
+    if not isinstance(run.strata_settings, dict):
+        run.strata_settings = None
+    run.state_json = read_json(STATE_PATH)
+    if not isinstance(run.state_json, dict):
+        run.state_json = None
+
+    roots = []
+
+    if run.state_json and isinstance(run.state_json.get("StrataRoot"), str) and run.state_json["StrataRoot"]:
+        roots.append(run.state_json["StrataRoot"])
+
+    if os.path.isdir(APP_DIR):
+        strata_dirs = [d for d in glob.glob(os.path.join(glob.escape(APP_DIR), "strata*"))
+                       if os.path.isdir(d) and d != UNPACK_DIR]
+        strata_dirs.sort(key=_safe_mtime, reverse=True)
+        roots.extend(strata_dirs)
+
+    if run.strata_settings and isinstance(run.strata_settings.get("installs"), list):
+        roots.extend(p for p in run.strata_settings["installs"] if isinstance(p, str) and p)
+
+    seen = set()
+    resolved_roots = []
+    for raw_root in roots:
+        resolved = resolve_strata_root(raw_root)
+        if resolved and resolved not in seen:
+            seen.add(resolved)
+            resolved_roots.append(resolved)
+    roots = resolved_roots
+
+    run.strata_root = next((r for r in roots if test_strata_config(r, run.tag)), None)
+
+    run.model_ready = bool(run.strata_root)
+
+    if not run.strata_root and roots:
+        run.strata_root = roots[0]
+
+    run.strata_present = bool(run.strata_root)
+    run.strata_version = get_strata_version(run.strata_root, run.state_json) if run.strata_present else None
+
+    if run.strata_present:
+        write_ok("Strata %s: %s" % (run.strata_version, run.strata_root))
+    else:
+        write_info("Strata: not installed")
+
+    if run.model_ready:
+        write_ok("model %s is configured" % run.tag)
+    else:
+        write_info("model %s is not configured" % run.tag)
+
+    run.strata_target = None
+
+    if not run.strata_present:
+        run.strata_target = PINNED_STRATA
+    elif run.state["update"]:
+        latest_release = get_latest_release(STRATA_REPO)
+
+        if not latest_release:
+            write_warn("skipping the Strata update check; continuing with the installed version")
+        elif not is_safe_version(latest_release.get("tag_name")):
+            write_warn("skipping the Strata update check; the release tag '%s' is not a safe "
+                       "version string" % latest_release.get("tag_name"))
+        elif latest_release.get("tag_name") != run.strata_version:
+            run.strata_target = latest_release["tag_name"]
+            write_info("Strata update available: %s -> %s" % (run.strata_version, run.strata_target))
+        else:
+            write_ok("Strata is up to date (%s)" % latest_release["tag_name"])
+    elif not run.state["check_only"]:
+        newest_strata = check_repo_update(STRATA_REPO, run.strata_version, "strata")
+
+        if newest_strata:
+            write_info("Strata %s is available (%s installed); run strata-coder -Update "
+                       "to upgrade" % (newest_strata, run.strata_version))
+
+    if not run.state["check_only"]:
+        newest_coder = check_repo_update(CODER_REPO, CODER_VERSION, "coder")
+
+        if newest_coder:
+            if run.state["update"] and not os.environ.get("STRATA_CODER_SELF_UPDATED"):
+                write_info("strata-coder update available: %s -> %s"
+                           % (CODER_VERSION, newest_coder))
+                write_step("Updating strata-coder itself")
+
+                if self_update_code(newest_coder):
+                    write_ok("strata-coder updated to %s; restarting the run on the new "
+                             "code" % newest_coder)
+                    close_session_resources()
+                    child_env = dict(os.environ)
+                    child_env["STRATA_CODER_SELF_UPDATED"] = "1"
+                    proc = subprocess.run([sys.executable, SCRIPT_PATH] + sys.argv[1:],
+                                          env=child_env)
+                    sys.exit(proc.returncode)
+            elif not run.state["update"]:
+                write_info("strata-coder %s is available (%s installed); run strata-coder "
+                           "-Update to upgrade" % (newest_coder, CODER_VERSION))
+
+    run.open_code_present = False
+    run.open_code_version = None
+
+    if not run.opencode_off and os.path.isfile(OPENCODE_EXE):
+        rc, version_output = run_native(OPENCODE_EXE, ["--version"], timeout=30)
+
+        if rc == 0:
+            run.open_code_present = True
+            run.open_code_version = (version_output[0] if version_output else "").strip()
+
+    if run.open_code_present:
+        write_ok("OpenCode %s" % run.open_code_version)
+    elif run.opencode_off:
+        write_info("OpenCode: off (not checked or installed; tick Start OpenCode in the setup "
+                   "menu to use it)")
+    else:
+        write_info("OpenCode: not installed (target: %s)" % OPENCODE_DIR)
+
+    run.open_code_release = None
+
+    if run.open_code_present and run.state["update"]:
+        run.open_code_release = get_latest_release("anomalyco/opencode")
+
+        if not run.open_code_release:
+            write_warn("skipping the OpenCode update check; continuing with the installed version")
+        elif not is_safe_version(run.open_code_release.get("tag_name")):
+            write_warn("skipping the OpenCode update check; the release tag '%s' is not a safe "
+                       "version string" % run.open_code_release.get("tag_name"))
+            run.open_code_release = None
+        elif str(run.open_code_release.get("tag_name", "")).lstrip("v") == \
+                (run.open_code_version or "").strip().lstrip("v"):
+            write_ok("OpenCode is up to date")
+            run.open_code_release = None
+        else:
+            write_info("OpenCode update available: %s -> %s"
+                       % (run.open_code_version, run.open_code_release.get("tag_name")))
+
+    run.rg_present = os.path.isfile(RG_EXE)
+    run.rg_release = None
+
+    if run.rg_present:
+        write_ok("ripgrep installed (%s)" % RG_DIR)
+
+        if run.state["update"]:
+            run.rg_release = get_latest_release("BurntSushi/ripgrep")
+
+            if not run.rg_release:
+                write_warn("skipping the ripgrep update check; continuing with the installed version")
+            elif not is_safe_version(run.rg_release.get("tag_name")):
+                write_warn("skipping the ripgrep update check; the release tag '%s' is not a safe "
+                           "version string" % run.rg_release.get("tag_name"))
+                run.rg_release = None
+            elif str(run.rg_release.get("tag_name", "")).lstrip("v") == \
+                    str((run.state_json or {}).get("RipgrepVersion") or "").strip().lstrip("v"):
+                write_ok("ripgrep is up to date")
+                run.rg_release = None
+            else:
+                write_info("ripgrep update available: %s -> %s"
+                           % ((run.state_json or {}).get("RipgrepVersion"), run.rg_release.get("tag_name")))
+    else:
+        write_info("ripgrep: not installed (target: %s)" % RG_DIR)
+
+    run.server_running = False
+    run.stopped_for_tune = False
+    run.port = run.state["port"]
+    run.health = strata_health(run.port)
+
+    if run.health:
+        run.server_running = True
+        write_ok("a Strata server is running on port %d (%s)"
+                 % (run.port, _clean_server_text(run.health.get("model"))))
+    else:
+        processes = strata_server_processes()
+        existing_server = processes[0] if processes else None
+        iso_ports = isolated_strata_ports() if not existing_server else []
+
+        if existing_server or iso_ports:
+            run.server_running = True
+            other_port = server_port(existing_server) if existing_server else iso_ports[0]
+
+            if other_port != run.port:
+                if run.state["port_specified"]:
+                    fail("a Strata server is already running on port %d, but port %d was requested."
+                         % (other_port, run.port),
+                         "Stop it with -Stop first, or run without -Port to use the running server.")
+
+                write_warn("a Strata server is already running on port %d; using it" % other_port)
+                run.port = other_port
+            else:
+                write_info("a Strata server is starting on port %d" % run.port)
+        elif port_in_use(run.port):
+            fail("port %d is already in use by a process other than Strata." % run.port,
+                 "Stop that process or run this script again with -Port <another-port>.")
+
+
+
+def _phase_lock(run):
+
+    if not run.state["check_only"]:
+        lock_path = os.path.join(APP_DIR, ".setup.lock")
+        os.makedirs(APP_DIR, exist_ok=True)
+
+        try:
+            sc_console.SETUP_LOCK = sc_console.lock_file(lock_path)
+        except OSError:
+            write_step("Another strata-coder setup is running; waiting for it to finish")
+            sc_console.SETUP_LOCK = sc_console.lock_file_blocking(lock_path)
+
+
+
+def _phase_select_variant(run):
+
+    saved_setup = read_json(SETUP_PATH)
+    if not isinstance(saved_setup, dict):
+        saved_setup = None
+
+    if run.state["setup"] and not run.state["check_only"]:
+        if run_setup_menu(run.state):
+            close_session_resources()
+            sys.exit(0)
+
+        saved_setup = prompt_setup_params(run.spec, run.state)
+        if not isinstance(saved_setup, dict):
+            saved_setup = None
+    elif run.state["setup"]:
+        write_warn("the -Setup menu was skipped because -CheckOnly changes nothing")
+
+    family_filter = run.state["family"]
+    model_filter = run.state["model"]
+
+    if saved_setup:
+        if not family_filter and isinstance(saved_setup.get("family"), str) and saved_setup["family"].strip():
+            family_filter = saved_setup["family"].strip()
+
+        if not model_filter and isinstance(saved_setup.get("model"), str) and saved_setup["model"].strip():
+            model_filter = saved_setup["model"].strip()
+
+        if not run.state["context_specified"]:
+            saved_ctx = get_int_setting(saved_setup.get("context"), run.state["context"])
+            if saved_ctx >= 0:
+                run.state["context"] = saved_ctx
+
+        if not run.state["kv_specified"] and saved_setup.get("kv"):
+            saved_kv = str(saved_setup["kv"]).strip()
+            if saved_kv in ("int8", "k8v4", "q4_0"):
+                run.state["kv"] = saved_kv
+
+        if not run.state["data_dir_specified"] and isinstance(saved_setup.get("dataDir"), str) and saved_setup["dataDir"].strip():
+            run.state["data_dir"] = saved_setup["dataDir"].strip()
+
+        if not run.state["port_specified"]:
+            saved_port = get_int_setting(saved_setup.get("port"), 0)
+
+            if PORT_MIN <= saved_port <= PORT_MAX:
+                run.state["port"] = saved_port
+
+        if not run.state["isolation_specified"]:
+            run.state["isolation"] = saved_isolation(saved_setup)
+
+        if not run.state["strata_isolation_specified"]:
+            run.state["strata_isolation"] = saved_strata_isolation(saved_setup)
+
+        if not run.state["opencode_specified"] and saved_setup.get("startOpencode") is False:
+            run.state["no_opencode"] = True
+
+    run.isolation = run.state["isolation"] or "none"
+    run.strata_isolation = run.state["strata_isolation"] or "none"
+
+    if run.isolation == "wsl" and not IS_WINDOWS:
+        fail("the WSL isolation needs Windows; it runs the container inside Windows Subsystem for Linux.",
+             "For the same wall on this system use docker or podman: scode -Setup -Isolation docker")
+
+    if run.strata_isolation == "wsl" and not IS_WINDOWS:
+        fail("the WSL Strata isolation needs Windows; it runs the container inside Windows Subsystem for Linux.",
+             "For the same wall on this system use docker or podman: scode -Setup -StrataIsolation docker")
+
+    run.local_guard = run.isolation == "local"
+    run.container_backend = run.isolation if run.isolation in CONTAINER_ISOLATIONS else None
+    run.wsl_active = run.isolation == "wsl"
+
+    run.strata_container_backend = (
+        run.strata_isolation if run.strata_isolation in CONTAINER_ISOLATIONS else None
+    )
+    run.strata_wsl_active = run.strata_isolation == "wsl"
+
+    run.opencode_off = run.state["no_opencode"]
+
+    if run.opencode_off:
+        if run.isolation != "none":
+            write_warn("OpenCode isolation is ignored while Start OpenCode is off: nothing OpenCode-related runs")
+
+        run.isolation = "none"
+        run.local_guard = False
+        run.container_backend = None
+        run.wsl_active = False
+
+    candidates = get_candidates(family_filter, model_filter)
+
+    run.variant = pick_best_variant(candidates, run.spec["ram_gb"], spec_vram_mib(run.spec))
+
+    family_specified = run.args.family is not None
+    model_specified = run.args.model is not None
+
+    if not run.variant and not (family_specified or model_specified):
+        run.variant = pick_best_variant(VARIANTS, run.spec["ram_gb"], spec_vram_mib(run.spec))
+
+        if run.variant:
+            write_warn("the saved variant no longer fits this PC's RAM; switching to %s"
+                       % run.variant["title"])
+
+    if not run.variant:
+        smallest = min(candidates or VARIANTS, key=lambda v: v["min_ram_gb"]) \
+            if (family_specified or model_specified) else min(VARIANTS, key=lambda v: v["min_ram_gb"])
+
+        message = ("%s/%s needs about %d GB RAM; this PC has %s GB."
+                   % (smallest["family"], smallest["model"], smallest["min_ram_gb"] + 2,
+                      run.spec["ram_gb"]))
+
+        if family_specified or model_specified:
+            fail("the requested variant will not run properly here: %s" % message,
+                 "Run without -Family or -Model to select a fitting variant automatically.")
+
+        fail("%s: %s" % (cannot_run, message))
+
+    run.tag = run.variant["model"] if run.variant["family"] == "qwen" else "%s-%s" % (run.variant["family"], run.variant["model"])
+    run.tag = run.tag.lower()
+
+    write_ok("chosen: %s" % run.variant["title"])
+
+    grade, note = grade_variant(run.variant, run.spec["ram_gb"], spec_vram_mib(run.spec))
+
+    if grade == "yellow":
+        write_warn("%s on this PC: %s" % (run.variant["model"], note))
+
+
+
+def _phase_hardware(run):
+
+    write_step("Checking this PC")
+
+    run.spec = get_system_spec()
+
+    write_info("OS:   %s" % run.spec["os"])
+
+    avx2_text = ("unknown" if run.spec["avx2"] is None
+                 else "yes" if run.spec["avx2"] else "no")
+    write_info("CPU:  %s (%s cores, AVX2: %s)" % (run.spec["cpu"], run.spec["cores"], avx2_text))
+    write_info("RAM:  %s GB" % run.spec["ram_gb"])
+
+    if run.spec["gpu"]:
+        write_info("GPU:  %s, %.1f GB VRAM, driver %s, compute %s"
+                   % (run.spec["gpu"]["name"], run.spec["gpu"]["vram_mib"] / 1024,
+                      run.spec["gpu"]["driver"], run.spec["gpu"]["compute_cap"]))
+    else:
+        write_info("GPU:  %s (no NVIDIA GPU found)" % ", ".join(run.spec["other_gpus"]))
+
+    cannot_run = "this PC cannot run any configured Qwen3.8-Flash-Next variant properly"
+
+    if IS_WINDOWS:
+        if sys.getwindowsversion().major < 10:
+            fail("%s: Windows 10 or Windows 11 is required." % cannot_run)
+    elif platform_machine() != "x86_64":
+        fail("%s: this script supports x86_64 Linux only." % cannot_run)
+
+    if not run.spec["gpu"]:
+        fail("%s: an NVIDIA GPU with at least 12 GB VRAM is required." % cannot_run,
+             "This script supports NVIDIA GPUs only.")
+
+    if run.spec["gpu"]["vram_mib"] < MIN_VRAM_MIB:
+        fail("%s: the GPU has %.1f GB VRAM; at least 12 GB is required."
+             % (cannot_run, run.spec["gpu"]["vram_mib"] / 1024))
+
+    driver_major = get_int_setting(str(run.spec["gpu"]["driver"]).split(".")[0], 0)
+
+    if driver_major < MIN_DRIVER:
+        fail("NVIDIA driver %s is too old; Strata requires driver %d or newer."
+             % (run.spec["gpu"]["driver"], MIN_DRIVER),
+             "Update the NVIDIA driver and run this script again.")
+
+    if run.spec["gpu"]["compute_cap"] < MIN_COMPUTE_CAP:
+        fail("%s: the GPU is older than the supported RTX 20-series baseline." % cannot_run,
+             "This script requires compute capability 7.5 or newer.")
+
+    if run.spec["avx2"] is False:
+        write_warn("this CPU has no AVX2 support; Strata may run slowly")
+
+    smart_app_control = get_smart_app_control_state()
+
+    if smart_app_control == "on":
+        fail("Windows Smart App Control is on and will stop the Strata server from starting.",
+             SMART_APP_CONTROL_HINT)
+
+    if smart_app_control == "evaluation":
+        write_warn("Smart App Control is in evaluation mode; if Windows switches it on, "
+                   "it will block Strata's unsigned engine")
+
+    run.run_started = time.time()
+
+
+
 def main():
     if os.environ.get(SESSION_HOLD_ENV):
         session_hold_gui()
@@ -1311,10 +2841,8 @@ def main():
         fail("the WSL Strata isolation needs Windows; it runs the container inside Windows Subsystem for Linux.",
              "For the same wall on this system use docker or podman: scode -Setup -StrataIsolation docker")
 
-    # True only when this run started the Strata server itself: an adopted server
-    # (already running when scode launched) belongs to whoever started it and must
-    # survive this run's exit; a self-started one must not leak when the run ends.
-    server_started_by_this_run = False
+    # every phase function reads and writes its state through this one object
+    run = _Run(args, state)
 
     try:
         if args.help:
@@ -1421,1475 +2949,78 @@ def main():
         # --------------------------------------------------------------------------------------------
         # Hardware check
         # --------------------------------------------------------------------------------------------
-
-        write_step("Checking this PC")
-
-        spec = get_system_spec()
-
-        write_info("OS:   %s" % spec["os"])
-
-        avx2_text = ("unknown" if spec["avx2"] is None
-                     else "yes" if spec["avx2"] else "no")
-        write_info("CPU:  %s (%s cores, AVX2: %s)" % (spec["cpu"], spec["cores"], avx2_text))
-        write_info("RAM:  %s GB" % spec["ram_gb"])
-
-        if spec["gpu"]:
-            write_info("GPU:  %s, %.1f GB VRAM, driver %s, compute %s"
-                       % (spec["gpu"]["name"], spec["gpu"]["vram_mib"] / 1024,
-                          spec["gpu"]["driver"], spec["gpu"]["compute_cap"]))
-        else:
-            write_info("GPU:  %s (no NVIDIA GPU found)" % ", ".join(spec["other_gpus"]))
-
-        cannot_run = "this PC cannot run any configured Qwen3.8-Flash-Next variant properly"
-
-        if IS_WINDOWS:
-            if sys.getwindowsversion().major < 10:
-                fail("%s: Windows 10 or Windows 11 is required." % cannot_run)
-        elif platform_machine() != "x86_64":
-            fail("%s: this script supports x86_64 Linux only." % cannot_run)
-
-        if not spec["gpu"]:
-            fail("%s: an NVIDIA GPU with at least 12 GB VRAM is required." % cannot_run,
-                 "This script supports NVIDIA GPUs only.")
-
-        if spec["gpu"]["vram_mib"] < MIN_VRAM_MIB:
-            fail("%s: the GPU has %.1f GB VRAM; at least 12 GB is required."
-                 % (cannot_run, spec["gpu"]["vram_mib"] / 1024))
-
-        driver_major = get_int_setting(str(spec["gpu"]["driver"]).split(".")[0], 0)
-
-        if driver_major < MIN_DRIVER:
-            fail("NVIDIA driver %s is too old; Strata requires driver %d or newer."
-                 % (spec["gpu"]["driver"], MIN_DRIVER),
-                 "Update the NVIDIA driver and run this script again.")
-
-        if spec["gpu"]["compute_cap"] < MIN_COMPUTE_CAP:
-            fail("%s: the GPU is older than the supported RTX 20-series baseline." % cannot_run,
-                 "This script requires compute capability 7.5 or newer.")
-
-        if spec["avx2"] is False:
-            write_warn("this CPU has no AVX2 support; Strata may run slowly")
-
-        smart_app_control = get_smart_app_control_state()
-
-        if smart_app_control == "on":
-            fail("Windows Smart App Control is on and will stop the Strata server from starting.",
-                 SMART_APP_CONTROL_HINT)
-
-        if smart_app_control == "evaluation":
-            write_warn("Smart App Control is in evaluation mode; if Windows switches it on, "
-                       "it will block Strata's unsigned engine")
-
-        run_started = time.time()
+        _phase_hardware(run)
 
         # --------------------------------------------------------------------------------------------
         # Saved setup settings
         # --------------------------------------------------------------------------------------------
-
-        saved_setup = read_json(SETUP_PATH)
-        if not isinstance(saved_setup, dict):
-            saved_setup = None
-
-        if state["setup"] and not state["check_only"]:
-            if run_setup_menu(state):
-                close_session_resources()
-                sys.exit(0)
-
-            saved_setup = prompt_setup_params(spec, state)
-            if not isinstance(saved_setup, dict):
-                saved_setup = None
-        elif state["setup"]:
-            write_warn("the -Setup menu was skipped because -CheckOnly changes nothing")
-
-        family_filter = state["family"]
-        model_filter = state["model"]
-
-        if saved_setup:
-            if not family_filter and isinstance(saved_setup.get("family"), str) and saved_setup["family"].strip():
-                family_filter = saved_setup["family"].strip()
-
-            if not model_filter and isinstance(saved_setup.get("model"), str) and saved_setup["model"].strip():
-                model_filter = saved_setup["model"].strip()
-
-            if not state["context_specified"]:
-                saved_ctx = get_int_setting(saved_setup.get("context"), state["context"])
-                if saved_ctx >= 0:
-                    state["context"] = saved_ctx
-
-            if not state["kv_specified"] and saved_setup.get("kv"):
-                saved_kv = str(saved_setup["kv"]).strip()
-                if saved_kv in ("int8", "k8v4", "q4_0"):
-                    state["kv"] = saved_kv
-
-            if not state["data_dir_specified"] and isinstance(saved_setup.get("dataDir"), str) and saved_setup["dataDir"].strip():
-                state["data_dir"] = saved_setup["dataDir"].strip()
-
-            if not state["port_specified"]:
-                saved_port = get_int_setting(saved_setup.get("port"), 0)
-
-                if PORT_MIN <= saved_port <= PORT_MAX:
-                    state["port"] = saved_port
-
-            if not state["isolation_specified"]:
-                state["isolation"] = saved_isolation(saved_setup)
-
-            if not state["strata_isolation_specified"]:
-                state["strata_isolation"] = saved_strata_isolation(saved_setup)
-
-            if not state["opencode_specified"] and saved_setup.get("startOpencode") is False:
-                state["no_opencode"] = True
-
-        isolation = state["isolation"] or "none"
-        strata_isolation = state["strata_isolation"] or "none"
-
-        if isolation == "wsl" and not IS_WINDOWS:
-            fail("the WSL isolation needs Windows; it runs the container inside Windows Subsystem for Linux.",
-                 "For the same wall on this system use docker or podman: scode -Setup -Isolation docker")
-
-        if strata_isolation == "wsl" and not IS_WINDOWS:
-            fail("the WSL Strata isolation needs Windows; it runs the container inside Windows Subsystem for Linux.",
-                 "For the same wall on this system use docker or podman: scode -Setup -StrataIsolation docker")
-
-        local_guard = isolation == "local"
-        container_backend = isolation if isolation in CONTAINER_ISOLATIONS else None
-        wsl_active = isolation == "wsl"
-
-        strata_container_backend = (
-            strata_isolation if strata_isolation in CONTAINER_ISOLATIONS else None
-        )
-        strata_wsl_active = strata_isolation == "wsl"
-
-        opencode_off = state["no_opencode"]
-
-        if opencode_off:
-            if isolation != "none":
-                write_warn("OpenCode isolation is ignored while Start OpenCode is off: nothing OpenCode-related runs")
-
-            isolation = "none"
-            local_guard = False
-            container_backend = None
-            wsl_active = False
-
-        candidates = get_candidates(family_filter, model_filter)
-
-        variant = pick_best_variant(candidates, spec["ram_gb"], spec_vram_mib(spec))
-
-        family_specified = args.family is not None
-        model_specified = args.model is not None
-
-        if not variant and not (family_specified or model_specified):
-            variant = pick_best_variant(VARIANTS, spec["ram_gb"], spec_vram_mib(spec))
-
-            if variant:
-                write_warn("the saved variant no longer fits this PC's RAM; switching to %s"
-                           % variant["title"])
-
-        if not variant:
-            smallest = min(candidates or VARIANTS, key=lambda v: v["min_ram_gb"]) \
-                if (family_specified or model_specified) else min(VARIANTS, key=lambda v: v["min_ram_gb"])
-
-            message = ("%s/%s needs about %d GB RAM; this PC has %s GB."
-                       % (smallest["family"], smallest["model"], smallest["min_ram_gb"] + 2,
-                          spec["ram_gb"]))
-
-            if family_specified or model_specified:
-                fail("the requested variant will not run properly here: %s" % message,
-                     "Run without -Family or -Model to select a fitting variant automatically.")
-
-            fail("%s: %s" % (cannot_run, message))
-
-        tag = variant["model"] if variant["family"] == "qwen" else "%s-%s" % (variant["family"], variant["model"])
-        tag = tag.lower()
-
-        write_ok("chosen: %s" % variant["title"])
-
-        grade, note = grade_variant(variant, spec["ram_gb"], spec_vram_mib(spec))
-
-        if grade == "yellow":
-            write_warn("%s on this PC: %s" % (variant["model"], note))
+        _phase_select_variant(run)
 
         # --------------------------------------------------------------------------------------------
         # Setup mutex
         # --------------------------------------------------------------------------------------------
-
-        if not state["check_only"]:
-            lock_path = os.path.join(APP_DIR, ".setup.lock")
-            os.makedirs(APP_DIR, exist_ok=True)
-
-            try:
-                sc_console.SETUP_LOCK = sc_console.lock_file(lock_path)
-            except OSError:
-                write_step("Another strata-coder setup is running; waiting for it to finish")
-                sc_console.SETUP_LOCK = sc_console.lock_file_blocking(lock_path)
+        _phase_lock(run)
 
         # --------------------------------------------------------------------------------------------
         # Existing Strata and OpenCode installations
         # --------------------------------------------------------------------------------------------
-
-        write_step("Looking for existing installations")
-
-        strata_settings = read_json(STRATA_SETTINGS_PATH)
-        if not isinstance(strata_settings, dict):
-            strata_settings = None
-        state_json = read_json(STATE_PATH)
-        if not isinstance(state_json, dict):
-            state_json = None
-
-        roots = []
-
-        if state_json and isinstance(state_json.get("StrataRoot"), str) and state_json["StrataRoot"]:
-            roots.append(state_json["StrataRoot"])
-
-        if os.path.isdir(APP_DIR):
-            strata_dirs = [d for d in glob.glob(os.path.join(glob.escape(APP_DIR), "strata*"))
-                           if os.path.isdir(d) and d != UNPACK_DIR]
-            strata_dirs.sort(key=_safe_mtime, reverse=True)
-            roots.extend(strata_dirs)
-
-        if strata_settings and isinstance(strata_settings.get("installs"), list):
-            roots.extend(p for p in strata_settings["installs"] if isinstance(p, str) and p)
-
-        seen = set()
-        resolved_roots = []
-        for raw_root in roots:
-            resolved = resolve_strata_root(raw_root)
-            if resolved and resolved not in seen:
-                seen.add(resolved)
-                resolved_roots.append(resolved)
-        roots = resolved_roots
-
-        strata_root = next((r for r in roots if test_strata_config(r, tag)), None)
-
-        model_ready = bool(strata_root)
-
-        if not strata_root and roots:
-            strata_root = roots[0]
-
-        strata_present = bool(strata_root)
-        strata_version = get_strata_version(strata_root, state_json) if strata_present else None
-
-        if strata_present:
-            write_ok("Strata %s: %s" % (strata_version, strata_root))
-        else:
-            write_info("Strata: not installed")
-
-        if model_ready:
-            write_ok("model %s is configured" % tag)
-        else:
-            write_info("model %s is not configured" % tag)
-
-        strata_target = None
-
-        if not strata_present:
-            strata_target = PINNED_STRATA
-        elif state["update"]:
-            latest_release = get_latest_release(STRATA_REPO)
-
-            if not latest_release:
-                write_warn("skipping the Strata update check; continuing with the installed version")
-            elif not is_safe_version(latest_release.get("tag_name")):
-                write_warn("skipping the Strata update check; the release tag '%s' is not a safe "
-                           "version string" % latest_release.get("tag_name"))
-            elif latest_release.get("tag_name") != strata_version:
-                strata_target = latest_release["tag_name"]
-                write_info("Strata update available: %s -> %s" % (strata_version, strata_target))
-            else:
-                write_ok("Strata is up to date (%s)" % latest_release["tag_name"])
-        elif not state["check_only"]:
-            newest_strata = check_repo_update(STRATA_REPO, strata_version, "strata")
-
-            if newest_strata:
-                write_info("Strata %s is available (%s installed); run strata-coder -Update "
-                           "to upgrade" % (newest_strata, strata_version))
-
-        if not state["check_only"]:
-            newest_coder = check_repo_update(CODER_REPO, CODER_VERSION, "coder")
-
-            if newest_coder:
-                if state["update"] and not os.environ.get("STRATA_CODER_SELF_UPDATED"):
-                    write_info("strata-coder update available: %s -> %s"
-                               % (CODER_VERSION, newest_coder))
-                    write_step("Updating strata-coder itself")
-
-                    if self_update_code(newest_coder):
-                        write_ok("strata-coder updated to %s; restarting the run on the new "
-                                 "code" % newest_coder)
-                        close_session_resources()
-                        child_env = dict(os.environ)
-                        child_env["STRATA_CODER_SELF_UPDATED"] = "1"
-                        proc = subprocess.run([sys.executable, SCRIPT_PATH] + sys.argv[1:],
-                                              env=child_env)
-                        sys.exit(proc.returncode)
-                elif not state["update"]:
-                    write_info("strata-coder %s is available (%s installed); run strata-coder "
-                               "-Update to upgrade" % (newest_coder, CODER_VERSION))
-
-        open_code_present = False
-        open_code_version = None
-
-        if not opencode_off and os.path.isfile(OPENCODE_EXE):
-            rc, version_output = run_native(OPENCODE_EXE, ["--version"], timeout=30)
-
-            if rc == 0:
-                open_code_present = True
-                open_code_version = (version_output[0] if version_output else "").strip()
-
-        if open_code_present:
-            write_ok("OpenCode %s" % open_code_version)
-        elif opencode_off:
-            write_info("OpenCode: off (not checked or installed; tick Start OpenCode in the setup "
-                       "menu to use it)")
-        else:
-            write_info("OpenCode: not installed (target: %s)" % OPENCODE_DIR)
-
-        open_code_release = None
-
-        if open_code_present and state["update"]:
-            open_code_release = get_latest_release("anomalyco/opencode")
-
-            if not open_code_release:
-                write_warn("skipping the OpenCode update check; continuing with the installed version")
-            elif not is_safe_version(open_code_release.get("tag_name")):
-                write_warn("skipping the OpenCode update check; the release tag '%s' is not a safe "
-                           "version string" % open_code_release.get("tag_name"))
-                open_code_release = None
-            elif str(open_code_release.get("tag_name", "")).lstrip("v") == \
-                    (open_code_version or "").strip().lstrip("v"):
-                write_ok("OpenCode is up to date")
-                open_code_release = None
-            else:
-                write_info("OpenCode update available: %s -> %s"
-                           % (open_code_version, open_code_release.get("tag_name")))
-
-        rg_present = os.path.isfile(RG_EXE)
-        rg_release = None
-
-        if rg_present:
-            write_ok("ripgrep installed (%s)" % RG_DIR)
-
-            if state["update"]:
-                rg_release = get_latest_release("BurntSushi/ripgrep")
-
-                if not rg_release:
-                    write_warn("skipping the ripgrep update check; continuing with the installed version")
-                elif not is_safe_version(rg_release.get("tag_name")):
-                    write_warn("skipping the ripgrep update check; the release tag '%s' is not a safe "
-                               "version string" % rg_release.get("tag_name"))
-                    rg_release = None
-                elif str(rg_release.get("tag_name", "")).lstrip("v") == \
-                        str((state_json or {}).get("RipgrepVersion") or "").strip().lstrip("v"):
-                    write_ok("ripgrep is up to date")
-                    rg_release = None
-                else:
-                    write_info("ripgrep update available: %s -> %s"
-                               % ((state_json or {}).get("RipgrepVersion"), rg_release.get("tag_name")))
-        else:
-            write_info("ripgrep: not installed (target: %s)" % RG_DIR)
-
-        server_running = False
-        stopped_for_tune = False
-        port = state["port"]
-        health = strata_health(port)
-
-        if health:
-            server_running = True
-            write_ok("a Strata server is running on port %d (%s)"
-                     % (port, _clean_server_text(health.get("model"))))
-        else:
-            processes = strata_server_processes()
-            existing_server = processes[0] if processes else None
-            iso_ports = isolated_strata_ports() if not existing_server else []
-
-            if existing_server or iso_ports:
-                server_running = True
-                other_port = server_port(existing_server) if existing_server else iso_ports[0]
-
-                if other_port != port:
-                    if state["port_specified"]:
-                        fail("a Strata server is already running on port %d, but port %d was requested."
-                             % (other_port, port),
-                             "Stop it with -Stop first, or run without -Port to use the running server.")
-
-                    write_warn("a Strata server is already running on port %d; using it" % other_port)
-                    port = other_port
-                else:
-                    write_info("a Strata server is starting on port %d" % port)
-            elif port_in_use(port):
-                fail("port %d is already in use by a process other than Strata." % port,
-                     "Stop that process or run this script again with -Port <another-port>.")
+        _phase_discover(run)
 
         # --------------------------------------------------------------------------------------------
         # Disk-space validation
         # --------------------------------------------------------------------------------------------
-
-        write_step("Checking disk space")
-
-        known_data_dir = None
-
-        if (strata_settings and isinstance(strata_settings.get("data_dir"), str)
-                and strata_settings["data_dir"] and os.path.exists(strata_settings["data_dir"])):
-            known_data_dir = strata_settings["data_dir"]
-
-        if state["data_dir"]:
-            data_dir = os.path.abspath(os.path.expanduser(state["data_dir"]))
-        elif known_data_dir:
-            data_dir = known_data_dir
-            write_info("using the model folder previously used by Strata")
-        else:
-            data_dir = os.path.join(os.path.expanduser("~"), "ai-models", "models")
-
-        gguf_dir = None
-
-        if not model_ready:
-            shard_filter = model_shard_filter(variant["model"], True, variant_shard_prefix(variant))
-            any_shard_filter = model_shard_filter(variant["model"], False, variant_shard_prefix(variant))
-
-            if os.environ.get("HF_HUB_CACHE"):
-                hf_hub = os.environ["HF_HUB_CACHE"]
-            elif os.environ.get("HF_HOME"):
-                hf_hub = os.path.join(os.environ["HF_HOME"], "hub")
-            else:
-                hf_hub = os.path.join(os.path.expanduser("~"), ".cache", "huggingface", "hub")
-
-            repo_dir = os.path.join(hf_hub, "models--" + variant["repo"].replace("/", "--"))
-            snapshots_dir = os.path.join(repo_dir, "snapshots")
-
-            if os.path.isdir(snapshots_dir):
-                try:
-                    snap_names = sorted(os.listdir(snapshots_dir))
-                except OSError:
-                    snap_names = []
-                for snap_name in snap_names:
-                    snap = os.path.join(snapshots_dir, snap_name)
-                    for candidate in (snap, os.path.join(snap, variant["model"])):
-                        if (count_matching(candidate, shard_filter) >= 1
-                                and count_matching(candidate, any_shard_filter) >= 2):
-                            gguf_dir = candidate
-                            break
-                    if gguf_dir:
-                        break
-
-            if not gguf_dir and os.path.isdir(data_dir):
-                first_shard = find_model_shard(data_dir, shard_filter)
-
-                if first_shard and count_matching(os.path.dirname(first_shard), any_shard_filter) >= 2:
-                    gguf_dir = os.path.dirname(first_shard)
-
-            if gguf_dir:
-                write_ok("model files already downloaded: %s" % gguf_dir)
-
-        need_gb = 0
-
-        if not model_ready:
-            download_gb = 0 if gguf_dir else variant["download_gb"]
-
-            full_requirement = (download_gb + variant.get("mtp_gb", MTP_GB)
-                                + variant["arena_gb"] + SLACK_GB) * MARGIN
-
-            existing_gb = get_folder_gb(data_dir)
-
-            need_gb = max(round(full_requirement - existing_gb, 1), 2)
-
-            if existing_gb > 0:
-                write_info("%s GB already exists in %s" % (existing_gb, data_dir))
-
-        free_gb = get_free_gb(data_dir)
-
-        tools_need_gb = 0
-
-        if strata_target or not model_ready:
-            tools_need_gb += 3
-
-        if not opencode_off and (not open_code_present or open_code_release):
-            tools_need_gb += 1
-
-        if IS_WINDOWS:
-            same_drive = (os.path.splitdrive(data_dir)[0].lower()
-                          == os.path.splitdrive(APP_DIR)[0].lower())
-        else:
-            try:
-                same_drive = (os.stat(existing_ancestor(data_dir)).st_dev
-                              == os.stat(existing_ancestor(APP_DIR)).st_dev)
-            except OSError:
-                same_drive = True
-
-        tools_free_gb = get_free_gb(APP_DIR)
-
-        if same_drive:
-            need_gb += tools_need_gb
-
-        write_info("model folder: %s (%s GB free; %s GB required)" % (data_dir, free_gb, need_gb))
-
-        if free_gb < need_gb:
-            alternate = first_mount_with_space(need_gb, data_dir)
-
-            if alternate:
-                hint = "Run again with -DataDir %s" % os.path.join(alternate, "ai-models", "models")
-            else:
-                hint = "Free disk space. No fixed local drive has %s GB free." % need_gb
-
-            fail("not enough free disk space: %s GB required in %s; %s GB available."
-                 % (need_gb, data_dir, free_gb), hint)
-
-        if not same_drive and tools_free_gb < tools_need_gb:
-            fail("not enough disk space for tools in %s: %d GB required; %s GB available."
-                 % (APP_DIR, tools_need_gb, tools_free_gb))
-
-        write_ok("enough disk space")
-
-        if state["check_only"]:
-            write_step("Check only: no changes were made")
-
-            if not strata_present:
-                strata_line = "would be installed (%s)" % PINNED_STRATA
-            elif strata_target:
-                strata_line = "would be updated to %s" % strata_target
-            else:
-                strata_line = "installed (%s)" % strata_version
-
-            if model_ready:
-                model_line = ("ready (would be tuned: %s)" % state["tune"]) if state["tune"] else "ready"
-            elif gguf_dir:
-                model_line = "would be configured from existing GGUF files"
-            else:
-                model_line = "would be downloaded (about %s GB)" % variant["download_gb"]
-
-            if opencode_off:
-                opencode_line = "off (Start OpenCode unchecked; not checked or installed)"
-            elif open_code_release:
-                opencode_line = "would be updated to %s" % open_code_release["tag_name"]
-            elif open_code_present:
-                opencode_line = "installed"
-            else:
-                opencode_line = "would be installed"
-
-            if rg_release:
-                rg_line = "would be updated to %s" % rg_release["tag_name"]
-            elif rg_present:
-                rg_line = "installed"
-            else:
-                rg_line = "would be installed"
-
-            server_line = ("running on port %d" % port) if server_running \
-                else ("would be started on port %d" % port)
-
-            write_info("Strata:   %s" % strata_line)
-            write_info("Model:    %s" % model_line)
-            write_info("OpenCode: %s" % opencode_line)
-            write_info("ripgrep:  %s" % rg_line)
-            write_info("Server:   %s" % server_line)
-            write_info("Project:  %s" % PROJECT_DIR)
-
-            close_session_resources()
-            sys.exit(0)
-
-        os.makedirs(APP_DIR, exist_ok=True)
-
-        # key-bearing scratch files from a hard-killed session must not persist
-        cleanup_stale_scratch()
+        _phase_disk_and_summary(run)
 
         # --------------------------------------------------------------------------------------------
         # Strata installation
         # --------------------------------------------------------------------------------------------
-
-        if strata_target:
-            is_update = strata_present
-
-            write_step("Updating Strata %s -> %s" % (strata_version, strata_target) if is_update
-                       else "Installing Strata %s" % strata_target)
-
-            old_root = strata_root
-            new_root = install_strata_code(strata_target)
-
-            write_ok("Strata %s unpacked in %s" % (strata_target, new_root))
-
-            if is_update:
-                stopped_server_for_update = False
-                if server_running:
-                    write_info("stopping the running server so the updated version can take over")
-                    stop_strata_servers(port)
-                    server_running = False
-                    stopped_server_for_update = True
-
-                # a runner version update re-baselines the same way a fresh install
-                # does, so it only needs the quick pass
-                exit_code, configured = invoke_model_setup(
-                    new_root, variant, data_dir, port, state["context"], state["kv"], gguf_dir, tag,
-                    state["tune"] or "quick")
-
-                if not configured:
-                    shutil.rmtree(strata_install_dir(new_root), ignore_errors=True)
-
-                    assert_not_blocked_by_smart_app_control(run_started)
-
-                    fail("Strata %s setup did not finish successfully (exit code %d)."
-                         % (strata_target, exit_code),
-                         "The previous version remains installed. Run without -Update to use it."
-                         + (" The server that was running was stopped by the update; "
-                            "run scode to start the previous version again."
-                            if stopped_server_for_update else ""))
-
-                strata_root = new_root
-                model_ready = True
-
-                save_state({
-                    "StrataRoot": strata_root,
-                    "StrataVersion": strata_target,
-                    "Model": tag,
-                    "DataDir": data_dir,
-                })
-
-                old_install_dir = strata_install_dir(old_root)
-                new_install_dir = strata_install_dir(new_root)
-
-                if (old_install_dir and _is_under_dir(old_install_dir, APP_DIR)
-                        and _norm_host_path(old_install_dir) != _norm_host_path(APP_DIR)
-                        and _norm_host_path(old_install_dir) != _norm_host_path(new_install_dir)):
-                    try:
-                        shutil.rmtree(old_install_dir)
-                        write_ok("removed prior Strata version: %s" % old_install_dir)
-                    except OSError as exc:
-                        write_warn("could not remove old Strata folder %s (%s)" % (old_install_dir, exc))
-
-                write_ok("Strata updated to %s" % strata_target)
-            else:
-                strata_root = new_root
-
-                save_state({
-                    "StrataRoot": strata_root,
-                    "StrataVersion": strata_target,
-                })
-        else:
-            write_skip("Strata already installed")
+        _phase_strata_install(run)
 
         # --------------------------------------------------------------------------------------------
         # Model configuration
         # --------------------------------------------------------------------------------------------
-
-        config_drift = False
-
-        if model_ready:
-            config_drift = test_setup_drift(
-                strata_root, tag, state["context"], state["kv"], data_dir)
-
-            if config_drift:
-                write_info("the setup settings differ from the configured model; reconfiguring")
-
-        if not model_ready or config_drift:
-            reconfigure = config_drift and model_ready
-
-            if reconfigure:
-                write_step("Reconfiguring %s with the new settings" % variant["title"])
-
-                if server_running:
-                    write_info("stopping the running server so the new settings take effect")
-                    stop_strata_servers(port)
-                    server_running = False
-            else:
-                write_step("Setting up %s" % variant["title"])
-
-            if not reconfigure:
-                if gguf_dir:
-                    write_info("reusing the GGUF files already on disk in %s; no model download" % gguf_dir)
-                else:
-                    write_info("this may download about %d GB and can take a long time"
-                               % round(variant["download_gb"]))
-                write_info("If interrupted, run the script again; supported downloads resume.")
-
-            if not model_ready and strata_root and test_strata_engine_missing(strata_root, tag):
-                write_warn("the model is configured but its engine file is missing "
-                           "(the setup window's Delete Strata engine button removed it)")
-                write_info("Strata re-creates the engine during setup, so this run needs network access")
-
-            # a model swap on an already-installed runner re-routes the new expert
-            # counts, sizes and quants across the memory tiers and PCIe bus, so it
-            # earns the thorough sweep; a fresh install or a settings-only change
-            # just re-establishes the baseline and only needs the quick pass
-            tune = state["tune"] or ("thorough" if (strata_present and not strata_target
-                                                    and not model_ready and not config_drift)
-                                     else "quick")
-
-            exit_code, configured = invoke_model_setup(
-                strata_root, variant, data_dir, port, state["context"], state["kv"], gguf_dir, tag,
-                tune)
-
-            if not configured:
-                assert_not_blocked_by_smart_app_control(run_started)
-
-                fail("Strata model setup did not finish successfully (exit code %d)." % exit_code,
-                     "Review the setup output, correct the reported issue, and run the script again.")
-
-            model_ready = True
-
-            save_state({
-                "StrataRoot": strata_root,
-                "Model": tag,
-                "DataDir": data_dir,
-            })
-
-            write_ok("model %s is configured" % tag)
-        elif state["tune"]:
-            write_step("Tuning %s (%s)" % (variant["title"], state["tune"]))
-
-            if server_running:
-                write_info("stopping the running server so tuning can use the GPU")
-                stop_strata_servers(port)
-                server_running = False
-                stopped_for_tune = True
-
-            if invoke_model_tuning(
-                    strata_root, os.path.join(strata_root, "strata-%s.json" % tag), state["tune"]):
-                write_ok("model %s tuned (%s)" % (tag, state["tune"]))
-            else:
-                write_warn("the tuning did not finish; the model runs with its standard settings")
-
-            save_state({
-                "StrataRoot": strata_root,
-                "Model": tag,
-                "DataDir": data_dir,
-            })
-        else:
-            write_skip("model already configured")
-
-            if server_running:
-                target_cfg = read_json(os.path.join(strata_root, "strata-%s.json" % tag))
-                if not isinstance(target_cfg, dict):
-                    target_cfg = {}
-                expected_model = str(target_cfg.get("model_name") or "").strip()
-                running_health = health or strata_health(port)
-                running_model = _clean_server_text((running_health or {}).get("model")).strip()
-
-                if expected_model and running_model and running_model != expected_model:
-                    write_info("stopping the running server (%s) so %s can start"
-                               % (running_model, expected_model))
-                    stop_strata_servers(port)
-                    server_running = False
-
-            if (state_json or {}).get("Model") != tag or (state_json or {}).get("StrataRoot") != strata_root:
-                save_state({
-                    "StrataRoot": strata_root,
-                    "Model": tag,
-                    "DataDir": data_dir,
-                })
+        _phase_model_config(run)
 
         # --------------------------------------------------------------------------------------------
         # OpenCode installation
         # --------------------------------------------------------------------------------------------
-
-        if opencode_off:
-            write_skip("OpenCode not installed (Start OpenCode is off)")
-        elif not open_code_present or open_code_release:
-            write_step("Updating OpenCode" if open_code_release else "Installing OpenCode")
-
-            release = open_code_release or get_latest_release("anomalyco/opencode")
-
-            if not isinstance(release, dict):
-                fail("could not contact GitHub for the OpenCode release.",
-                     "Check network access and run the script again.")
-
-            release_tag = release.get("tag_name")
-            if not is_safe_version(release_tag):
-                fail("the OpenCode release tag '%s' is not a safe version string."
-                     % _clean_server_text(release_tag))
-
-            if spec["avx2"] is False:
-                asset_name = "opencode-windows-x64-baseline.zip" if IS_WINDOWS \
-                    else "opencode-linux-x64-baseline.tar.gz"
-            else:
-                asset_name = "opencode-windows-x64.zip" if IS_WINDOWS \
-                    else "opencode-linux-x64.tar.gz"
-
-            assets = release.get("assets") if isinstance(release.get("assets"), list) else []
-            asset = next(
-                (a for a in assets if isinstance(a, dict) and a.get("name") == asset_name
-                 and isinstance(a.get("browser_download_url"), str)),
-                None,
-            )
-
-            if not asset:
-                fail("OpenCode release %s does not contain %s."
-                     % (release_tag, asset_name))
-
-            zip_path = os.path.join(DOWNLOAD_DIR, asset_name)
-            stage = os.path.join(APP_DIR, "opencode-unpack")
-
-            try:
-                staged_exe = get_downloaded_file(
-                    asset["browser_download_url"], zip_path, stage,
-                    "opencode.exe" if IS_WINDOWS else "opencode",
-                    asset_digest_sha256(asset))
-            except Exception as exc:
-                fail("the OpenCode archive could not be prepared (%s); it was removed." % exc,
-                     "Run the script again to download a fresh copy.")
-
-            os.makedirs(OPENCODE_DIR, exist_ok=True)
-            if sc_console._is_symlink_or_reparse(OPENCODE_DIR) or sc_console._is_symlink_or_reparse(OPENCODE_EXE):
-                shutil.rmtree(stage, ignore_errors=True)
-                fail("refusing to install opencode into a symlink or reparse point: %s" % OPENCODE_EXE)
-
-            old_exe = OPENCODE_EXE + ".old"
-            if sc_console._is_symlink_or_reparse(old_exe):
-                try:
-                    os.remove(old_exe)
-                except OSError:
-                    pass
-
-            if os.path.isfile(old_exe):
-                try:
-                    os.remove(old_exe)
-                except OSError:
-                    pass
-
-            if os.path.isfile(OPENCODE_EXE):
-                if os.path.isfile(old_exe):
-                    old_exe = "%s.%s.old" % (OPENCODE_EXE, time.strftime("%Y%m%d%H%M%S"))
-
-                try:
-                    os.replace(OPENCODE_EXE, old_exe)
-                except OSError:
-                    pass
-
-            try:
-                shutil.move(staged_exe, OPENCODE_EXE)
-            except Exception as exc:
-                if os.path.isfile(old_exe):
-                    try:
-                        os.replace(old_exe, OPENCODE_EXE)
-                    except OSError:
-                        pass
-
-                fail("could not install opencode (%s)." % exc)
-
-            if not IS_WINDOWS:
-                try:
-                    os.chmod(OPENCODE_EXE, 0o755)
-                except OSError:
-                    pass
-
-            shutil.rmtree(stage, ignore_errors=True)
-            if os.path.isfile(zip_path):
-                os.remove(zip_path)
-
-            save_state({"OpenCodeVersion": release["tag_name"]})
-
-            write_ok("OpenCode %s" % release["tag_name"])
-        else:
-            write_skip("OpenCode already installed")
+        _phase_opencode_install(run)
 
         # --------------------------------------------------------------------------------------------
         # ripgrep installation
         # --------------------------------------------------------------------------------------------
-
-        if not rg_present or rg_release:
-            write_step("Updating ripgrep" if rg_release else "Installing ripgrep")
-
-            install_ripgrep(rg_release)
-        else:
-            write_skip("ripgrep already installed")
+        _phase_ripgrep_install(run)
 
         # --------------------------------------------------------------------------------------------
         # Container sandbox preparation (docker and podman engines)
         # --------------------------------------------------------------------------------------------
-
-        sandbox_tag = None
-        sandbox_backend = CONTAINER_BACKENDS.get(container_backend) if container_backend else None
-
-        if sandbox_backend:
-            write_step("Preparing the %s sandbox" % sandbox_backend["label"])
-
-            sandbox_tool, sandbox_detail = container_ready(sandbox_backend)
-
-            if not sandbox_tool:
-                fail_no_container(sandbox_backend, sandbox_detail)
-
-            write_info("%s version %s" % (sandbox_backend["label"], sandbox_detail))
-            ensure_sandbox_network(sandbox_tool)
-            sandbox_tag = ensure_sandbox_image(sandbox_backend, sandbox_tool, spec["avx2"])
-
-        strata_sandbox_tag = None
-        strata_sandbox_backend = (
-            CONTAINER_BACKENDS.get(strata_container_backend) if strata_container_backend else None
-        )
-
-        if strata_sandbox_backend:
-            write_step("Preparing the %s sandbox for Strata" % strata_sandbox_backend["label"])
-
-            strata_tool, strata_detail = container_ready(strata_sandbox_backend)
-
-            if not strata_tool:
-                fail_no_container(strata_sandbox_backend, strata_detail)
-
-            if strata_sandbox_backend != sandbox_backend:
-                write_info("%s version %s" % (strata_sandbox_backend["label"], strata_detail))
-                ensure_sandbox_network(strata_tool)
-
-            strata_sandbox_tag = ensure_strata_sandbox_image(
-                strata_sandbox_backend, strata_tool, strata_version
-            )
-            ensure_linux_strata_engine(
-                strata_root, read_json(os.path.join(strata_root, "strata-%s.json" % tag))
-            )
+        _phase_container_sandbox_prep(run)
 
         # --------------------------------------------------------------------------------------------
         # WSL sandbox preparation (systemd-nspawn inside a WSL 2 distro; no container engine)
         # --------------------------------------------------------------------------------------------
-
-        wsl_handle = None
-
-        if wsl_active:
-            write_step("Preparing the WSL sandbox")
-
-            wsl_handle, wsl_detail = wsl_ready()
-
-            if not wsl_handle:
-                fail_no_wsl(wsl_detail)
-
-            write_info("distro: %s" % wsl_detail)
-            ensure_wsl_packages(wsl_handle["wsl"], wsl_handle["distro"])
-            ensure_wsl_rootfs(wsl_handle["wsl"], wsl_handle["distro"], spec["avx2"])
-
-            if not wsl_is_mirrored(wsl_handle["wsl"], wsl_handle["distro"]):
-                write_warn("mirrored networking was not detected inside WSL (no 10.255.255.254 on lo)")
-                write_warn("if the model connection fails, add [wsl2] and networkingMode=mirrored to "
-                           "%UserProfile%\\.wslconfig, then run: wsl --shutdown")
-
-        strata_wsl_handle = None
-
-        if strata_wsl_active:
-            write_step("Preparing the WSL sandbox for Strata")
-
-            if wsl_handle:
-                strata_wsl_handle = wsl_handle
-            else:
-                strata_wsl_handle, strata_wsl_detail = wsl_ready()
-
-                if not strata_wsl_handle:
-                    fail_no_wsl(strata_wsl_detail)
-
-                write_info("distro: %s" % strata_wsl_detail)
-                ensure_wsl_packages(strata_wsl_handle["wsl"], strata_wsl_handle["distro"])
-
-                if not wsl_is_mirrored(strata_wsl_handle["wsl"], strata_wsl_handle["distro"]):
-                    write_warn("mirrored networking was not detected inside WSL (no 10.255.255.254 on lo)")
-                    write_warn("if the model connection fails, add [wsl2] and networkingMode=mirrored to "
-                               "%UserProfile%\\.wslconfig, then run: wsl --shutdown")
-
-            ensure_wsl_strata_rootfs(
-                strata_wsl_handle["wsl"], strata_wsl_handle["distro"], spec["avx2"]
-            )
-            ensure_linux_strata_engine(
-                strata_root, read_json(os.path.join(strata_root, "strata-%s.json" % tag))
-            )
+        _phase_wsl_sandbox_prep(run)
 
         # --------------------------------------------------------------------------------------------
         # -Setup stops here
         # --------------------------------------------------------------------------------------------
-
-        if state["setup"]:
-            write_step("Setup complete")
-            if stopped_for_tune:
-                write_info("the running server was stopped for tuning and was not restarted; "
-                           "OpenCode was not opened")
-            else:
-                write_info("the server was not started and OpenCode was not opened")
-            write_info("run scode (or strata-coder) in a project folder when you are ready to use it")
-
-            show_ram_stability(spec, variant, state["context"], state["kv"],
-                               strata_root, tag, data_dir, gguf_dir)
-
-            close_session_resources()
-            sys.exit(0)
-
-        # the model is configured and about to be served: make sure the shards on disk
-        # still match the sha256 fingerprints recorded when they were downloaded
-        check_model_integrity(variant, data_dir)
+        _phase_setup_and_integrity(run)
 
         # --------------------------------------------------------------------------------------------
         # Start Strata
         # --------------------------------------------------------------------------------------------
-
-        # Strata serves plain HTTP, so protecting its /v1 endpoints with an API key is the
-        # safer choice. The first run suggests it and records the answer, so the question is
-        # only ever asked once: with the setting on, the key is generated (if needed) and
-        # handed to the server, OpenCode, and every probe; with it off, no key is used. The
-        # key lives in APP_DIR (outside the repository, so it can never be committed). When
-        # the key is on, rotation is suggested once too (best practice: every 90 days) and
-        # recorded; -RotateApiKey regenerates the key on demand. When a rotation changes the
-        # key while a server from an earlier session is still running, that server is
-        # stopped and started again below so it enforces the new key (old key = 401s).
-        settings = load_api_key_settings()
-        use_api_key = settings.get("useApiKey")
-
-        if not isinstance(use_api_key, bool):
-            use_api_key = prompt_yes_no("For security purposes, it is best to protect the local "
-                                        "Strata server with an API key, since it speaks plain "
-                                        "HTTP. Would you like to generate a random API key and "
-                                        "use it?", True)
-            save_api_key_settings(useApiKey=use_api_key)
-            settings["useApiKey"] = use_api_key
-
-        rotate_days = settings.get("rotateDays")
-
-        if not isinstance(rotate_days, int) or rotate_days < 0:
-            rotate_days = None
-
-        if use_api_key and rotate_days is None:
-            rotate = prompt_yes_no("The API key lasts as long as the file it lives in, so the "
-                                   "best practice is to rotate it every %d days: a key that "
-                                   "leaks quietly stops working. Enable automatic rotation?"
-                                   % API_KEY_ROTATE_DEFAULT_DAYS, True)
-            rotate_days = API_KEY_ROTATE_DEFAULT_DAYS if rotate else 0
-            save_api_key_settings(rotateDays=rotate_days)
-
-        api_key = None
-
-        if use_api_key:
-            api_key = load_api_key()
-            created = settings.get("createdAt")
-            rotate_due = (isinstance(rotate_days, int) and rotate_days > 0
-                          and isinstance(created, (int, float)) and not isinstance(created, bool)
-                          and time.time() - float(created) >= rotate_days * 86400)
-
-            if state["rotate_api_key"] and not api_key:
-                write_warn("-RotateApiKey needs an API key, but none is configured; a new one "
-                           "will be generated")
-
-            if state["rotate_api_key"] or rotate_due or not api_key:
-                fresh = rotate_api_key()
-
-                if fresh:
-                    api_key = fresh
-
-                    if server_running:
-                        # the running server still enforces the old key, so every client
-                        # using the new one would get 401: stop it and let the startup
-                        # below bring it back with the new key
-                        write_info("stopping the running server so it picks up the new key")
-                        stop_strata_servers(port)
-                        server_running = False
-
-                    if state["rotate_api_key"]:
-                        write_ok("rotated the API key; the new key is stored in " + API_KEY_PATH)
-                    elif rotate_due:
-                        write_ok("the API key passed its %d-day rotation window; generated a "
-                                 "new one, stored in %s" % (rotate_days, API_KEY_PATH))
-                    else:
-                        write_ok("generated an API key and stored it in " + API_KEY_PATH
-                                 + " (it stays on this PC and is never committed to git)")
-                else:
-                    if not api_key:
-                        write_warn("the API key could not be stored in %s" % API_KEY_PATH)
-                    else:
-                        write_warn("the API key could not be stored in %s; keeping the existing "
-                                   "key" % API_KEY_PATH)
-            elif api_key and (not isinstance(created, (int, float)) or isinstance(created, bool)):
-                # a key that predates rotation tracking: start the window from now
-                save_api_key_settings(createdAt=int(time.time()))
-        else:
-            if state["rotate_api_key"]:
-                write_warn("-RotateApiKey was ignored: no API key is configured")
-
-            write_ok("continuing without an API key: anyone who can reach the port can use "
-                     "the model. your choice is recorded, so you will not be asked again")
-
-        server_log = os.path.join(LOG_DIR, "server.log")
-
-        if not server_running:
-            server_started_by_this_run = True
-
-            write_step("Starting the Strata server" + (
-                " in the %s sandbox" % strata_sandbox_backend["label"] if strata_sandbox_backend
-                else (" in the WSL sandbox" if strata_wsl_handle else "")
-            ))
-
-            strata_config_path = os.path.join(strata_root, "strata-%s.json" % tag)
-            strata_config = read_json(strata_config_path)
-            python = venv_python(strata_root)
-
-            if not os.path.isfile(python):
-                fail("Strata Python environment was not found: %s" % python)
-
-            if not os.path.isfile(strata_config_path) or not isinstance(strata_config, dict):
-                fail("Strata model configuration was not found or is invalid: %s" % strata_config_path)
-
-            os.makedirs(LOG_DIR, exist_ok=True)
-            prev_server_log = os.path.join(LOG_DIR, "server.prev.log")
-            if (sc_console._is_symlink_or_reparse(LOG_DIR)
-                    or sc_console._is_symlink_or_reparse(server_log)
-                    or sc_console._is_symlink_or_reparse(prev_server_log)):
-                fail("refusing to write server log through a symlink or reparse point in %s" % LOG_DIR)
-
-            if os.path.isfile(server_log):
-                try:
-                    shutil.move(server_log, prev_server_log)
-                except OSError:
-                    pass
-
-            if strata_sandbox_backend:
-                write_info("Strata runs in container '%s' on internal network '%s' "
-                           "(host relay '%s' forwards 127.0.0.1:%d)"
-                           % (STRATA_SANDBOX_CONTAINER, SANDBOX_NETWORK,
-                              STRATA_SANDBOX_HOST_RELAY, port))
-                server_process = start_strata_container_server(
-                    strata_container_backend, strata_sandbox_tag,
-                    strata_root, tag, strata_config, port, server_log
-                )
-            elif strata_wsl_handle:
-                write_info("Strata runs in a systemd-nspawn container in WSL distro '%s' "
-                           "with --private-network (reverse relay forwards 127.0.0.1:%d)"
-                           % (strata_wsl_handle["distro"], port))
-                server_process = start_strata_wsl_server(
-                    strata_wsl_handle, strata_root, tag, strata_config, port, server_log
-                )
-            else:
-                env = dict(os.environ)
-                env["PYTHONUNBUFFERED"] = "1"
-                env["PYTHONIOENCODING"] = "utf-8"
-
-                host_bind_args = (
-                    sandbox_host_bind_args(sandbox_backend, sandbox_tool) if sandbox_backend else []
-                )
-
-                if sandbox_backend:
-                    env["STRATA_ALLOWED_HOSTS"] = "%s,host.docker.internal" % SANDBOX_RELAY
-
-                    if host_bind_args and host_bind_args[-1] == "0.0.0.0":
-                        write_info("the server will listen on 0.0.0.0 so the container can reach it; "
-                                   "the machine's firewall must block other devices")
-                    elif host_bind_args:
-                        write_info("the server will listen on %s (the sandbox bridge) so the "
-                                   "container can reach it" % host_bind_args[-1])
-
-                popen_kwargs = {}
-                if IS_WINDOWS:
-                    # CREATE_NO_WINDOW, not DETACHED_PROCESS: the server needs a
-                    # windowless console so the engine processes it spawns inherit
-                    # one. A fully detached server makes each console child create
-                    # its own new visible console window.
-                    flags = 0
-                    if hasattr(subprocess, "CREATE_NO_WINDOW"):
-                        flags |= subprocess.CREATE_NO_WINDOW
-                    if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
-                        flags |= subprocess.CREATE_NEW_PROCESS_GROUP
-                    popen_kwargs["creationflags"] = flags
-                else:
-                    popen_kwargs["start_new_session"] = True
-
-                log_handle = open(server_log, "wb")
-                try:
-                    server_process = subprocess.Popen(
-                        [python, os.path.join(strata_root, "serve", "server.py"),
-                         "--engine", "strata", "--config", strata_config_path, "--port", str(port)] +
-                        (["--api-key", api_key] if api_key else []) +
-                        host_bind_args,
-                        cwd=strata_root,
-                        stdin=subprocess.DEVNULL,
-                        stdout=log_handle,
-                        stderr=subprocess.STDOUT,
-                        env=env,
-                        **popen_kwargs
-                    )
-                finally:
-                    log_handle.close()
-
-            write_info("loading the model; the first start may take several minutes")
-            write_info("server output: %s" % server_log)
-
-            if not wait_strata_ready(server_process, port):
-                reason = "it stopped" if server_process.poll() is not None \
-                    else "it was not ready after %d minutes" % LOAD_MINUTES
-
-                show_log_tail(server_log)
-
-                if strata_sandbox_backend:
-                    iso_log = os.path.join(SANDBOX_DIR, "strata-run", "engine.log")
-                    if os.path.isfile(iso_log):
-                        show_log_tail(iso_log, 15)
-                elif strata_wsl_handle:
-                    iso_log = os.path.join(WSL_DIR, "strata-run", "engine.log")
-                    if os.path.isfile(iso_log):
-                        show_log_tail(iso_log, 15)
-                elif strata_config and isinstance(strata_config.get("log"), str) and strata_config["log"]:
-                    show_log_tail(strata_config["log"], 15)
-
-                if server_process.poll() is None or strata_sandbox_backend or strata_wsl_handle:
-                    stop_strata_servers(port)
-
-                assert_not_blocked_by_smart_app_control(run_started)
-
-                fail("the Strata server did not come up: %s." % reason,
-                     "Review the logs above and %s."
-                     % strata_setup_script(strata_root))
-        elif not strata_ready(port):
-            write_step("Waiting for the running Strata server to finish loading")
-
-            if not wait_strata_ready(None, port):
-                show_log_tail(server_log)
-
-                fail("the running Strata server did not become ready within %d minutes." % LOAD_MINUTES,
-                     "Stop it with -Stop and run the script again.")
-        else:
-            write_skip("server already running")
-
-        health = strata_health(port)
-
-        if not health:
-            fail("the Strata server stopped answering on port %d." % port, "See %s" % server_log)
-
-        write_ok("Strata is serving %s on http://127.0.0.1:%d (context %s)"
-                 % (_clean_server_text(health.get("model")), port,
-                    _clean_server_text(health.get("max_context"))))
+        _phase_server(run)
 
         # --------------------------------------------------------------------------------------------
         # Verify Strata API and build OpenCode config
         # --------------------------------------------------------------------------------------------
-
-        write_step("Verifying the Strata API for OpenCode")
-
-        served_models = [
-            m for m in (strata_models(port) or [])
-            if isinstance(m, dict) and m.get("id") is not None
-        ]
-
-        if len(served_models) == 0:
-            fail("Strata is healthy on port %d, but /v1/models returned no usable model IDs." % port,
-                 "Review %s and check http://127.0.0.1:%d/v1/models." % (server_log, port))
-
-        model_info = next(
-            (m for m in served_models if str(m.get("id")) == str(health.get("model"))), None)
-
-        if not model_info and len(served_models) == 1:
-            model_info = served_models[0]
-
-        if not model_info:
-            available_ids = ", ".join(_clean_server_text(m.get("id")) for m in served_models)
-            fail("could not match Strata health model '%s' to a /v1/models model ID."
-                 % _clean_server_text(health.get("model")),
-                 "Available model IDs: %s" % available_ids)
-
-        model_id = _clean_server_text(model_info["id"]).strip()
-        if not model_id:
-            fail("Strata /v1/models returned an empty model ID on port %d." % port,
-                 "Review %s and check http://127.0.0.1:%d/v1/models." % (server_log, port))
-
-        write_info("Strata health model: %s" % _clean_server_text(health.get("model")))
-        write_info("OpenAI API model ID: %s" % model_id)
-
-        ok, error, _reply = strata_chat_completion(port, model_id)
-
-        if not ok:
-            fail("Strata is healthy, but /v1/chat/completions rejected model '%s'." % model_id,
-                 "Request error: %s" % error)
-
-        write_ok("Strata accepted an OpenAI-compatible chat request for '%s'" % model_id)
-
-        display_name = variant["title"].rsplit(" (", 1)[0] + " (local)"
-
-        context_limit = DEFAULT_CONTEXT_LIMIT
-
-        try:
-            if health.get("max_context"):
-                reported_context = int(health["max_context"])
-
-                if reported_context > 0:
-                    context_limit = reported_context
-        except (TypeError, ValueError):
-            pass
-
-        output_limit = min(MAX_OUTPUT_LIMIT, max(MIN_OUTPUT_LIMIT, context_limit // 4))
-
-        open_code_config = {
-            "$schema": "https://opencode.ai/config.json",
-            "provider": {
-                "strata": {
-                    "npm": "@ai-sdk/openai-compatible",
-                    "name": "Strata (local)",
-                    "options": {
-                        "baseURL": "http://127.0.0.1:%d/v1" % port,
-                        "apiKey": api_key or "local",
-                    },
-                    "models": {
-                        model_id: {
-                            "name": display_name,
-                            "limit": {
-                                "context": context_limit,
-                                "output": output_limit,
-                            },
-                        }
-                    },
-                }
-            },
-            "model": "strata/%s" % model_id,
-            "small_model": "strata/%s" % model_id,
-            "enabled_providers": ["strata"],
-            "share": "disabled",
-            "autoupdate": False,
-        }
-
-        if isolation != "none":
-            open_code_config["permission"] = offline_permission_block()
-
-        open_code_json = json.dumps(open_code_config, indent=2)
-
-        if opencode_off:
-            write_skip("OpenCode config not written (Start OpenCode is off)")
-        else:
-            old_open_code_json = ""
-            if os.path.isfile(OPENCODE_CFG):
-                try:
-                    with open(OPENCODE_CFG, "r", encoding="utf-8-sig") as handle:
-                        old_open_code_json = handle.read()
-                except OSError:
-                    pass
-
-            if old_open_code_json.strip() != open_code_json.strip():
-                write_text_file(OPENCODE_CFG, open_code_json)
-                # the config carries the API key, so it gets the same owner-only
-                # protection as the key file itself
-                protect_private_file(OPENCODE_CFG)
-                write_ok("OpenCode config written: " + OPENCODE_CFG)
-            else:
-                write_skip("OpenCode config is already current")
+        _phase_verify_and_config(run)
 
         # --------------------------------------------------------------------------------------------
         # Launch OpenCode
         # --------------------------------------------------------------------------------------------
+        _phase_launch(run)
 
-        close_session_resources()
-
-        if state["no_launch"]:
-            write_step("Ready")
-            write_info("server: http://127.0.0.1:%d/v1" % port)
-            write_info("OpenCode config: " + OPENCODE_CFG)
-            write_info("OpenCode model: strata/%s" % model_id)
-
-            if local_guard:
-                write_info("OpenCode web access: blocked (web tools denied, network shell commands denied)")
-                write_info("a dead proxy will be set for OpenCode and its child processes: " + OFFLINE_PROXY_URL)
-
-            if wsl_active:
-                write_info("OpenCode will run in a systemd-nspawn WSL container with no network "
-                           "interfaces; the model is reached through a WSL-side relay")
-
-            write_info("stop the Strata server with: strata-coder -Stop (or scode -Stop)")
-            sys.exit(0)
-
-        if opencode_off:
-            if is_available():
-                try:
-                    spawn_detached_gui(SCRIPT_PATH, {SESSION_HOLD_ENV: json.dumps({"port": port})})
-
-                    write_step("Ready - this command finished; the terminal is free")
-                    write_info("Strata is running on http://127.0.0.1:%d/v1" % port)
-                    write_info("a small window now holds the session instead of OpenCode: click its "
-                               "Close button to stop the Strata server and end the process")
-
-                    sys.exit(0)
-                except OSError as exc:
-                    write_warn("the hold window could not be opened (%s)" % exc)
-
-            write_step("Ready")
-            write_info("server: http://127.0.0.1:%d/v1" % port)
-            write_info("OpenCode is off (Start OpenCode unchecked) and no hold window could be opened "
-                       "for this display")
-            write_info("the Strata server stays running and keeps RAM/VRAM in use - it must be "
-                       "stopped manually: strata-coder -Stop (or scode -Stop)")
-            sys.exit(0)
-
-        write_step("Opening OpenCode in a %s sandbox from %s"
-                   % ((sandbox_backend["label"] if sandbox_backend else "WSL"), PROJECT_DIR)
-                   if (sandbox_backend or wsl_handle)
-                   else "Opening OpenCode in " + PROJECT_DIR)
-
-        os.environ["OPENCODE_CONFIG"] = OPENCODE_CFG
-        os.environ["OPENCODE_CONFIG_DIR"] = APP_DIR
-
-        if os.path.isfile(RG_EXE):
-            path_entries = os.environ.get("PATH", "").split(os.pathsep)
-            if RG_DIR not in path_entries:
-                os.environ["PATH"] = RG_DIR + os.pathsep + os.environ.get("PATH", "")
-
-        os.environ["OPENCODE_CONFIG_CONTENT"] = open_code_json
-
-        write_info("OpenCode config: " + OPENCODE_CFG)
-        write_info("OpenCode provider: strata")
-        write_info("OpenCode model: strata/%s" % model_id)
-        write_info("Strata endpoint: http://127.0.0.1:%d/v1" % port)
-
-        if sandbox_backend:
-            write_info("OpenCode runs in container '%s' on internal network '%s'"
-                       % (SANDBOX_CONTAINER, SANDBOX_NETWORK))
-            write_info("container egress is blocked by %s; only the local model endpoint is reachable"
-                       % sandbox_backend["label"])
-        elif wsl_handle:
-            write_info("OpenCode runs in a systemd-nspawn container in WSL distro '%s'"
-                       % wsl_handle["distro"])
-            write_info("the container has no network interfaces at all; only the local model endpoint "
-                       "is reachable through the WSL-side relay")
-        elif local_guard:
-            write_info("OpenCode web access: blocked (web tools denied, network shell commands denied)")
-            write_info("dead proxy set for OpenCode and its child processes: " + OFFLINE_PROXY_URL)
-
-        if not os.path.isfile(OPENCODE_CFG):
-            fail("the generated OpenCode configuration file does not exist: " + OPENCODE_CFG)
-
-        debug_config_path = os.path.join(LOG_DIR, "opencode-resolved-config.log")
-
-        try:
-            debug_proc = subprocess.run(
-                [OPENCODE_EXE, "--standalone", "debug", "config"],
-                capture_output=True, text=True, errors="replace", cwd=PROJECT_DIR, timeout=60)
-            debug_text = (debug_proc.stdout or "") + (debug_proc.stderr or "")
-            write_text_file(debug_config_path, debug_text)
-
-            model_matched = (
-                "strata/%s" % model_id in debug_text
-                or ('"providerID": "strata"' in debug_text and '"%s"' % model_id in debug_text)
-            )
-
-            if '"strata"' not in debug_text:
-                write_warn("OpenCode resolved configuration did not show the Strata provider.")
-                write_warn("resolved config log: " + debug_config_path)
-            elif not model_matched:
-                write_warn("OpenCode resolved configuration did not show strata/%s." % model_id)
-                write_warn("resolved config log: " + debug_config_path)
-            else:
-                write_ok("OpenCode resolved the Strata provider and selected model")
-        except Exception as exc:
-            write_warn("could not run 'opencode debug config' (%s)" % exc)
-
-        # sinkhole: OpenCode and everything its bash tool spawns inherit a dead
-        # proxy; NO_PROXY keeps the local Strata endpoint working. Any pre-existing
-        # proxy settings are saved and restored as soon as OpenCode exits; atexit
-        # is the fallback in case the run itself is interrupted before the finally.
-        # The sandbox container gets its own copies via the engine's -e instead.
-        offline_proxy_saved = {}
-        if local_guard:
-            offline_proxy_saved = set_offline_proxy_sinkhole()
-            atexit.register(clear_offline_proxy_sinkhole, offline_proxy_saved)
-
-        try:
-            if sandbox_backend:
-                run_opencode_sandbox(container_backend, sandbox_tag, port, open_code_json)
-            elif wsl_handle:
-                run_opencode_wsl(wsl_handle, port, open_code_json)
-            else:
-                subprocess.run([OPENCODE_EXE, "--standalone", PROJECT_DIR], cwd=PROJECT_DIR)
-        finally:
-            reset_terminal_mouse()
-            os.environ.pop("OPENCODE_CONFIG_CONTENT", None)
-            os.environ.pop("OPENCODE_CONFIG_DIR", None)
-            os.environ.pop("OPENCODE_CONFIG", None)
-            clear_offline_proxy_sinkhole(offline_proxy_saved)
-
-        if server_started_by_this_run:
-            write_step("Stopping the Strata server")
-
-            if stop_strata_servers(port) == 0:
-                write_skip("no Strata server process was found")
-        else:
-            write_skip("the Strata server was already running before this run; leaving it running "
-                       "(stop it with: scode -Stop)")
     except SystemExit:
         close_session_resources()
         raise
@@ -2897,10 +3028,10 @@ def main():
         close_session_resources()
         # a server this run started must not survive the interrupt: it would keep
         # holding its RAM/VRAM with nothing attached to it
-        if server_started_by_this_run:
+        if run.server_started_by_this_run:
             try:
                 write_step("Stopping the Strata server")
-                stop_strata_servers(port)
+                stop_strata_servers(run.port)
             except Exception:
                 write_warn("the Strata server could not be stopped; run: scode -Stop")
         fail("interrupted by user")
@@ -2911,9 +3042,9 @@ def main():
             line = " (line %d)" % tb.tb_lineno
             tb = tb.tb_next
         reason = "unexpected error: %s%s" % (exc, line)
-        if server_started_by_this_run:
+        if run.server_started_by_this_run:
             try:
-                stop_strata_servers(port)
+                stop_strata_servers(run.port)
             except Exception:
                 pass
         bundle = write_incident_bundle(reason)
