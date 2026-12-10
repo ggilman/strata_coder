@@ -129,10 +129,6 @@ from localcode_lib.server import (  # noqa: E402
     protect_private_file,
     API_KEY_ROTATE_DEFAULT_DAYS,
 )
-# status.py reaches the probes under these strata names until its seam lands
-# (migration doc section 5.8); they are the library functions above
-from localcode_lib.server import engine_health as strata_health  # noqa: E402
-from localcode_lib.server import server_processes as strata_server_processes  # noqa: E402
 
 from sc_system import (  # noqa: E402
     grade_variant,
@@ -399,6 +395,10 @@ CANNOT_RUN_VARIANTS = "this PC cannot run any configured Qwen3.8-Flash-Next vari
 # strata's own flag that the shared help text does not carry; appended to it
 HELP_EXTRA = """   -Tune [thorough|quick]     Tune the chosen model with Strata's auto-tuner
                               (defaults to thorough) even if already configured."""
+
+# status_ui discovers the sandboxed servers the process scan cannot see through
+# this optional entry hook (migration doc section 5.8)
+isolated_server_ports = isolated_strata_ports
 
 # ----------------------------------------------------------------------------------------------------
 # Setup, candidates, and system discovery
