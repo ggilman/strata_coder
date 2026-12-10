@@ -377,6 +377,10 @@ CANNOT_RUN_VARIANTS = "this PC cannot run any configured Qwen3.8-Flash-Next vari
 HELP_EXTRA = """   -Tune [thorough|quick]     Tune the chosen model with Strata's auto-tuner
                               (defaults to thorough) even if already configured."""
 
+# the strata engine containers that join the library base set in the sandbox
+# network's "never tear down a running product container" guard (section 13.3)
+SANDBOX_ENGINE_OWNED = (STRATA_SANDBOX_CONTAINER, STRATA_SANDBOX_HOST_RELAY)
+
 # status_ui discovers the sandboxed servers the process scan cannot see through
 # this optional entry hook (migration doc section 5.8)
 isolated_server_ports = isolated_strata_ports
@@ -857,9 +861,14 @@ def _phase_launch(run):
 
     try:
         if run.sandbox_backend:
-            run_opencode_sandbox(run.container_backend, run.sandbox_tag, run.port, run.open_code_json)
+            # the engine container and strata's reserved mount names are strata's:
+            # the library session runner takes them as parameters (section 13.3)
+            run_opencode_sandbox(run.container_backend, run.sandbox_tag, run.port, run.open_code_json,
+                                 engine_container=STRATA_SANDBOX_CONTAINER,
+                                 reserved_mounts=SANDBOX_RESERVED_MOUNTS)
         elif run.wsl_handle:
-            run_opencode_wsl(run.wsl_handle, run.port, run.open_code_json)
+            run_opencode_wsl(run.wsl_handle, run.port, run.open_code_json,
+                             reserved_mounts=SANDBOX_RESERVED_MOUNTS)
         else:
             # the library launcher copies the environment (the sinkhole vars set
             # above flow through), pins OPENCODE_CONFIG_DIR at the project's app
@@ -1288,7 +1297,7 @@ def _phase_container_sandbox_prep(run):
             fail_no_container(run.sandbox_backend, sandbox_detail)
 
         write_info("%s version %s" % (run.sandbox_backend["label"], sandbox_detail))
-        ensure_sandbox_network(run.sandbox_tool)
+        ensure_sandbox_network(run.sandbox_tool, owned_extra=SANDBOX_ENGINE_OWNED)
         run.sandbox_tag = ensure_sandbox_image(run.sandbox_backend, run.sandbox_tool, run.spec["avx2"])
 
     run.strata_sandbox_tag = None
@@ -1306,7 +1315,7 @@ def _phase_container_sandbox_prep(run):
 
         if run.strata_sandbox_backend != run.sandbox_backend:
             write_info("%s version %s" % (run.strata_sandbox_backend["label"], strata_detail))
-            ensure_sandbox_network(strata_tool)
+            ensure_sandbox_network(strata_tool, owned_extra=SANDBOX_ENGINE_OWNED)
 
         run.strata_sandbox_tag = ensure_strata_sandbox_image(
             run.strata_sandbox_backend, strata_tool, run.strata_version
