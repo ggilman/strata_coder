@@ -7,6 +7,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import time
 import zipfile
@@ -42,15 +43,17 @@ def write_text_file(path, text):
     with open(path, "w", encoding="utf-8", errors="replace", newline="\n") as handle:
         handle.write(text)
 def update_profile_block(path, begin, end, block, strip_pattern=None):
+    """Replace (or add) the marked block in a profile file; True when written,
+    False when refused or the write failed (a warning is printed either way)."""
     if sc_console._is_symlink_or_reparse(path):
         sc_console.write_warn("refusing to update symlinked profile file: %s" % path)
-        return
+        return False
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
         if sc_console._is_symlink_or_reparse(parent):
             sc_console.write_warn("refusing to update profile in symlinked directory: %s" % parent)
-            return
+            return False
 
     text = ""
     try:
@@ -59,7 +62,7 @@ def update_profile_block(path, begin, end, block, strip_pattern=None):
                 text = handle.read()
     except OSError as exc:
         sc_console.write_warn("could not read %s (%s)" % (path, exc))
-        return
+        return False
 
     pattern = r"(?ms)^[ \t]*" + re.escape(begin) + r".*?^[ \t]*" + re.escape(end) + r"[ \t]*\r?\n?"
     text = re.sub(pattern, "", text)
@@ -73,8 +76,10 @@ def update_profile_block(path, begin, end, block, strip_pattern=None):
     try:
         with open(path, "w", encoding="utf-8", errors="replace", newline="\n") as handle:
             handle.write(text + block + "\n")
+        return True
     except OSError as exc:
         sc_console.write_warn("could not update %s (%s)" % (path, exc))
+        return False
 def get_int_setting(value, fallback):
     try:
         return int(str(value).strip())
@@ -156,7 +161,11 @@ def no_window_flags():
     if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW"):
         flags |= subprocess.CREATE_NO_WINDOW
     return flags
-def run_native(exe, args_list):
+# every spawned console tool gets an overall timeout: a wedged driver, a hung docker
+# CLI, or a stalled network call must not freeze strata-coder forever. Callers that
+# know better (probes, git) pass a tighter value.
+NATIVE_TIMEOUT = 600
+def run_native(exe, args_list, timeout=NATIVE_TIMEOUT):
     try:
         proc = subprocess.run(
             [exe] + list(args_list),
@@ -165,8 +174,12 @@ def run_native(exe, args_list):
             encoding="utf-8",
             errors="replace",
             creationflags=no_window_flags(),
+            timeout=timeout,
         )
         return proc.returncode, (proc.stdout or "").splitlines()
+    except subprocess.TimeoutExpired:
+        sc_console.write_warn("%s did not finish within %d seconds; giving up on it" % (exe, timeout))
+        return 124, []
     except Exception:
         return 1, []
 def existing_ancestor(path):
@@ -284,12 +297,24 @@ def download_file(url, out_file, expected_sha256=None):
 
     curl = shutil.which("curl.exe" if sc_paths.IS_WINDOWS else "curl") or shutil.which("curl")
 
+    # a 20+ GB download must not look like a hang: show curl's progress bar on a
+    # terminal, and keep non-terminal runs quiet (the meter would spam the log)
+    show_progress = bool(getattr(sys.stdout, "isatty", lambda: False)())
+
     if curl:
+        curl_args = [curl, "-L", "--proto", "=http,https", "--proto-redir", "=http,https",
+                     "--fail", "--retry", "3", "--retry-delay", "5", "--connect-timeout", "20",
+                     "-C", "-", "-o", tmp_file, "-w", "%{http_code}", "--", url]
+        if show_progress:
+            curl_args.append("--progress-bar")
+        else:
+            curl_args[1:1] = ["-sS"]
+        # stdout stays a pipe (it carries the -w http code); stderr is inherited so
+        # the progress bar is visible while the download runs
         proc = subprocess.run(
-            [curl, "-L", "--proto", "=http,https", "--proto-redir", "=http,https",
-             "--fail", "--retry", "3", "--retry-delay", "5", "-C", "-",
-             "-o", tmp_file, "-w", "%{http_code}", "--", url],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            curl_args,
+            stdout=subprocess.PIPE, stderr=None,
+            text=True, encoding="utf-8", errors="replace",
         )
         http_code = (proc.stdout or "").strip()
 
@@ -321,21 +346,46 @@ def download_file(url, out_file, expected_sha256=None):
             cl_header = response.headers.get("Content-Length")
             total_size = int(cl_header.strip()) if cl_header and cl_header.strip().isdigit() else (remote_size or 0)
             downloaded = 0
+            last_beat = 0.0
+            digest = hashlib.sha256() if expected_norm else None
             while True:
                 chunk = response.read(1024 * 1024)
                 if not chunk:
                     break
                 handle.write(chunk)
+                if digest is not None:
+                    # hash while streaming so verification adds no second full read
+                    digest.update(chunk)
                 downloaded += len(chunk)
-                if total_size > 0:
-                    _progress_pct = min(100, int((downloaded * 100) / total_size))
+                now = time.time()
+                if show_progress and total_size > 0 and now - last_beat >= 0.25:
+                    last_beat = now
+                    sys.stdout.write("\r  %3d%%  %.2f/%.2f GB"
+                                     % (min(100, downloaded * 100 // total_size),
+                                        downloaded / (1024.0 ** 3),
+                                        total_size / (1024.0 ** 3)))
+                    sys.stdout.flush()
+            if show_progress:
+                sys.stdout.write("\n")
+                sys.stdout.flush()
             if total_size > 0 and downloaded != total_size:
                 raise RuntimeError("incomplete download (%d of %d bytes)" % (downloaded, total_size))
     except Exception as exc:
+        if show_progress:
+            try:
+                sys.stdout.write("\n")
+                sys.stdout.flush()
+            except Exception:
+                pass
         _safe_remove(tmp_file)
         raise RuntimeError("could not download %s (%s)" % (url, exc))
 
-    _verify_sha256(tmp_file, expected_norm, url)
+    if digest is not None:
+        if digest.hexdigest() != expected_norm:
+            _safe_remove(tmp_file)
+            raise RuntimeError("the download of %s failed its sha256 check; it was removed" % url)
+    else:
+        _verify_sha256(tmp_file, expected_norm, url)
     try:
         os.replace(tmp_file, out_file)
     except OSError as exc:
@@ -514,7 +564,7 @@ def self_update_code(tag):
                                   "code" % sc_paths.SC_DIR)
             return False
 
-        rc, _pull_out = run_native("git", ["-C", sc_paths.SC_DIR, "pull", "--ff-only"])
+        rc, _pull_out = run_native("git", ["-C", sc_paths.SC_DIR, "pull", "--ff-only"], timeout=900)
 
         if rc != 0:
             sc_console.write_warn("git pull --ff-only failed in %s (local edits or a diverged "

@@ -11,6 +11,7 @@ import time
 import urllib
 import urllib.error
 import urllib.request
+import sc_console
 import sc_data
 import sc_paths
 import sc_util
@@ -92,18 +93,20 @@ def load_api_key():
 def protect_private_file(path):
     """owner-only protection for a file that carries the API key (or a copy of it).
     POSIX files get 0o600 at write time; on Windows the inherited folder ACLs are
-    stripped and only the current user is granted access. Best effort: a failure
-    here never blocks a run, it just leaves the file at its default protection."""
+    stripped and only the current user is granted access. Returns True when the
+    protection was applied (or was not needed); False means the file is still at
+    its default, inherited protection and the caller should warn."""
     if not IS_WINDOWS or not path:
-        return
+        return True
     user = os.environ.get("USERNAME") or ""
     if not user or "\\" in user:
-        return
+        return False
     try:
-        subprocess.run(["icacls", path, "/inheritance:r", "/grant:r", "%s:F" % user],
-                       capture_output=True, timeout=15)
+        proc = subprocess.run(["icacls", path, "/inheritance:r", "/grant:r", "%s:F" % user],
+                              capture_output=True, timeout=15)
+        return proc.returncode == 0
     except (OSError, subprocess.SubprocessError):
-        pass
+        return False
 
 
 def generate_api_key():
@@ -117,12 +120,18 @@ def save_api_key(api_key):
         return False
     try:
         os.makedirs(sc_paths.APP_DIR, exist_ok=True)
-        with open(sc_paths.API_KEY_PATH, "w", encoding="ascii") as handle:
-            handle.write(safe + "\n")
+        # create the (empty) file and restrict it BEFORE the secret is written, so
+        # the key never exists with the folder's inherited ACLs
+        with open(sc_paths.API_KEY_PATH, "w", encoding="ascii"):
+            pass
         if not IS_WINDOWS:
             os.chmod(sc_paths.API_KEY_PATH, 0o600)
-        else:
-            protect_private_file(sc_paths.API_KEY_PATH)
+        elif not protect_private_file(sc_paths.API_KEY_PATH):
+            sc_console.write_warn("could not restrict the API key file's permissions; other "
+                                  "accounts on this machine may be able to read it "
+                                  "(%s)" % sc_paths.API_KEY_PATH)
+        with open(sc_paths.API_KEY_PATH, "w", encoding="ascii") as handle:
+            handle.write(safe + "\n")
         return True
     except OSError:
         return False
@@ -383,7 +392,9 @@ def wait_strata_ready(process, server_port, check_alive=None):
     port = _valid_port(server_port)
     if port is None:
         return False
-    deadline = time.time() + sc_data.LOAD_MINUTES * 60
+    started = time.time()
+    last_beat = started
+    deadline = started + sc_data.LOAD_MINUTES * 60
 
     while time.time() < deadline:
         if strata_ready(port):
@@ -401,6 +412,16 @@ def wait_strata_ready(process, server_port, check_alive=None):
                 return False
         elif not strata_server_processes() and not port_in_use(port):
             return False
+
+        # a big model can take many minutes to read into RAM; say so periodically
+        # instead of leaving the terminal silent and indistinguishable from a hang
+        now = time.time()
+        if now - last_beat >= 30:
+            last_beat = now
+            elapsed = int(now - started)
+            sc_console.write_info("still loading the model - %d:%02d elapsed "
+                                  "(large models can take several minutes)"
+                                  % (elapsed // 60, elapsed % 60))
 
         time.sleep(3)
 

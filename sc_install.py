@@ -2,10 +2,12 @@
 
 import glob
 import os
+import queue
 import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 import sys
 if sys.platform == "win32":
@@ -403,29 +405,102 @@ def invoke_strata_setup(root, arguments):
 
     last_progress = 0.0
 
+    # A stalled engine download can print nothing for a long time; a wedged process
+    # prints nothing forever. A reader thread feeds lines through a queue so the main
+    # loop can heartbeat during silence and give up after a long quiet stretch instead
+    # of hanging with a frozen terminal.
+    SETUP_NO_OUTPUT_GIVEUP = 1800   # seconds of total silence before killing the run
+    SETUP_HEARTBEAT_EVERY = 90      # seconds of silence between "still working" notes
+
+    lines = queue.Queue()
+
+    def _pump_stdout():
+        try:
+            for raw_line in iter(process.stdout.readline, ""):
+                lines.put(raw_line)
+        except Exception:
+            pass
+        finally:
+            lines.put(None)
+
+    pump = threading.Thread(target=_pump_stdout, daemon=True)
+    pump.start()
+
+    started = time.time()
+    last_output = started
+    last_beat = started
+    stalled = False
+
     try:
-        for raw_line in iter(process.stdout.readline, ""):
+        while True:
+            try:
+                raw_line = lines.get(timeout=5)
+            except queue.Empty:
+                raw_line = None
+
+            now = time.time()
+
+            if raw_line is None:
+                if process.poll() is not None and lines.empty():
+                    break
+            else:
+                last_output = now
+
+                line = _clean_process_line(raw_line)
+
+                if re.search(r"has to be compiled|Install them now\?|Windows will ask for permission", line):
+                    _terminate_process_tree(process)
+
+                    sc_console.fail("Strata has no ready-made engine for this GPU and is requesting build tools "
+                         "that require administrator rights.",
+                         "On a system where you have administrator rights, run %s manually."
+                         % script)
+
+                if re.search(r"\d+%\|", line) or re.search(r"[\d.]+\s*[MG]B/s", line):
+                    # tqdm-style progress spam: forward at most one such line per 5s
+                    if now - last_progress < 5:
+                        continue
+                    last_progress = now
+
+                if line.strip():
+                    sc_console._emit(None, "    | " + line)
+
+            # silence watchdog: heartbeat while quiet, give up on a wedged process
+            if now - last_output >= SETUP_HEARTBEAT_EVERY:
+                if now - last_output >= SETUP_NO_OUTPUT_GIVEUP and process.poll() is None:
+                    stalled = True
+                    sc_console.write_warn("Strata setup produced no output for %d minutes; "
+                          "it looks wedged, so the run is being stopped"
+                          % int((now - last_output) // 60))
+                    _terminate_process_tree(process)
+                    break
+                if now - last_beat >= SETUP_HEARTBEAT_EVERY:
+                    last_beat = now
+                    sc_console.write_info("Strata setup is still working (no output for %d seconds; "
+                          "large engine or model downloads can be quiet for a while)"
+                          % int(now - last_output))
+
+        # drain anything that arrived while we were deciding to stop
+        while True:
+            try:
+                raw_line = lines.get_nowait()
+            except queue.Empty:
+                break
+            if raw_line is None:
+                continue
             line = _clean_process_line(raw_line)
-
-            if re.search(r"has to be compiled|Install them now\?|Windows will ask for permission", line):
-                _terminate_process_tree(process)
-
-                sc_console.fail("Strata has no ready-made engine for this GPU and is requesting build tools "
-                     "that require administrator rights.",
-                     "On a system where you have administrator rights, run %s manually."
-                     % script)
-
-            if re.search(r"\d+%\|", line) or re.search(r"[\d.]+\s*[MG]B/s", line):
-                if time.time() - last_progress < 5:
-                    continue
-                last_progress = time.time()
-
             if line.strip():
                 sc_console._emit(None, "    | " + line)
 
-        process.wait()
+        try:
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            _terminate_process_tree(process)
 
-        return process.returncode
+        if stalled:
+            return 1
+
+        return process.returncode if process.returncode is not None else 1
     finally:
         _terminate_process_tree(process)
         try:

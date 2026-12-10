@@ -60,21 +60,33 @@ TRANSCRIPT_PATH = None
 
 SETUP_LOCK = None
 
+def sanitize_text(value, max_len=None, keep_ws=False):
+    """The one control-character filter for text that did not originate here - server
+    log tails, downloaded setup output, external tool errors, model names - so it
+    cannot drive the terminal or file it is printed into. Drops C0/C1 controls,
+    ANSI/OSC escape leads and bidi/implicit-direction overrides. keep_ws retains
+    newlines and tabs; max_len truncates after filtering."""
+    if value is None:
+        return ""
+    kept = []
+    for ch in str(value):
+        if ch in ("\n", "\t") and keep_ws:
+            kept.append(ch)
+        elif (ch >= " "
+                and not ("\x7f" <= ch <= "\x9f")
+                and ch not in _UNSAFE_UNICODE_CONTROL):
+            kept.append(ch)
+    text = "".join(kept)
+    if max_len is not None and max_len > 0 and len(text) > max_len:
+        return text[:max_len]
+    return text
+
+
 def _console_safe(text):
     """drop control characters (ANSI/OSC escapes and bidi overrides in particular) from text
     that did not originate here - server log tails, downloaded setup output, external tool
     errors - so it cannot drive the terminal it is printed into"""
-    if text is None:
-        return ""
-    kept = []
-    for ch in str(text):
-        if ch in ("\n", "\t") or (
-            ch >= " "
-            and not ("\x7f" <= ch <= "\x9f")
-            and ch not in _UNSAFE_UNICODE_CONTROL
-        ):
-            kept.append(ch)
-    return "".join(kept)
+    return sanitize_text(text, keep_ws=True)
 
 def _write_stdout_safe(line):
     try:
@@ -135,14 +147,7 @@ def fail(message, hint=None):
 def _clean_server_text(value):
     """strip control characters (ANSI escapes and bidi overrides in particular) from text a
     server returned before it reaches the terminal"""
-    if value is None:
-        return ""
-    return "".join(
-        ch for ch in str(value)
-        if ch >= " "
-        and not ("\x7f" <= ch <= "\x9f")
-        and ch not in _UNSAFE_UNICODE_CONTROL
-    )
+    return sanitize_text(value)
 
 def close_session_resources():
     global SETUP_LOCK, TRANSCRIPT, TRANSCRIPT_PATH

@@ -146,6 +146,46 @@ def stop_strata_containers(on_port=0):
             sc_console.write_ok("stopped the Strata %s container (%s)" % (backend["label"], sc_data.STRATA_SANDBOX_CONTAINER))
 
     return found
+def cleanup_sandbox_containers():
+    """Remove the OpenCode sandbox container and relay left behind by a crashed or
+    taskkilled session. These have fixed names and only this tool ever starts them,
+    and -Stop is an explicit stop-everything command, so sweeping them here gives a
+    way out of the "another sandboxed OpenCode is already running" error after a
+    crash (the session's window is gone, so the usual advice cannot apply)."""
+    found = 0
+
+    for backend in CONTAINER_BACKENDS.values():
+        tool = shutil.which(backend["exe"])
+
+        if not tool:
+            continue
+
+        for name in (sc_data.SANDBOX_CONTAINER, sc_data.SANDBOX_RELAY):
+            rc, ids = sc_util.run_native(tool, ["ps", "-aq", "--filter", "name=^%s$" % name], timeout=60)
+
+            if rc == 0 and ids:
+                rc_rm, _ = sc_util.run_native(tool, ["rm", "-f", name], timeout=60)
+
+                if rc_rm == 0:
+                    found += 1
+                    sc_console.write_ok("stopped the leftover %s sandbox container (%s)"
+                                        % (backend["label"], name))
+
+    return found
+def cleanup_stale_scratch():
+    """Remove key-bearing scratch files left behind by a hard-killed session. The WSL
+    extras files carry the API key and the sandbox config and are deleted only in the
+    launcher's finally block; a taskkilled run orphans them on disk until the next
+    startup sweep."""
+    for name in ("extras.txt", "strata-extras.txt"):
+        path = os.path.join(sc_paths.WSL_DIR, name)
+        try:
+            if os.path.isfile(path) and not sc_console._is_symlink_or_reparse(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
 def stop_strata_wsl(on_port=0):
     if not sc_paths.IS_WINDOWS:
         return 0
@@ -303,11 +343,25 @@ def clear_offline_proxy_sinkhole(saved):
             os.environ[key] = value
 CONTAINER_BACKENDS = {
     "docker": {"exe": "docker", "label": "Docker", "host_gateway": not sc_paths.IS_WINDOWS,
+               "noun": "Docker Desktop",
                "hint": "Start Docker Desktop (it is installed by an administrator) and run the script again"},
     "podman": {"exe": "podman", "label": "Podman", "host_gateway": True,
+               "noun": "the Podman machine",
                "hint": "start Podman first: on Windows run 'podman machine start'; "
                        "on Linux start the podman service"},
 }
+def offline_proxy_pairs(no_proxy):
+    """the dead-proxy environment every sandboxed OpenCode session inherits, as
+    (name, value) pairs. One definition for every backend: adding a proxy variable
+    here applies to docker, podman and WSL at once - a variable a container honors
+    but the sinkhole forgets to set would be a security regression."""
+    return [("HTTP_PROXY", OFFLINE_PROXY_URL), ("HTTPS_PROXY", OFFLINE_PROXY_URL),
+            ("ALL_PROXY", OFFLINE_PROXY_URL),
+            ("http_proxy", OFFLINE_PROXY_URL), ("https_proxy", OFFLINE_PROXY_URL),
+            ("all_proxy", OFFLINE_PROXY_URL),
+            ("NO_PROXY", no_proxy), ("no_proxy", no_proxy)]
+
+
 def container_ready(backend):
     tool = shutil.which(backend["exe"])
 
@@ -316,7 +370,9 @@ def container_ready(backend):
 
     try:
         proc = subprocess.run([tool, "info", "--format", "{{.ServerVersion}}"],
-                              capture_output=True, text=True, errors="replace")
+                              capture_output=True, text=True, errors="replace", timeout=30)
+    except subprocess.TimeoutExpired:
+        return None, "the %s service did not answer within 30 seconds" % backend["exe"]
     except Exception as exc:
         return None, str(exc)
 
@@ -326,7 +382,7 @@ def container_ready(backend):
 
     try:
         os_proc = subprocess.run([tool, "info", "--format", "{{.OSType}}"],
-                                 capture_output=True, text=True, errors="replace")
+                                 capture_output=True, text=True, errors="replace", timeout=30)
     except Exception:
         os_proc = None
 
@@ -398,8 +454,11 @@ def sandbox_host_bind_args(backend, tool):
 
     return ["--host", "0.0.0.0"]
 def sandbox_network_is_internal(tool):
-    proc = subprocess.run([tool, "network", "inspect", sc_data.SANDBOX_NETWORK],
-                          capture_output=True, text=True, errors="replace")
+    try:
+        proc = subprocess.run([tool, "network", "inspect", sc_data.SANDBOX_NETWORK],
+                              capture_output=True, text=True, errors="replace", timeout=30)
+    except Exception:
+        return False
 
     if proc.returncode:
         return False
@@ -603,12 +662,12 @@ def ensure_sandbox_image(backend, tool, avx2):
     sc_console.write_info("building the sandbox image %s "
                "(the first build downloads the debian base and the toolchain, so it can take a few minutes)" % tag)
     proc = subprocess.run([tool, "build", "-t", tag, build],
-                          capture_output=True, text=True, errors="replace")
+                          capture_output=True, text=True, errors="replace", timeout=3600)
 
     if proc.returncode:
         tail = ((proc.stderr or "") + (proc.stdout or "")).strip().splitlines()[-4:]
         sc_console.fail("the sandbox image build failed (%s)." % " | ".join(tail),
-             "Check that %s is running and try again." % backend["hint"].split(";")[0].lower())
+             "Check that %s is running and try again." % backend.get("noun", backend["label"]))
 
     prune_old_sandbox_images(tool, tag)
 
@@ -678,7 +737,8 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
 
     if running:
         sc_console.fail("another sandboxed OpenCode is already running in container '%s'." % sc_data.SANDBOX_CONTAINER,
-             "Close that session's window first; sandboxed OpenCode instances share one container name.")
+             "Close that session's window first; sandboxed OpenCode instances share one container name. "
+             "If that window no longer exists (the session crashed), remove the leftover container with: scode -Stop")
 
     sc_util.run_native(tool, ["rm", "-f", sc_data.SANDBOX_CONTAINER])
 
@@ -737,15 +797,10 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
         "-w", mount,
         "-e", "OPENCODE_CONFIG_DIR=/tmp/strata-opencode-config",
         "-e", "OPENCODE_CONFIG_CONTENT=" + sandbox_json,
-        "-e", "HTTP_PROXY=" + OFFLINE_PROXY_URL,
-        "-e", "HTTPS_PROXY=" + OFFLINE_PROXY_URL,
-        "-e", "ALL_PROXY=" + OFFLINE_PROXY_URL,
-        "-e", "http_proxy=" + OFFLINE_PROXY_URL,
-        "-e", "https_proxy=" + OFFLINE_PROXY_URL,
-        "-e", "all_proxy=" + OFFLINE_PROXY_URL,
-        "-e", "NO_PROXY=" + no_proxy,
-        "-e", "no_proxy=" + no_proxy,
     ]
+
+    for name, value in offline_proxy_pairs(no_proxy):
+        arguments += ["-e", "%s=%s" % (name, value)]
 
     arguments += host_gateway_arguments(backend)
 
@@ -786,7 +841,11 @@ def wsl_wslpath_quoted(win_path):
     return wsl_sh_escape(wsl_wslpath(win_path))
 def wsl_admin_lines(wsl, args_list):
     """wsl.exe management output (-l, --status) is UTF-16LE unless WSL_UTF8=1 is set; command output inside a distro is UTF-8."""
-    proc = subprocess.run([wsl] + list(args_list), capture_output=True, timeout=30)
+    try:
+        proc = subprocess.run([wsl] + list(args_list), capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        # a wedged wsl.exe must not freeze the run; callers treat rc != 0 as "not usable"
+        return 124, []
     raw = proc.stdout or b""
 
     if raw.startswith(b"\xff\xfe") or b"\x00" in raw:
@@ -796,13 +855,21 @@ def wsl_admin_lines(wsl, args_list):
 
     lines = [line.replace("\ufeff", "").strip() for line in text.splitlines()]
     return proc.returncode, [line for line in lines if line]
-def wsl_run_script(wsl, distro, script, tag, as_root=True):
+# wsl.exe can hang (a known failure mode of the platform); every call below is bounded.
+# wsl_run_script carries long installs (apt, debootstrap), so it gets a generous cap.
+WSL_SCRIPT_TIMEOUT = 1800
+def wsl_run_script(wsl, distro, script, tag, as_root=True, timeout=WSL_SCRIPT_TIMEOUT):
     safe_tag = re.sub(r"[^A-Za-z0-9._-]", "_", str(tag or "script")).strip("._-") or "script"
     path = os.path.join(sc_paths.WSL_DIR, "%s.sh" % safe_tag)
     sc_util.write_text_file(path, script)
     command = [wsl, "-d", distro] + (["-u", "root"] if as_root else []) + \
               ["--", "bash", "-c", "tr -d '\\r' < '%s' | bash -s" % wsl_wslpath_quoted(path)]
-    return subprocess.run(command, capture_output=True, text=True, errors="replace")
+    try:
+        return subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            command, 124, "",
+            "the WSL script '%s' did not finish within %d seconds" % (tag, timeout))
 def wsl_tail(proc):
     return " | ".join((((proc.stderr or "") + (proc.stdout or "")).strip().splitlines() or [""])[-3:])
 def wsl_ready():
@@ -856,8 +923,12 @@ def wsl_ready():
         return None, ("%s runs WSL 1; the sandbox needs WSL 2 (convert with: wsl --set-version \"%s\" 2)"
                       % (distro, distro))
 
-    proc = subprocess.run([wsl, "-d", distro, "--", "ps", "-p", "1", "-o", "comm="],
-                          capture_output=True, text=True, errors="replace")
+    try:
+        proc = subprocess.run([wsl, "-d", distro, "--", "ps", "-p", "1", "-o", "comm="],
+                              capture_output=True, text=True, errors="replace", timeout=30)
+    except subprocess.TimeoutExpired:
+        return None, ("the WSL distro '%s' did not answer within 30 seconds; "
+                      "try: wsl --shutdown, then run the script again" % distro)
 
     if (proc.stdout or "").strip() != "systemd":
         return None, ("%s does not run systemd as init; the sandbox needs it (add systemd=true to "
@@ -980,12 +1051,18 @@ def wsl_push_runtime_files(wsl, distro):
     if proc.returncode:
         sc_console.fail("the WSL sandbox runtime files could not be prepared (%s)." % (wsl_tail(proc) or "unknown error"))
 def wsl_stop_relay(wsl, distro):
-    subprocess.run([wsl, "-d", distro, "-u", "root", "--", "systemctl", "stop", sc_data.WSL_RELAY_UNIT],
-                   capture_output=True, text=True, errors="replace")
+    try:
+        subprocess.run([wsl, "-d", distro, "-u", "root", "--", "systemctl", "stop", sc_data.WSL_RELAY_UNIT],
+                       capture_output=True, text=True, errors="replace", timeout=30)
+    except Exception:
+        pass
 def wsl_relay_active(wsl, distro):
-    proc = subprocess.run([wsl, "-d", distro, "-u", "root", "--",
-                           "systemctl", "is-active", sc_data.WSL_RELAY_UNIT],
-                          capture_output=True, text=True, errors="replace")
+    try:
+        proc = subprocess.run([wsl, "-d", distro, "-u", "root", "--",
+                               "systemctl", "is-active", sc_data.WSL_RELAY_UNIT],
+                              capture_output=True, text=True, errors="replace", timeout=30)
+    except Exception:
+        return False
     return (proc.stdout or "").strip() == "active"
 def wsl_start_relay(wsl, distro, port):
     valid_port = sc_server._valid_port(port)
@@ -995,7 +1072,7 @@ def wsl_start_relay(wsl, distro, port):
     proc = subprocess.run([wsl, "-d", distro, "-u", "root", "--",
                            "systemd-run", "--collect", "--unit", sc_data.WSL_RELAY_UNIT,
                            "python3", "%s/strata-wsl-relay.py" % sc_data.WSL_SCRIPT_DIR, sc_data.WSL_RELAY_DIR, str(valid_port)],
-                          capture_output=True, text=True, errors="replace")
+                          capture_output=True, text=True, errors="replace", timeout=60)
 
     if proc.returncode:
         sc_console.fail("the WSL model relay could not be started (%s)." % (wsl_tail(proc) or "unknown error"),
@@ -1014,7 +1091,10 @@ def wsl_nspawn_base(wsl, distro):
     return [wsl, "-d", distro, "-u", "root", "--", "bash", sc_data.WSL_NSPAWN_SCRIPT]
 def wsl_models_reachable(wsl, distro, port, api_key=None):
     probe = wsl_nspawn_base(wsl, distro) + [sc_data.WSL_PROBE_PATH, str(port)] + ([api_key] if api_key else [])
-    proc = subprocess.run(probe, capture_output=True, text=True, errors="replace")
+    try:
+        proc = subprocess.run(probe, capture_output=True, text=True, errors="replace", timeout=120)
+    except subprocess.TimeoutExpired:
+        return False
     return proc.returncode == 0
 def wsl_write_extras(wsl, distro, extras):
     path = os.path.join(sc_paths.WSL_DIR, "extras.txt")
@@ -1049,7 +1129,8 @@ def run_opencode_wsl(handle, port, open_code_json):
 
     if wsl_relay_active(wsl, distro):
         sc_console.fail("another sandboxed OpenCode is already running through the WSL relay.",
-             "Close that session's window first; WSL-sandboxed OpenCode instances share one relay.")
+             "Close that session's window first; WSL-sandboxed OpenCode instances share one relay. "
+             "If that window no longer exists (the session crashed), stop the leftover relay with: scode -Stop")
 
     wsl_push_runtime_files(wsl, distro)
     wsl_start_relay(wsl, distro, port)
@@ -1069,12 +1150,10 @@ def run_opencode_wsl(handle, port, open_code_json):
                   "--bind=%s:/home/sandbox" % sc_data.WSL_HOME]
 
         for name, value in (("OPENCODE_CONFIG_DIR", "/tmp/strata-opencode-config"),
-                            ("OPENCODE_CONFIG_CONTENT", sandbox_json),
-                            ("HTTP_PROXY", OFFLINE_PROXY_URL), ("HTTPS_PROXY", OFFLINE_PROXY_URL),
-                            ("ALL_PROXY", OFFLINE_PROXY_URL),
-                            ("http_proxy", OFFLINE_PROXY_URL), ("https_proxy", OFFLINE_PROXY_URL),
-                            ("all_proxy", OFFLINE_PROXY_URL),
-                            ("NO_PROXY", no_proxy), ("no_proxy", no_proxy)):
+                            ("OPENCODE_CONFIG_CONTENT", sandbox_json)):
+            extras.append("--setenv=%s=%s" % (name, value))
+
+        for name, value in offline_proxy_pairs(no_proxy):
             extras.append("--setenv=%s=%s" % (name, value))
 
         wsl_write_extras(wsl, distro, extras)
@@ -1124,12 +1203,12 @@ def ensure_strata_sandbox_image(backend, tool, strata_version):
     sc_console.write_info("building the Strata sandbox image %s "
                "(the first build downloads the debian base and Python runtime packages)" % tag)
     proc = subprocess.run([tool, "build", "-t", tag, build],
-                          capture_output=True, text=True, errors="replace")
+                          capture_output=True, text=True, errors="replace", timeout=3600)
 
     if proc.returncode:
         tail = ((proc.stderr or "") + (proc.stdout or "")).strip().splitlines()[-4:]
         sc_console.fail("the Strata sandbox image build failed (%s)." % " | ".join(tail),
-             "Check that %s is running and try again." % backend["hint"].split(";")[0].lower())
+             "Check that %s is running and try again." % backend.get("noun", backend["label"]))
 
     prune_old_strata_sandbox_images(tool, tag)
     return tag

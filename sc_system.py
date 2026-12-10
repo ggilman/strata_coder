@@ -491,7 +491,7 @@ def get_system_spec():
         or shutil.which("nvidia-smi")
 
     if sc_paths.IS_WINDOWS and not smi_path:
-        candidate = os.path.join(os.environ.get("SystemRoot", r"C:\\Windows"), "System32", "nvidia-smi.exe")
+        candidate = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "nvidia-smi.exe")
         if os.path.isfile(candidate):
             smi_path = candidate
 
@@ -499,7 +499,7 @@ def get_system_spec():
         rc, rows = sc_util.run_native(smi_path, [
             "--query-gpu=index,name,memory.total,driver_version,compute_cap",
             "--format=csv,noheader,nounits",
-        ])
+        ], timeout=30)
 
         gpus = []
         for row in (rows or []):
@@ -532,12 +532,12 @@ def get_system_spec():
         if sc_paths.IS_WINDOWS:
             _rc, names = sc_util.run_native("powershell.exe", [
                 "-NoProfile", "-NonInteractive", "-Command",
-                "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }"])
+                "Get-CimInstance Win32_VideoController | ForEach-Object { $_.Name }"], timeout=30)
             spec["other_gpus"] = [n.strip() for n in (names or []) if isinstance(n, str) and n.strip()]
         else:
             lspci = shutil.which("lspci")
             if lspci:
-                _rc, lines = sc_util.run_native(lspci, [])
+                _rc, lines = sc_util.run_native(lspci, [], timeout=30)
                 for line in (lines or []):
                     if isinstance(line, str) and (" VGA" in line or " 3D" in line or " Display" in line):
                         spec["other_gpus"].append(line.split(": ", 1)[-1].strip())

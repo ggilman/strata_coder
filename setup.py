@@ -608,6 +608,29 @@ def _spawn_cli_in_terminal(sc, command, env=None):
     subprocess.Popen(command, **options)
 
 
+def _spawn_cli_or_report(sc, command, what, env=None):
+    """Spawn the CLI child and, if that fails, say so visibly. The detached GUI
+    child has no console (its stdout/stderr go to devnull), so a failed spawn -
+    an unusable CREATE_NEW_CONSOLE in some RDP/service sessions, for example -
+    would otherwise look like the OK button doing nothing at all."""
+    try:
+        _spawn_cli_in_terminal(sc, command, env=env)
+    except Exception as exc:
+        try:
+            import tkinter as tk
+            from tkinter import messagebox
+            err_root = tk.Tk()
+            err_root.withdraw()
+            messagebox.showerror(
+                "strata-coder",
+                "could not open the %s window (%s).\n\n"
+                "Run it from a terminal instead: python strata-coder.py" % (what, exc))
+            err_root.destroy()
+        except Exception:
+            pass
+        raise SystemExit(1)
+
+
 def _coerce_bool(val, default=True):
     if val is None:
         return default
@@ -1028,7 +1051,7 @@ def run_setup_gui(sc, overrides=None):
         shell = sc.get_calling_shell() if shell_var.get() == "auto" else shell_var.get()
 
         try:
-            sc.install_scode_alias(shell)
+            alias_ok, alias_reason = sc.install_scode_alias(shell)
         except (SystemExit, Exception) as exc:
             detail = str(exc).strip()
             msg = "could not add the scode shortcut"
@@ -1037,6 +1060,15 @@ def run_setup_gui(sc, overrides=None):
                 msg += " (%s)" % detail
 
             alias_status.configure(foreground="red", text=msg)
+            return
+
+        if not alias_ok:
+            # install_scode_alias signals skips by returning a reason, not raising;
+            # reporting success anyway would tell the user the shortcut exists when
+            # nothing was written
+            alias_status.configure(
+                foreground="red",
+                text="the scode shortcut was not added: %s" % (alias_reason or "unknown reason"))
             return
 
         alias_status.configure(
@@ -1211,7 +1243,10 @@ def run_setup_gui(sc, overrides=None):
             "context": context,
             "kv": kv,
             "port": int(port_text),
-            "isolation": isolation_var.get() if start_oc else "none",
+            # with Start OpenCode off the isolation choice is ignored at run time,
+            # so the remembered choice is persisted instead of "none" - re-enabling
+            # OpenCode later must not silently drop the Docker/WSL selection
+            "isolation": isolation_var.get() if start_oc else last_opencode_isolation[0],
             "strataIsolation": strata_isolation_var.get(),
             "startOpencode": start_oc,
         }
@@ -1224,7 +1259,14 @@ def run_setup_gui(sc, overrides=None):
         root.destroy()
 
     variant_list.bind("<Double-Button-1>", lambda _event: on_ok())
-    root.bind("<Return>", lambda _event: on_ok())
+    def _return_submits(_event):
+        # a root-level Return binding fires for any focused widget that does not
+        # consume the key (a focused Browse button, a combobox); only a text
+        # field pressing Enter should submit the form
+        if isinstance(root.focus_get(), tk.Entry):
+            on_ok()
+
+    root.bind("<Return>", _return_submits)
     root.bind("<Escape>", lambda _event: root.destroy())
 
     buttons = ttk.Frame(body)
@@ -1272,7 +1314,7 @@ def apply_setup(sc, result):
     elif isinstance(raw_tune, str) and raw_tune.strip().lower() in ("thorough", "quick"):
         command += ["-Tune", raw_tune.strip().lower()]
 
-    _spawn_cli_in_terminal(sc, command)
+    _spawn_cli_or_report(sc, command, "installer")
 
 
 def run_make_offline_gui(sc, prefill=None):
@@ -1446,7 +1488,14 @@ def run_make_offline_gui(sc, prefill=None):
 
         root.destroy()
 
-    root.bind("<Return>", lambda _event: on_ok())
+    def _return_submits(_event):
+        # a root-level Return binding fires for any focused widget that does not
+        # consume the key (a focused Browse button, a combobox); only a text
+        # field pressing Enter should submit the form
+        if isinstance(root.focus_get(), tk.Entry):
+            on_ok()
+
+    root.bind("<Return>", _return_submits)
     root.bind("<Escape>", lambda _event: root.destroy())
 
     buttons = ttk.Frame(body)
@@ -1475,7 +1524,7 @@ def apply_make_offline(sc, result):
         "models": result.get("models") or {},
     })
 
-    _spawn_cli_in_terminal(sc, command, env=env)
+    _spawn_cli_or_report(sc, command, "bundle build", env=env)
 
 
 def _parse_json_env(raw):

@@ -36,10 +36,14 @@ The Strata server speaks plain HTTP, so every `/v1` endpoint can require a Beare
 | The key is attached as `Authorization: Bearer` to the status panel and every readiness probe | `sc_server.api_key_headers`, `status.py` |
 | The key is **never written to the run logs**; the incident bundle redacts both the raw key and `STRATA_API_KEY=<hex>` occurrences | `write_incident_bundle` |
 
-**Honest limitation:** the key is handed to the server through its process environment, which
-other accounts on a shared machine can see in process listings. The sandbox isolation modes
+**Honest limitation:** the key reaches the server process in a form other local accounts on a
+shared machine can read: the locally started server receives it as `--api-key` on its command
+line (visible in process listings and `Win32_Process`), and the container backends receive it
+through `-e` / `--setenv` (visible in `docker inspect`). The sandbox isolation modes
 (§3) are the answer for that threat; on a single-user machine the loopback-only binding
-(§4) already removes the remote attack surface.
+(§4) already removes the remote attack surface. Per-run scratch files that carry the key
+(the WSL extras files) are removed on clean exit; stale ones from a hard-killed run are swept
+at startup (`sc_sandbox.cleanup_stale_scratch`).
 
 ## 2. Supply chain: downloads, updates, and model files
 

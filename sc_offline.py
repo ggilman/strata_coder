@@ -31,7 +31,10 @@ def _is_safe_single_name(value):
 def _sanitize_log_text(text):
     if not isinstance(text, str):
         text = str(text or "")
-    return "".join(ch if (ch == " " or (33 <= ord(ch) <= 126)) else " " for ch in text).strip()
+    # the shared control-character filter first, then the printable-ASCII mapping
+    # this log format requires
+    cleaned = sc_console.sanitize_text(text)
+    return "".join(ch if (ch == " " or (33 <= ord(ch) <= 126)) else " " for ch in cleaned).strip()
 
 
 def _same_or_under(path, parent):
@@ -152,6 +155,76 @@ def make_offline_bundle(state):
         selection = ask_offline_selection(state["dest"])
 
     build_offline_bundle(selection)
+def _copy_model_folder(src, target, label):
+    """Copy a model folder into the bundle with per-file progress.
+
+    Unlike shutil.copytree this (a) never deletes a partial result, so an
+    interrupted build resumes instead of losing hours of copying (files already
+    present at the right size are skipped), (b) shows what it is doing - a
+    multi-GB copy is otherwise silent for the whole operation, and (c) tolerates
+    dangling symlinks (HF-cache-style model folders can contain them) instead of
+    failing the entire model."""
+    os.makedirs(target, exist_ok=True)
+
+    files = []
+    total_bytes = 0
+
+    for current, _dirs, names in os.walk(src):
+        for name in names:
+            full = os.path.join(current, name)
+            if not os.path.isfile(full) and not os.path.islink(full):
+                continue
+            files.append(full)
+            try:
+                total_bytes += os.path.getsize(full)
+            except OSError:
+                pass
+
+    done_files = 0
+    done_bytes = 0
+    last_beat = 0.0
+
+    for full in files:
+        rel = os.path.relpath(full, src)
+        dest_file = os.path.join(target, rel)
+        dest_dir = os.path.dirname(dest_file)
+
+        try:
+            if dest_dir and not os.path.isdir(dest_dir):
+                os.makedirs(dest_dir, exist_ok=True)
+
+            if os.path.isfile(dest_file):
+                try:
+                    full_size = os.path.getsize(full)
+                    if os.path.getsize(dest_file) == full_size:
+                        done_files += 1
+                        done_bytes += full_size
+                        continue
+                except OSError:
+                    pass
+
+            shutil.copy2(full, dest_file)
+        except OSError as exc:
+            if os.path.islink(full):
+                sc_console.write_warn("  skipped the symlink %s (its target is not readable)" % rel)
+                done_files += 1
+                continue
+            raise RuntimeError("could not copy %s (%s)" % (rel, exc))
+
+        done_files += 1
+        try:
+            done_bytes += os.path.getsize(dest_file)
+        except OSError:
+            pass
+
+        now = time.time()
+        if now - last_beat >= 0.5:
+            last_beat = now
+            pct = (done_bytes * 100.0 / total_bytes) if total_bytes else 0.0
+            sc_console.write_info("  %s: %d%% copied (%.1f/%.1f GB, %d/%d files)"
+                                  % (label, min(100, int(pct)),
+                                     done_bytes / (1024.0 ** 3), total_bytes / (1024.0 ** 3),
+                                     done_files, len(files)))
 def build_offline_bundle(selection):
     """Stage the checked pieces, write one offline-bundle.zip (everything but the
     models), the loose models folder (kept even when empty), reconstruct.py and
@@ -512,26 +585,27 @@ def build_offline_bundle(selection):
                 sc_console.write_warn("skipping model %s: source folder overlaps with bundle destination" % model_name)
                 continue
 
-            if os.path.exists(target) or os.path.islink(target):
+            if os.path.islink(target) or os.path.isfile(target):
                 sc_console.write_warn("a model folder named %s already exists in the bundle - it will be replaced"
                            % model_name)
-                if os.path.islink(target) or os.path.isfile(target):
-                    try:
-                        os.remove(target)
-                    except OSError:
-                        pass
-                else:
-                    shutil.rmtree(target, ignore_errors=True)
+                try:
+                    os.remove(target)
+                except OSError:
+                    pass
+            elif os.path.isdir(target):
+                sc_console.write_info("an existing bundle copy of %s was found - resuming into it "
+                           "(files already copied at the right size are skipped)" % model_name)
 
             sc_console.write_step("Copying model %s (%.1f GB) into the bundle - this can take a long time"
                        % (model_name, report["size_gb"]))
 
             try:
-                shutil.copytree(src, target)
+                _copy_model_folder(src, target, model_name)
                 copied_models += 1
             except Exception as exc:
-                shutil.rmtree(target, ignore_errors=True)
                 sc_console.write_warn("the model folder copy failed (%s)" % exc)
+                sc_console.write_warn("the partial copy at %s was kept; running -MakeOffline again "
+                           "resumes it instead of starting over" % target)
 
         if not model_reports:
             sc_console.write_info("the models folder in the bundle is empty and kept: drop GGUF files into it by hand "
@@ -609,7 +683,11 @@ def build_offline_bundle(selection):
             with zipfile.ZipFile(tmp_zip_path, "w", zipfile.ZIP_DEFLATED) as handle:
                 for arcname, src in file_entries:
                     if os.path.isfile(src):
-                        handle.write(src, arcname)
+                        # docker save tarballs are already compressed layers;
+                        # re-deflating them burns minutes of CPU for ~0% gain
+                        compress = (zipfile.ZIP_STORED if arcname.lower().endswith(".tar")
+                                    else zipfile.ZIP_DEFLATED)
+                        handle.write(src, arcname, compress_type=compress)
 
                 if strata_install and os.path.isdir(strata_install):
                     arc_root = "strata/" + os.path.basename(strata_install)

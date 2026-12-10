@@ -9,7 +9,7 @@ Modes:
         [-Stop] [-Status] [-Setup] [-Isolation none|local|docker|podman|wsl]
         [-StrataIsolation none|docker|podman|wsl] [-Alias] [-NoAlias] [-NoGui]
         [-AliasShell auto|cmd|powershell|bash|zsh] [-StartOpencode|-NoOpencode]
-        [-MakeOffline [-Dest PATH]] [-Help]
+        [-MakeOffline [-Dest PATH]] [-Tune quick|thorough] [-RotateApiKey] [-Help]
 """
 
 import argparse
@@ -169,6 +169,8 @@ from sc_system import (  # noqa: E402
 from sc_sandbox import (  # noqa: E402
     stop_strata_servers,
     stop_strata_containers,
+    cleanup_sandbox_containers,
+    cleanup_stale_scratch,
     stop_strata_wsl,
     isolated_strata_ports,
     without_sinkhole_proxy,
@@ -356,7 +358,7 @@ import sc_console  # noqa: E402  (its helpers are re-exported below for setup.py
 from sc_console import (  # noqa: E402
     COLOR_ON, RESET, CYAN, GREEN, GRAY, YELLOW, RED, DARKGRAY, BOLD,
     GRADE_COLORS,
-    _enable_virt_terminal, _console_safe, _clean_server_text, _emit,
+    _enable_virt_terminal, _console_safe, _clean_server_text, sanitize_text, _emit,
     write_step, write_ok, write_info, write_skip, write_warn, fail,
     close_session_resources, lock_file, lock_file_blocking, unlock_file,
     mouse_off_sequences, reset_terminal_mouse,
@@ -1100,14 +1102,31 @@ def check_model_integrity(variant, data_dir):
     shards = _model_shard_paths(variant, data_dir)
 
     if not shards:
+        # every file of this model is gone: drop their fingerprints (only those whose
+        # paths no longer exist) so a fresh download re-baselines from a clean slate
+        # instead of failing a hash comparison against the old files
+        gone = [key for key in recorded if not os.path.exists(key)]
+        if gone:
+            for key in gone:
+                recorded.pop(key, None)
+            try:
+                os.makedirs(APP_DIR, exist_ok=True)
+                write_text_file(MODEL_INTEGRITY_PATH, json.dumps({"files": recorded}, indent=2))
+            except OSError:
+                pass
         return
 
     current = {os.path.abspath(path): path for path in shards}
     had_entries = bool(recorded)
     pruned = False
 
-    # drop fingerprints of files that are no longer on disk (model swapped or deleted)
+    # drop fingerprints only of files that are gone from disk. Records of files that
+    # still exist but are not part of the current model (another model's shards) are
+    # kept: pruning them would re-baseline them without comparison, accepting files
+    # altered while their model was inactive the next time that model is selected.
     for stale in [key for key in recorded if key not in current]:
+        if os.path.exists(stale):
+            continue
         recorded.pop(stale, None)
         pruned = True
 
@@ -1132,7 +1151,20 @@ def check_model_integrity(variant, data_dir):
 
     changed = False
 
-    for key, path, entry in to_hash:
+    if to_hash:
+        write_info("fingerprinting %d model file%s with sha256%s"
+                   % (len(to_hash), "" if len(to_hash) == 1 else "s",
+                      " (first run only; large models can take several minutes)" if not had_entries
+                      else " (changed files are re-checked)"))
+
+    last_beat = 0.0
+
+    for count, (key, path, entry) in enumerate(to_hash, 1):
+        now = time.time()
+        if now - last_beat >= 5:
+            last_beat = now
+            write_info("  hashed %d of %d files" % (count - 1, len(to_hash)))
+
         try:
             digest = sha256_of(path)
         except OSError as exc:
@@ -1279,6 +1311,11 @@ def main():
         fail("the WSL Strata isolation needs Windows; it runs the container inside Windows Subsystem for Linux.",
              "For the same wall on this system use docker or podman: scode -Setup -StrataIsolation docker")
 
+    # True only when this run started the Strata server itself: an adopted server
+    # (already running when scode launched) belongs to whoever started it and must
+    # survive this run's exit; a self-started one must not leak when the run ends.
+    server_started_by_this_run = False
+
     try:
         if args.help:
             show_help()
@@ -1309,7 +1346,9 @@ def main():
                 fail("the '%s' alias target is only available on Windows." % shell,
                      "Use bash or zsh on this system.")
 
-            install_scode_alias(shell)
+            alias_ok, alias_reason = install_scode_alias(shell)
+            if not alias_ok:
+                fail("could not add the scode shortcut (%s)" % alias_reason)
             sys.exit(0)
 
         if args.stop:
@@ -1328,10 +1367,17 @@ def main():
                 stop_distro = ""
 
             if stop_wsl:
-                subprocess.run([stop_wsl] + (["-d", stop_distro] if stop_distro else []) +
-                               ["-u", "root", "--", "systemctl", "stop",
-                                WSL_RELAY_UNIT, WSL_STRATA_RELAY_UNIT, WSL_STRATA_UNIT],
-                               capture_output=True, text=True, errors="replace")
+                try:
+                    subprocess.run([stop_wsl] + (["-d", stop_distro] if stop_distro else []) +
+                                   ["-u", "root", "--", "systemctl", "stop",
+                                    WSL_RELAY_UNIT, WSL_STRATA_RELAY_UNIT, WSL_STRATA_UNIT],
+                                   capture_output=True, text=True, errors="replace", timeout=60)
+                except Exception:
+                    pass
+
+            # a sandboxed OpenCode container or relay orphaned by a crashed session
+            # would otherwise block every later sandboxed run with no way out
+            cleanup_sandbox_containers()
 
             sys.exit(0)
 
@@ -1682,7 +1728,7 @@ def main():
         open_code_version = None
 
         if not opencode_off and os.path.isfile(OPENCODE_EXE):
-            rc, version_output = run_native(OPENCODE_EXE, ["--version"])
+            rc, version_output = run_native(OPENCODE_EXE, ["--version"], timeout=30)
 
             if rc == 0:
                 open_code_present = True
@@ -1939,6 +1985,9 @@ def main():
 
         os.makedirs(APP_DIR, exist_ok=True)
 
+        # key-bearing scratch files from a hard-killed session must not persist
+        cleanup_stale_scratch()
+
         # --------------------------------------------------------------------------------------------
         # Strata installation
         # --------------------------------------------------------------------------------------------
@@ -1955,10 +2004,12 @@ def main():
             write_ok("Strata %s unpacked in %s" % (strata_target, new_root))
 
             if is_update:
+                stopped_server_for_update = False
                 if server_running:
                     write_info("stopping the running server so the updated version can take over")
                     stop_strata_servers(port)
                     server_running = False
+                    stopped_server_for_update = True
 
                 # a runner version update re-baselines the same way a fresh install
                 # does, so it only needs the quick pass
@@ -1973,7 +2024,10 @@ def main():
 
                     fail("Strata %s setup did not finish successfully (exit code %d)."
                          % (strata_target, exit_code),
-                         "The previous version remains installed. Run without -Update to use it.")
+                         "The previous version remains installed. Run without -Update to use it."
+                         + (" The server that was running was stopped by the update; "
+                            "run scode to start the previous version again."
+                            if stopped_server_for_update else ""))
 
                 strata_root = new_root
                 model_ready = True
@@ -2035,10 +2089,11 @@ def main():
                 write_step("Setting up %s" % variant["title"])
 
             if not reconfigure:
-                download_estimate = SETUP_MINUTES if gguf_dir \
-                    else round(variant["download_gb"] + SETUP_MINUTES)
-
-                write_info("this may download about %d GB and can take a long time" % download_estimate)
+                if gguf_dir:
+                    write_info("reusing the GGUF files already on disk in %s; no model download" % gguf_dir)
+                else:
+                    write_info("this may download about %d GB and can take a long time"
+                               % round(variant["download_gb"]))
                 write_info("If interrupted, run the script again; supported downloads resume.")
 
             if not model_ready and strata_root and test_strata_engine_missing(strata_root, tag):
@@ -2440,6 +2495,8 @@ def main():
         server_log = os.path.join(LOG_DIR, "server.log")
 
         if not server_running:
+            server_started_by_this_run = True
+
             write_step("Starting the Strata server" + (
                 " in the %s sandbox" % strata_sandbox_backend["label"] if strata_sandbox_backend
                 else (" in the WSL sandbox" if strata_wsl_handle else "")
@@ -2781,7 +2838,7 @@ def main():
         try:
             debug_proc = subprocess.run(
                 [OPENCODE_EXE, "--standalone", "debug", "config"],
-                capture_output=True, text=True, errors="replace", cwd=PROJECT_DIR)
+                capture_output=True, text=True, errors="replace", cwd=PROJECT_DIR, timeout=60)
             debug_text = (debug_proc.stdout or "") + (debug_proc.stderr or "")
             write_text_file(debug_config_path, debug_text)
 
@@ -2825,15 +2882,27 @@ def main():
             os.environ.pop("OPENCODE_CONFIG", None)
             clear_offline_proxy_sinkhole(offline_proxy_saved)
 
-        write_step("Stopping the Strata server")
+        if server_started_by_this_run:
+            write_step("Stopping the Strata server")
 
-        if stop_strata_servers(port) == 0:
-            write_skip("no Strata server process was found")
+            if stop_strata_servers(port) == 0:
+                write_skip("no Strata server process was found")
+        else:
+            write_skip("the Strata server was already running before this run; leaving it running "
+                       "(stop it with: scode -Stop)")
     except SystemExit:
         close_session_resources()
         raise
     except KeyboardInterrupt:
         close_session_resources()
+        # a server this run started must not survive the interrupt: it would keep
+        # holding its RAM/VRAM with nothing attached to it
+        if server_started_by_this_run:
+            try:
+                write_step("Stopping the Strata server")
+                stop_strata_servers(port)
+            except Exception:
+                write_warn("the Strata server could not be stopped; run: scode -Stop")
         fail("interrupted by user")
     except Exception as exc:
         line = ""
@@ -2842,6 +2911,11 @@ def main():
             line = " (line %d)" % tb.tb_lineno
             tb = tb.tb_next
         reason = "unexpected error: %s%s" % (exc, line)
+        if server_started_by_this_run:
+            try:
+                stop_strata_servers(port)
+            except Exception:
+                pass
         bundle = write_incident_bundle(reason)
         hint = "Run the script again. If the issue repeats, inspect the run log."
         if bundle:

@@ -11,6 +11,7 @@ import re
 import shlex
 import subprocess
 import sys
+import time
 import sc_console
 import sc_data
 import sc_paths
@@ -186,8 +187,10 @@ def _bash_block():
     return "\n".join(lines)
 def _ps_quote(value):
     text = str(value)
-    for quote_char in ("'", "\u2018", "\u2019", "\u201a", "\u201b"):
-        text = text.replace(quote_char, quote_char + quote_char)
+    # only the ASCII quote delimits a PowerShell single-quoted string; doubling
+    # curly quotes would insert extra characters and corrupt any path containing
+    # one (e.g. a OneDrive folder named "Projects’24")
+    text = text.replace("'", "''")
     return "'" + text + "'"
 def _strip_legacy_block(path, begin, end):
     if sc_console._is_symlink_or_reparse(path) or not os.path.isfile(path):
@@ -208,22 +211,25 @@ def _strip_legacy_block(path, begin, end):
         except OSError:
             pass
 def install_scode_alias(shell):
+    """Add the scode alias to the shell's profile; returns (ok, reason). reason is
+    "" on success and explains a skipped install otherwise, so GUI callers (whose
+    console output goes nowhere) can show the user what happened."""
     shell = (shell or "").strip().lower()
     if shell not in ("bash", "zsh", "powershell", "cmd"):
-        sc_console.fail("unknown alias target '%s'" % shell, "Valid targets: cmd, powershell, bash, zsh.")
+        return False, "unknown alias target '%s' (valid: cmd, powershell, bash, zsh)" % shell
 
     sc_console.write_info("adding the scode shortcut to " + shell)
 
     if _has_control_chars(sys.executable) or _has_control_chars(sc_paths.SCRIPT_PATH):
         sc_console.write_warn("the scode shortcut for %s was skipped: the Python or script path contains "
                    "control characters" % shell)
-        return
+        return False, "the Python or script path contains control characters"
 
     if shell in ("bash", "zsh"):
         home = os.environ.get("HOME") or os.path.expanduser("~")
         if _has_control_chars(home):
             sc_console.write_warn("the scode shortcut for %s was skipped: HOME contains control characters" % shell)
-            return
+            return False, "HOME contains control characters"
 
         if shell == "bash":
             profile_file = os.path.join(home, ".bash_profile" if sc_paths.IS_WINDOWS else ".bashrc")
@@ -234,8 +240,10 @@ def install_scode_alias(shell):
         end = "# END strata-coder scode"
 
         _strip_legacy_block(profile_file, "# BEGIN strata-coder s2code", "# END strata-coder s2code")
-        sc_util.update_profile_block(profile_file, begin, end, _bash_block(), r"^[ \t]*alias (scode|s2code)=.*\r?\n?")
+        if not sc_util.update_profile_block(profile_file, begin, end, _bash_block(), r"^[ \t]*alias (scode|s2code)=.*\r?\n?"):
+            return False, "the profile file %s could not be written" % profile_file
         sc_console.write_ok("updated the scode function in " + profile_file)
+        return True, ""
     elif shell == "powershell":
         try:
             proc = subprocess.run(
@@ -250,7 +258,7 @@ def install_scode_alias(shell):
             profile_file = ""
 
         if not profile_file or _has_control_chars(profile_file) or not os.path.isabs(profile_file):
-            sc_console.fail("could not locate the PowerShell profile to add scode.")
+            return False, "could not locate the PowerShell profile to add scode"
 
         begin = "# >>> strata-coder scode >>>"
         end = "# <<< strata-coder scode <<<"
@@ -261,8 +269,10 @@ def install_scode_alias(shell):
         ])
 
         _strip_legacy_block(profile_file, "# >>> strata-coder s2code >>>", "# <<< strata-coder s2code <<<")
-        sc_util.update_profile_block(profile_file, begin, end, block)
+        if not sc_util.update_profile_block(profile_file, begin, end, block):
+            return False, "the PowerShell profile %s could not be written" % profile_file
         sc_console.write_ok("updated the scode function in " + profile_file)
+        return True, ""
     elif shell == "cmd":
         user_profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
         macro_dir = os.path.join(user_profile, "bin")
@@ -272,12 +282,12 @@ def install_scode_alias(shell):
         if any('"' in p for p in cmd_paths):
             sc_console.write_warn("the scode shortcut for cmd was skipped: a path contains a \" character, "
                        "which DOSKEY macros cannot hold")
-            return
+            return False, "a path contains a quote character, which DOSKEY macros cannot hold"
 
         if any(_has_control_chars(p) or any(ch in p for ch in "&|<>^%!$") for p in cmd_paths):
             sc_console.write_warn("the scode shortcut for cmd was skipped: a path contains special CMD or "
                        "DOSKEY characters (& | < > ^ % ! $)")
-            return
+            return False, "a path contains special CMD or DOSKEY characters"
 
         enc = _oem_encoding()
         try:
@@ -286,12 +296,12 @@ def install_scode_alias(shell):
         except UnicodeEncodeError:
             sc_console.write_warn("the scode shortcut for cmd was skipped: a path contains characters outside "
                        "the console OEM code page (%s)" % enc)
-            return
+            return False, "a path contains characters outside the console code page (%s)" % enc
 
         os.makedirs(macro_dir, exist_ok=True)
         if sc_console._is_symlink_or_reparse(macro_dir) or sc_console._is_symlink_or_reparse(macro_file):
             sc_console.write_warn("the scode shortcut for cmd was skipped: %s is a symlink or reparse point" % macro_file)
-            return
+            return False, "%s is a symlink or reparse point" % macro_file
 
         lines = []
         if os.path.isfile(macro_file):
@@ -306,7 +316,7 @@ def install_scode_alias(shell):
 
         if sc_console._is_symlink_or_reparse(macro_file):
             sc_console.write_warn("the scode shortcut for cmd was skipped: %s is a symlink or reparse point" % macro_file)
-            return
+            return False, "%s is a symlink or reparse point" % macro_file
         with open(macro_file, "w", encoding=enc, newline="") as handle:
             handle.write("\r\n".join(lines) + "\r\n")
         sc_console.write_ok("updated the DOSKEY macro: " + macro_file)
@@ -337,8 +347,10 @@ def install_scode_alias(shell):
         except Exception as exc:
             sc_console.write_warn("the DOSKEY macro was created, but the CMD AutoRun entry could not be "
                        "updated (%s)." % exc)
+            return False, "the CMD AutoRun entry could not be updated (%s)" % exc
 
     sc_console.write_info("open a new shell window to pick up the shortcut")
+    return True, ""
 def _oem_encoding():
     if sc_paths.IS_WINDOWS:
         try:
@@ -625,6 +637,24 @@ def _encodable(text):
         return True
     except (UnicodeEncodeError, LookupError, TypeError, AttributeError):
         return False
+def _wait_for_key_ms(ms):
+    """True when another key arrives within ms milliseconds. Used to buffer a run
+    of digit keypresses into one menu number, so '17' reaches option 17 instead of
+    selecting 7 and then 1."""
+    if sc_paths.IS_WINDOWS:
+        deadline = time.monotonic() + ms / 1000.0
+        while time.monotonic() < deadline:
+            if msvcrt.kbhit():
+                return True
+            time.sleep(0.02)
+        return False
+    try:
+        fd = sys.stdin.fileno()
+        return bool(select.select([fd], [], [], ms / 1000.0)[0])
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def _read_key():
     if sc_paths.IS_WINDOWS:
         try:
@@ -741,6 +771,7 @@ def _interactive_choice(header, ordered, default_index, default_value, legend=No
     result = default_value
     done = False
     drawn = 0
+    pending_key = None
 
     print()
 
@@ -785,10 +816,14 @@ def _interactive_choice(header, ordered, default_index, default_value, legend=No
 
         drawn = block.count("\n")
 
-        try:
-            key = _read_key()
-        except KeyboardInterrupt:
-            key = "esc"
+        if pending_key is not None:
+            key = pending_key
+            pending_key = None
+        else:
+            try:
+                key = _read_key()
+            except KeyboardInterrupt:
+                key = "esc"
 
         if key == "up":
             cursor = (cursor - 1) % len(ordered)
@@ -798,8 +833,20 @@ def _interactive_choice(header, ordered, default_index, default_value, legend=No
             cursor = (cursor - 5) % len(ordered)
         elif key == "pgdn":
             cursor = (cursor + 5) % len(ordered)
-        elif key and key.isascii() and key.isdigit() and 1 <= int(key) <= len(ordered):
-            cursor = int(key) - 1
+        elif key and key.isascii() and key.isdigit():
+            # buffer the run of digit keypresses into one number: with 27 variants
+            # a bare "7" after "1" would otherwise select 7 and then 1
+            digits = key
+            while len(digits) < 4 and _wait_for_key_ms(400):
+                nxt = _read_key()
+                if nxt and nxt.isascii() and nxt.isdigit():
+                    digits += nxt
+                else:
+                    pending_key = nxt
+                    break
+            index = int(digits) - 1
+            if 0 <= index < len(ordered):
+                cursor = index
         elif key == "enter":
             result = ordered[cursor]["value"]
             picked_name = sc_console._clean_server_text(ordered[cursor].get("name") or str(result))
@@ -1064,13 +1111,15 @@ def prompt_setup_params(spec, state):
 
     selected_isolation = default_isolation
 
-    if not selected_start_opencode:
-        selected_isolation = "none"
-    elif state["isolation_specified"]:
+    if state["isolation_specified"]:
         selected_isolation = state["isolation"]
-    else:
+    elif selected_start_opencode:
         selected_isolation = prompt_choice(menu.QUESTIONS["isolation"],
                                            menu.isolation_options(), default_isolation)
+
+    # with Start OpenCode off the isolation choice is ignored at run time, so the
+    # previously saved choice is kept instead of being clobbered with "none" -
+    # re-enabling OpenCode later must not silently drop the Docker/WSL selection
 
     if selected_isolation == "wsl" and not sc_paths.IS_WINDOWS:
         sc_console.fail("the WSL isolation needs Windows; it runs the container inside Windows Subsystem for Linux.",
@@ -1113,6 +1162,8 @@ def prompt_setup_params(spec, state):
     sc_console.write_ok("setup saved to " + sc_paths.SETUP_PATH)
 
     if add_alias:
-        install_scode_alias(calling_shell)
+        alias_ok, alias_reason = install_scode_alias(calling_shell)
+        if not alias_ok:
+            sc_console.write_warn("the scode shortcut was not added: %s" % alias_reason)
 
     return config

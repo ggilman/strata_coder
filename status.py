@@ -19,6 +19,7 @@ import shutil
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -28,7 +29,7 @@ CLI_PATH = os.path.join(HERE, "strata-coder.py")
 # Panel text shared by the console and GUI panels
 # ----------------------------------------------------------------------------------------------------
 
-STATUS_RETRIES = 3
+STATUS_GIVEUP_SECONDS = 120  # console panel keeps retrying this long through server hiccups
 POLL_SECONDS = 2
 POLL_MS = POLL_SECONDS * 1000
 PANEL_TITLE = " Strata speed  %s  %s "
@@ -165,6 +166,15 @@ def _valid_port(port):
 
 
 def _clean_text(value, max_len=200):
+    # delegate to the one control-character filter in sc_console (re-exported on the
+    # loaded CLI surface) so a security fix there applies here too; the local
+    # implementation is the fallback for a bare import with no CLI loaded
+    sc_mod = sys.modules.get("strata_coder_cli")
+    sanitize = getattr(sc_mod, "sanitize_text", None)
+
+    if sanitize is not None:
+        return sanitize(value, max_len=max_len)
+
     if value is None:
         return ""
     text = str(value)
@@ -259,20 +269,40 @@ _NO_PROXY_OPENER = urllib.request.build_opener(
     _NoRedirectHandler(),
 )
 
-# the Strata API key, read once through the loaded strata-coder.py compat surface
-# (the key file lives in APP_DIR; the server requires it on /v1 endpoints when it exists)
+# the Strata API key, read through the loaded strata-coder.py compat surface
+# (the key file lives in APP_DIR; the server requires it on /v1 endpoints when it exists).
+# The cache expires: a rotation while the dashboard is open must not leave every poll
+# failing with 401 for the life of the window, and a failed first read must not poison
+# auth permanently.
 _API_KEY_CACHE = {}
+_API_KEY_TTL_SECONDS = 60
 
 
 def _api_key_headers():
-    if "headers" not in _API_KEY_CACHE:
+    now = time.time()
+    cached_at = _API_KEY_CACHE.get("at")
+    if "headers" not in _API_KEY_CACHE or cached_at is None or now - cached_at >= _API_KEY_TTL_SECONDS:
         try:
             module = sys.modules.get("strata_coder_cli")
             headers = module.api_key_headers() if module is not None else {}
             _API_KEY_CACHE["headers"] = headers if isinstance(headers, dict) else {}
         except Exception:
             _API_KEY_CACHE["headers"] = {}
+        _API_KEY_CACHE["at"] = now
     return _API_KEY_CACHE["headers"]
+
+
+def _error_hint(exc, max_len=120):
+    """a user-facing one-liner for a poll error: a rejected key or a wrong HTTP answer
+    is a completely different problem from an unreachable server, and saying which one
+    saves the user from chasing the wrong fix."""
+    if isinstance(exc, urllib.error.HTTPError):
+        if exc.code == 401:
+            return "the server rejected the API key (401) - it may have been rotated; restart the dashboard, or run scode -RotateApiKey"
+        if exc.code == 403:
+            return "the server refused the request (403) - the API key does not match"
+        return "the server answered HTTP %d" % exc.code
+    return _clean_text(exc, max_len=max_len) or (type(exc).__name__ if exc is not None else "error")
 
 
 def _fetch_json_dict(url, timeout=5):
@@ -478,6 +508,36 @@ def show_status_panel(sc, server_port):
     previous_lines = 0
     previous_size = (width, term_lines)
     failures = 0
+    first_failure = None
+    last_rescan = 0.0
+    last_block_info = None  # (rows, title, border256) of the last successful render
+
+    def draw_block(rows, title, border256):
+        nonlocal panel_top_drawn, previous_lines, previous_size
+        cur_width, cur_lines = _terminal_dimensions()
+        block = "\n".join(sc.build_box(
+            title, rows, cur_width, "\033[38;5;%sm" % border256))
+
+        if not block.endswith("\n"):
+            block += "\n"
+
+        current_size = (cur_width, cur_lines)
+        if interactive and panel_top_drawn:
+            if current_size != previous_size or previous_lines >= cur_lines:
+                sys.stdout.write("\033[2J\033[H")
+            elif previous_lines > 0:
+                sys.stdout.write("\r\033[%dA" % previous_lines)
+            else:
+                sys.stdout.write("\r")
+            sys.stdout.write(block)
+            sys.stdout.write("\033[0J")
+        else:
+            sys.stdout.write(block)
+        sys.stdout.flush()
+
+        panel_top_drawn = True
+        previous_lines = block.count("\n")
+        previous_size = current_size
 
     try:
         if interactive:
@@ -487,31 +547,57 @@ def show_status_panel(sc, server_port):
         while True:
             data, exc = poll_once(base)
 
-            if data is None:
-                new_port, new_health = resolve_server(sc, server_port)
-                if new_health and new_port != server_port:
-                    server_port = new_port
-                    base = "http://127.0.0.1:%d" % server_port
-                    data, exc = poll_once(base)
+            if data is not None:
+                failures = 0
+                first_failure = None
+            else:
+                now = time.time()
 
-            if data is None:
+                if first_failure is None:
+                    first_failure = now
+                    failures = 0
+
                 failures += 1
 
-                if failures >= STATUS_RETRIES:
-                    if interactive:
-                        sys.stdout.write("\033[?25h")
-                        sys.stdout.flush()
-                    err_text = _clean_text(exc, max_len=120) or type(exc).__name__
-                    sc.fail("lost the connection to the server (%s)" % err_text)
+                # re-resolving the server spawns process scans (seconds on Windows);
+                # rate-limit it so the panel keeps refreshing during an outage
+                if now - last_rescan >= 30:
+                    last_rescan = now
+                    new_port, new_health = resolve_server(sc, server_port)
+                    if new_health and new_port != server_port:
+                        server_port = new_port
+                        base = "http://127.0.0.1:%d" % server_port
+                        data, exc = poll_once(base)
+                        if data is not None:
+                            failures = 0
+                            first_failure = None
 
-                time.sleep(POLL_SECONDS)
-                continue
+                if data is None:
+                    # keep the last known values on screen with a red banner instead
+                    # of sitting on a stale panel until the run gives up
+                    if last_block_info is not None and (failures == 1 or failures % 15 == 0):
+                        rows, title, border256 = last_block_info
+                        banner = ("!! lost connection to the server (%s) - retrying, "
+                                  "%d s elapsed - showing the last known values"
+                                  % (_error_hint(exc, max_len=80), int(now - first_failure)))
+                        banner_rows = [(banner, "\033[31m" if sc.COLOR_ON else None)] + list(rows)
+                        draw_block(banner_rows, title, border256)
+                    elif last_block_info is None and failures == 1:
+                        warn = getattr(sc, "write_warn", None)
+                        if warn:
+                            warn("lost connection to the server (%s) - retrying every %d s"
+                                 % (_error_hint(exc, max_len=80), POLL_SECONDS))
 
-            failures = 0
+                    if now - first_failure >= STATUS_GIVEUP_SECONDS:
+                        if interactive:
+                            sys.stdout.write("\033[?25h")
+                            sys.stdout.flush()
+                        sc.fail("lost the connection to the server (%s)" % _error_hint(exc))
+
+                    time.sleep(POLL_SECONDS)
+                    continue
+
             status_info, v1_status, totals = data
-
-            if interactive:
-                width, term_lines = _terminal_dimensions()
 
             display = get_status_display(status_info, v1_status, totals)
             body_lines = list(display["body_lines"])
@@ -526,30 +612,10 @@ def show_status_panel(sc, server_port):
             rows.append((PANEL_HINT % time.strftime("%H:%M:%S"),
                          sc.DARKGRAY if sc.COLOR_ON else None))
 
-            block = "\n".join(sc.build_box(
-                PANEL_TITLE % (display["model_text"], base),
-                rows, width, "\033[38;5;%sm" % display["border256"]))
+            title = PANEL_TITLE % (display["model_text"], base)
+            last_block_info = (rows, title, display["border256"])
 
-            if not block.endswith("\n"):
-                block += "\n"
-
-            current_size = (width, term_lines)
-            if interactive and panel_top_drawn:
-                if current_size != previous_size or previous_lines >= term_lines:
-                    sys.stdout.write("\033[2J\033[H")
-                elif previous_lines > 0:
-                    sys.stdout.write("\r\033[%dA" % previous_lines)
-                else:
-                    sys.stdout.write("\r")
-                sys.stdout.write(block)
-                sys.stdout.write("\033[0J")
-            else:
-                sys.stdout.write(block)
-            sys.stdout.flush()
-
-            panel_top_drawn = True
-            previous_lines = block.count("\n")
-            previous_size = current_size
+            draw_block(rows, title, display["border256"])
 
             time.sleep(POLL_SECONDS)
     except KeyboardInterrupt:
@@ -773,8 +839,7 @@ def show_status_window(sc, server_port):
                     title_label.configure(text=title_text, fg=border)
                     chrome_state["title"] = (title_text, border)
 
-                err_text = _clean_text(exc, max_len=120) or (type(exc).__name__ if exc is not None else "error")
-                message = NO_SERVER_TEXT % server_port if not ever_connected else LOST_TEXT % err_text
+                message = NO_SERVER_TEXT % server_port if not ever_connected else LOST_TEXT % _error_hint(exc)
                 set_row_text(0, message, fg="#c0392b")
                 hide_extra_rows(1)
             else:
@@ -913,7 +978,12 @@ def show_status_window(sc, server_port):
                 refresh_now = latest_poll["refresh_requested"]
                 latest_poll["refresh_requested"] = False
         if ready:
-            render_poll_result(data, exc)
+            try:
+                render_poll_result(data, exc)
+            except Exception:
+                # a render bug must never kill the poll loop: keep the window
+                # alive and retrying rather than freezing on the last frame
+                pass
             if not closing:
                 schedule_start_poll(0 if refresh_now else POLL_MS)
         if not closing:
