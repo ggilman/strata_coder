@@ -432,7 +432,7 @@ def run_setup_menu(state):
         overrides["isolation"] = state["isolation"]
 
     if state.get("engine_isolation_specified"):
-        overrides["strataIsolation"] = state["engine_isolation"]
+        overrides["engineIsolation"] = state["engine_isolation"]
 
     if state["opencode_specified"]:
         overrides["startOpencode"] = not state["no_opencode"]

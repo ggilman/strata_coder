@@ -53,6 +53,9 @@ class StrataAdapter(engine_base.EngineAdapter):
     def default_context(self):
         return 0  # Strata's default: the engine picks its recommendation
 
+    def default_port(self):
+        return sc_data.DEFAULT_PORT
+
     # --- model files -------------------------------------------------------
 
     def variant_present(self, variant, data_dir=None, saved=None):
