@@ -112,21 +112,16 @@ from localcode_lib.util import (  # noqa: E402
     SAFE_VERSION_RE,
 )
 
-from sc_server import (  # noqa: E402
-    strata_health,
-    strata_models,
-    strata_ready,
-    strata_chat_completion,
+from localcode_lib.server import (  # noqa: E402
+    engine_health,
+    engine_models,
+    engine_ready,
+    engine_chat_completion,
     port_in_use,
-    strata_server_processes,
-    _looks_like_strata_server,
-    _process_command,
-    _process_exists_win,
+    server_processes,
     server_port,
-    wait_strata_ready,
+    wait_server_ready,
     load_api_key,
-    generate_api_key,
-    save_api_key,
     api_key_headers,
     load_api_key_settings,
     save_api_key_settings,
@@ -134,6 +129,10 @@ from sc_server import (  # noqa: E402
     protect_private_file,
     API_KEY_ROTATE_DEFAULT_DAYS,
 )
+# status.py reaches the probes under these strata names until its seam lands
+# (migration doc section 5.8); they are the library functions above
+from localcode_lib.server import engine_health as strata_health  # noqa: E402
+from localcode_lib.server import server_processes as strata_server_processes  # noqa: E402
 
 from sc_system import (  # noqa: E402
     grade_variant,
@@ -1009,7 +1008,7 @@ def _phase_verify_and_config(run):
     write_step("Verifying the Strata API for OpenCode")
 
     served_models = [
-        m for m in (strata_models(run.port) or [])
+        m for m in (engine_models(run.port) or [])
         if isinstance(m, dict) and m.get("id") is not None
     ]
 
@@ -1037,7 +1036,7 @@ def _phase_verify_and_config(run):
     write_info("Strata health model: %s" % _clean_server_text(run.health.get("model")))
     write_info("OpenAI API model ID: %s" % run.model_id)
 
-    ok, error, _reply = strata_chat_completion(run.port, run.model_id)
+    ok, error, _reply = engine_chat_completion(run.port, run.model_id)
 
     if not ok:
         fail("Strata is healthy, but /v1/chat/completions rejected model '%s'." % run.model_id,
@@ -1312,7 +1311,7 @@ def _phase_server(run):
         write_info("loading the model; the first start may take several minutes")
         write_info("server output: %s" % server_log)
 
-        if not wait_strata_ready(server_process, run.port):
+        if not wait_server_ready(server_process, run.port):
             reason = "it stopped" if server_process.poll() is not None \
                 else "it was not ready after %d minutes" % LOAD_MINUTES
 
@@ -1337,10 +1336,10 @@ def _phase_server(run):
             fail("the Strata server did not come up: %s." % reason,
                  "Review the logs above and %s."
                  % strata_setup_script(run.strata_root))
-    elif not strata_ready(run.port):
+    elif not engine_ready(run.port):
         write_step("Waiting for the running Strata server to finish loading")
 
-        if not wait_strata_ready(None, run.port):
+        if not wait_server_ready(None, run.port):
             show_log_tail(server_log)
 
             fail("the running Strata server did not become ready within %d minutes." % LOAD_MINUTES,
@@ -1348,7 +1347,7 @@ def _phase_server(run):
     else:
         write_skip("server already running")
 
-    run.health = strata_health(run.port)
+    run.health = engine_health(run.port)
 
     if not run.health:
         fail("the Strata server stopped answering on port %d." % run.port, "See %s" % server_log)
@@ -1676,7 +1675,7 @@ def _phase_model_config(run):
             if not isinstance(target_cfg, dict):
                 target_cfg = {}
             expected_model = str(target_cfg.get("model_name") or "").strip()
-            running_health = run.health or strata_health(run.port)
+            running_health = run.health or engine_health(run.port)
             running_model = _clean_server_text((running_health or {}).get("model")).strip()
 
             if expected_model and running_model and running_model != expected_model:
@@ -2099,14 +2098,14 @@ def _phase_discover(run):
     run.server_running = False
     run.stopped_for_tune = False
     run.port = run.state["port"]
-    run.health = strata_health(run.port)
+    run.health = engine_health(run.port)
 
     if run.health:
         run.server_running = True
         write_ok("a Strata server is running on port %d (%s)"
                  % (run.port, _clean_server_text(run.health.get("model"))))
     else:
-        processes = strata_server_processes()
+        processes = server_processes()
         existing_server = processes[0] if processes else None
         iso_ports = isolated_strata_ports() if not existing_server else []
 

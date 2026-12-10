@@ -13,16 +13,26 @@ import subprocess
 import time
 from localcode_lib import console
 from localcode_lib import util
-import sc_server
+from localcode_lib import server as server_mod
 import sc_system
 import sc_paths
 import sc_data
 
+def _still_strata_server(pid):
+    """The pid still belongs to a process that looks like our server: the
+    command line is re-fetched and re-matched between enumeration and the kill
+    attempt, so a pid reused by another process in between is not killed."""
+    from localcode_lib import context
+
+    adapter = context.adapter()
+    command = server_mod._process_command(pid, adapter.server_process_names())
+    return adapter.server_process_matches(command)
+
 def stop_strata_servers(on_port=0):
-    processes = sc_server.strata_server_processes()
+    processes = server_mod.server_processes()
 
     if on_port > 0:
-        processes = [p for p in processes if sc_server.server_port(p) == on_port]
+        processes = [p for p in processes if server_mod.server_port(p) == on_port]
 
     found = 0
 
@@ -30,9 +40,9 @@ def stop_strata_servers(on_port=0):
         pid = process["pid"]
 
         if sc_paths.IS_WINDOWS:
-            if not sc_server._process_exists_win(pid):
+            if not server_mod._process_exists_win(pid):
                 continue
-            if not sc_server._looks_like_strata_server(sc_server._process_command(pid)):
+            if not _still_strata_server(pid):
                 continue
 
             found += 1
@@ -47,7 +57,7 @@ def stop_strata_servers(on_port=0):
                 os.kill(pid, 0)
             except OSError:
                 continue
-            if not sc_server._looks_like_strata_server(sc_server._process_command(pid)):
+            if not _still_strata_server(pid):
                 continue
 
             found += 1
@@ -77,7 +87,7 @@ def _detected_container_port(tool):
         joined = " ".join(port_lines)
         m = re.search(r"--port\s+(\d+)", joined) or re.search(r"strata-config\.json\s+(\d+)", joined)
         if m:
-            port = sc_server._valid_port(m.group(1))
+            port = server_mod._valid_port(m.group(1))
             if port is not None:
                 return port
 
@@ -87,7 +97,7 @@ def _detected_container_port(tool):
         joined = " ".join(rel_lines)
         m = re.search(r"tcp-listen:(\d+)", joined)
         if m:
-            port = sc_server._valid_port(m.group(1))
+            port = server_mod._valid_port(m.group(1))
             if port is not None:
                 return port
 
@@ -109,7 +119,7 @@ def _wsl_extract_strata_port(text):
     ):
         m = re.search(pattern, raw)
         if m:
-            port = sc_server._valid_port(m.group(1))
+            port = server_mod._valid_port(m.group(1))
             if port is not None:
                 return port
     return None
@@ -775,7 +785,7 @@ def _start_relay_container(tool, name, run_options, socat_args):
     return True
 
 def start_sandbox_relay(backend, tool, port):
-    valid_port = sc_server._valid_port(port)
+    valid_port = server_mod._valid_port(port)
     if valid_port is None:
         return False
 
@@ -794,7 +804,7 @@ def sandbox_config_content(open_code_json, base_url, port):
 
     return json.dumps(config, indent=2)
 def run_opencode_sandbox(isolation, tag, port, open_code_json):
-    valid_port = sc_server._valid_port(port)
+    valid_port = server_mod._valid_port(port)
     if valid_port is None:
         console.fail("invalid server port for the sandbox: %r" % (port,))
     port = valid_port
@@ -824,7 +834,7 @@ def run_opencode_sandbox(isolation, tag, port, open_code_json):
     relay_started = False
     base_url = "http://host.docker.internal"
     probe_port = port
-    api_key = sc_server.load_api_key()
+    api_key = server_mod.load_api_key()
 
     if sandbox_models_reachable(backend, tool, tag,
                                 "http://%s:%d/v1/models" % (sc_data.STRATA_SANDBOX_CONTAINER, port),
@@ -1144,7 +1154,7 @@ def wsl_relay_active(wsl, distro):
         return False
     return (proc.stdout or "").strip() == "active"
 def wsl_start_relay(wsl, distro, port):
-    valid_port = sc_server._valid_port(port)
+    valid_port = server_mod._valid_port(port)
     if valid_port is None:
         console.fail("invalid server port for the WSL model relay: %r" % (port,))
     wsl_stop_relay(wsl, distro)
@@ -1193,7 +1203,7 @@ def wsl_write_extras(wsl, distro, extras):
     if proc.returncode:
         console.fail("the WSL sandbox mount options could not be prepared (%s)." % (wsl_tail(proc) or "unknown error"))
 def run_opencode_wsl(handle, port, open_code_json):
-    valid_port = sc_server._valid_port(port)
+    valid_port = server_mod._valid_port(port)
     if valid_port is None:
         console.fail("invalid server port for the WSL sandbox: %r" % (port,))
     port = valid_port
@@ -1215,7 +1225,7 @@ def run_opencode_wsl(handle, port, open_code_json):
     wsl_start_relay(wsl, distro, port)
 
     try:
-        if not wsl_models_reachable(wsl, distro, port, sc_server.load_api_key()):
+        if not wsl_models_reachable(wsl, distro, port, server_mod.load_api_key()):
             console.fail("the WSL sandbox could not reach the Strata endpoint through the relay.",
                  "the WSL sandbox needs mirrored networking so WSL shares the Windows loopback: put "
                  "[wsl2] and networkingMode=mirrored into %USERPROFILE%\\.wslconfig, run wsl --shutdown, "
@@ -1555,7 +1565,7 @@ def prepare_isolated_strata_config(strata_root, tag, strata_config, engine_dir, 
 
     return "/strata-run/" + config_filename, mounts
 def start_strata_host_relay(tool, port):
-    valid_port = sc_server._valid_port(port)
+    valid_port = server_mod._valid_port(port)
     if valid_port is None:
         return False
 
@@ -1566,7 +1576,7 @@ def start_strata_host_relay(tool, port):
         ["tcp-listen:%d,fork,reuseaddr" % valid_port,
          "tcp-connect:%s:%d" % (sc_data.STRATA_SANDBOX_CONTAINER, valid_port)])
 def start_strata_container_server(backend_name, image_tag, strata_root, tag, strata_config, port, server_log):
-    valid_port = sc_server._valid_port(port)
+    valid_port = server_mod._valid_port(port)
     if valid_port is None:
         console.fail("invalid server port for the Strata container: %r" % (port,))
     port = valid_port
@@ -1600,7 +1610,7 @@ def start_strata_container_server(backend_name, image_tag, strata_root, tag, str
     ]
 
     # the server reads $STRATA_API_KEY and requires it on every /v1 endpoint
-    api_key = sc_server.load_api_key()
+    api_key = server_mod.load_api_key()
 
     if api_key:
         arguments += ["-e", "STRATA_API_KEY=" + api_key]
@@ -1785,7 +1795,7 @@ def wsl_stop_strata_relay(wsl, distro):
     except Exception:
         pass
 def wsl_start_strata_relay(wsl, distro, port):
-    valid_port = sc_server._valid_port(port)
+    valid_port = server_mod._valid_port(port)
     if valid_port is None:
         console.fail("invalid server port for the WSL Strata relay: %r" % (port,))
     wsl_stop_strata_relay(wsl, distro)
@@ -1832,7 +1842,7 @@ def wsl_start_strata_relay(wsl, distro, port):
         console.fail("the WSL Strata reverse relay %s (port %d may already be in use)." % (detail, valid_port),
              "Check that port %d is free inside WSL (%s) and run the script again." % (valid_port, distro))
 def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, server_log):
-    valid_port = sc_server._valid_port(port)
+    valid_port = server_mod._valid_port(port)
     if valid_port is None:
         console.fail("invalid server port for the WSL Strata server: %r" % (port,))
     port = valid_port
@@ -1879,7 +1889,7 @@ def start_strata_wsl_server(handle, strata_root, tag, strata_config, port, serve
     ]
 
     # the server reads $STRATA_API_KEY and requires it on every /v1 endpoint
-    api_key = sc_server.load_api_key()
+    api_key = server_mod.load_api_key()
 
     if api_key:
         extras.append("--setenv=STRATA_API_KEY=%s" % api_key)

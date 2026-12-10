@@ -6,13 +6,23 @@
 # sandbox/offline hooks land with the entry rewiring steps (migration doc
 # sections 5-8, 13-14).
 
+import re
+
 import sc_data
 import sc_paths
-import sc_server
 import sc_sandbox
 import sc_system
 
 from localcode_lib import engine as engine_base
+
+
+def _looks_like_strata_server(command):
+    """Is this command line our server: the engine's server.py run with
+    --engine strata? (moved here from sc_server - migration doc section 8)"""
+    if not isinstance(command, str) or not command:
+        return False
+    return (bool(re.search(r"(?:^|[\s\"'/\\])server\.py(?:$|[\s\"'])", command))
+            and bool(re.search(r"--engine(?:=|\s+)[\"']?strata\b", command)))
 
 
 class StrataAdapter(engine_base.EngineAdapter):
@@ -69,9 +79,7 @@ class StrataAdapter(engine_base.EngineAdapter):
         return ["python.exe", "pythonw.exe", "python3.exe"]
 
     def server_process_matches(self, cmdline):
-        # the predicate lives with sc_server until the C1 extraction moves it
-        # here (migration doc section 8)
-        return sc_server._looks_like_strata_server(cmdline)
+        return _looks_like_strata_server(cmdline)
 
     def stop_servers(self, port=None):
         return sc_sandbox.stop_strata_servers(port or 0)
