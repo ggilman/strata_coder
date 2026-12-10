@@ -10,9 +10,8 @@ away:
     python setup.py
 
 Pressing OK starts strata-coder.py -Setup with the chosen parameters, which
-saves them and installs and configures everything. The scode shortcut and the
-Delete Strata engine buttons are actions, not options: their buttons take
-effect the moment they are pressed.
+saves them and installs and configures everything. The scode shortcut button
+is an action, not an option: it takes effect the moment it is pressed.
 """
 
 import ctypes
@@ -169,21 +168,6 @@ def scode_info_text():
         "auto picks the shell that opened this setup window. Pressing the button again just "
         "rewrites the block, so it also repairs the shortcut if this script is ever moved. "
         "Close and reopen a shell window before scode works.",
-    ])
-
-
-def engine_info_text():
-    return "\n".join([
-        "Delete the Strata engine",
-        "",
-        "Removes the downloaded Strata engine program (strata.exe on Windows, strata on Linux) "
-        "from the engine folder and the model folder. The downloaded model files are NOT touched.",
-        "",
-        "Use it when Windows Smart App Control or your antivirus blocked or quarantined the "
-        "engine, when the engine misbehaves and a clean copy should replace it, or when you are "
-        "about to run offline isolation, which deletes and rebuilds it itself.",
-        "",
-        "The next -Setup downloads the engine again, so that part needs network.",
     ])
 
 
@@ -1104,108 +1088,6 @@ def run_setup_gui(sc, overrides=None):
     alias_btn.pack(side="left")
     ttk.Button(scode_row, text="\u24d8", width=4,
                command=lambda: info_popup("scode shortcut", scode_info_text())).pack(
-        side="left", padx=(6, 0))
-
-    engine_status = ttk.Label(body, text="", foreground="#666666", wraplength=240, justify="left")
-    engine_status.grid(row=15, column=1, sticky="w", padx=(12, 0))
-
-    def do_purge_engine():
-        raw_state = sc.read_json(sc.STATE_PATH)
-        state_json = raw_state if isinstance(raw_state, dict) else {}
-        raw_settings = sc.read_json(sc.STRATA_SETTINGS_PATH)
-        strata_settings = raw_settings if isinstance(raw_settings, dict) else {}
-
-        raw_roots = []
-
-        if isinstance(state_json.get("StrataRoot"), str) and state_json["StrataRoot"]:
-            raw_roots.append(state_json["StrataRoot"])
-
-        installs = strata_settings.get("installs")
-        if isinstance(installs, list):
-            for entry in installs:
-                if isinstance(entry, str) and entry:
-                    raw_roots.append(entry)
-                elif isinstance(entry, dict) and isinstance(entry.get("root"), str) and entry["root"]:
-                    raw_roots.append(entry["root"])
-        elif isinstance(installs, dict):
-            for val in installs.values():
-                if isinstance(val, str) and val:
-                    raw_roots.append(val)
-                elif isinstance(val, dict) and isinstance(val.get("root"), str) and val["root"]:
-                    raw_roots.append(val["root"])
-
-        unpack_dir = getattr(sc, "UNPACK_DIR", "")
-        for candidate in sc.glob.glob(os.path.join(sc.APP_DIR, "strata*")):
-            if os.path.isdir(candidate) and candidate != unpack_dir:
-                raw_roots.append(candidate)
-
-        roots = []
-        searched = set()
-        resolve_fn = getattr(sc, "resolve_strata_root", None)
-        app_dir_real = os.path.normcase(os.path.realpath(sc.APP_DIR)) if getattr(sc, "APP_DIR", "") else ""
-
-        for raw_dir in raw_roots:
-            if not isinstance(raw_dir, str) or not raw_dir:
-                continue
-            resolved = resolve_fn(raw_dir) if callable(resolve_fn) else raw_dir
-            if not resolved and app_dir_real and os.path.isdir(raw_dir):
-                try:
-                    raw_real = os.path.normcase(os.path.realpath(raw_dir))
-                    if os.path.commonpath([app_dir_real, raw_real]) == app_dir_real:
-                        resolved = raw_dir
-                except ValueError:
-                    pass
-            if not resolved or not os.path.isdir(resolved):
-                continue
-            norm_root = os.path.normcase(os.path.realpath(resolved))
-            if norm_root in searched:
-                continue
-            searched.add(norm_root)
-            roots.append(resolved)
-
-        deleted = []
-        failed = []
-        raw_data_dir = data_dir_var.get().strip()
-        data_dir = os.path.abspath(os.path.expanduser(raw_data_dir)) if raw_data_dir else ""
-
-        for idx, root_dir in enumerate(roots or [""]):
-            try:
-                removed, failures = sc.delete_strata_engine(
-                    root_dir, data_dir if idx == 0 else "")
-                for item in removed:
-                    if item not in deleted:
-                        deleted.append(item)
-                for item in failures:
-                    if item not in failed:
-                        failed.append(item)
-            except OSError as exc:
-                failed.append("%s (%s)" % (root_dir or data_dir, exc.strerror or exc))
-
-        if deleted:
-            text = ("removed %d engine file(s); -Setup re-creates it on the next run (needs network)"
-                    % len(deleted))
-
-            if failed:
-                engine_status.configure(
-                    foreground="#cc6600",
-                    text=text + "; could not remove " + "; ".join(failed))
-            else:
-                engine_status.configure(
-                    foreground="green",
-                    text=text)
-        elif failed:
-            engine_status.configure(foreground="red",
-                                    text="could not remove " + "; ".join(failed))
-        else:
-            engine_status.configure(foreground="#666666",
-                                    text="no downloaded Strata engine found - nothing to delete")
-
-    engine_row = ttk.Frame(body)
-    engine_row.grid(row=15, column=0, sticky="w")
-    ttk.Button(engine_row, text="Delete Strata", width=14,
-               command=do_purge_engine).pack(side="left")
-    ttk.Button(engine_row, text="\u24d8", width=4,
-               command=lambda: info_popup("Strata engine", engine_info_text())).pack(
         side="left", padx=(6, 0))
 
     outcome = {}

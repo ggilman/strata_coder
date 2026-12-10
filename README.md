@@ -204,8 +204,7 @@ plain `+ - |` frames are used instead.
       anything the bash tool spawns that ignores the deny list still cannot reach the internet; the local Strata
       endpoint is unaffected. All of it is undone when OpenCode exits. This covers OpenCode's use of the machine, not
       the setup itself, and it never removes `strata.exe` on its own — a fully offline PC could not re-download or
-      rebuild it afterwards. To stop trusting the downloaded binary and force a fresh one, press **Delete Strata** in
-      the setup window and run `-Setup` while the PC has network access (see the GUI section). Isolation never blocks
+      rebuild it afterwards. Isolation never blocks
       that rebuild: Strata's own setup runs with the dead proxy stripped from its environment, and the block starts
       when OpenCode starts after it. Combined with the already-disabled autoupdate, sharing, and cloud providers,
       nothing OpenCode does reaches the internet. Note this is still a policy plus an inherited environment, not a
@@ -306,11 +305,6 @@ In the window the `scode` shortcut is an **action**, not a question: pick the sh
 `auto`, `bash`, `zsh` on Linux) and press **Set Alias** to add it right away; a short inline note confirms
 "open a new shell window to use it". The **ⓘ** button next to it opens a popup explaining exactly which profile,
 macro or registry entry each shell gets and why. Press it as often as you like — it replaces the previous entry.
-
-**Delete Strata** is an instant action too: it removes the downloaded `strata.exe` (including any copy under
-the model folder) and an inline note confirms it, so the next `-Setup` re-creates the engine from a fresh download
-instead of trusting the binary on disk. Press it only when that next `-Setup` can reach the network — the re-download
-is Strata's only way back.
 
 **OK** then starts `strata-coder -Setup` with every chosen parameter plus `-NoAlias -NoGui` in its own console
 window (a new one on Windows, a terminal window on Linux), which saves the settings, runs the install and configure
@@ -467,12 +461,6 @@ Whichever container you pick, the endpoint does not change: the script always en
 `http://127.0.0.1:<port>/v1`, `-Status` finds a server that is not a local process, and `-Stop` cleans up the
 container and its relay. What does change is the trust boundary: the server sees only the model folder and the
 Strata install, and it has no way out to the internet.
-
-One button belongs to this section but is not a setting: **Delete Strata** in the setup window removes the
-downloaded `strata.exe` (and any copy under the model folder) so the next `-Setup` rebuilds the engine from a fresh
-download instead of trusting the binary on disk — the way to stop trusting an unsigned download. Isolation never
-deletes the engine on its own, because a fully offline PC could not get it back; press it only when that next
-`-Setup` can reach the network.
 
 Pick **Local Only** for a lightweight policy-level guard while OpenCode runs on the host, or Docker/Podman/WSL
 Containers for container-enforced isolation (WSL Containers is the one that installs no container engine at all).

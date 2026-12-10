@@ -261,7 +261,6 @@ from sc_cli import (  # noqa: E402
 
 from sc_install import (  # noqa: E402
     install_ripgrep,
-    delete_strata_engine,
     test_setup_drift,
     strata_install_dir,
     strata_setup_script,
@@ -1586,8 +1585,7 @@ def _phase_model_config(run):
             write_info("If interrupted, run the script again; supported downloads resume.")
 
         if not run.model_ready and run.strata_root and test_strata_engine_missing(run.strata_root, run.tag):
-            write_warn("the model is configured but its engine file is missing "
-                       "(the setup window's Delete Strata engine button removed it)")
+            write_warn("the model is configured but its engine file is missing")
             write_info("Strata re-creates the engine during setup, so this run needs network access")
 
         # a model swap on an already-installed runner re-routes the new expert
