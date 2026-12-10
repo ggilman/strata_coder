@@ -472,6 +472,16 @@ def sandbox_network_is_internal(tool):
         info = [info]
 
     return bool(info) and bool(info[0].get("internal"))
+# container names this tool owns; a running one of these belongs to a live run and
+# must never be removed as a side effect of repairing the sandbox network
+_SANDBOX_OWNED_CONTAINERS = frozenset((
+    sc_data.SANDBOX_CONTAINER,
+    sc_data.SANDBOX_RELAY,
+    sc_data.STRATA_SANDBOX_CONTAINER,
+    sc_data.STRATA_SANDBOX_HOST_RELAY,
+))
+
+
 def ensure_sandbox_network(tool):
     if sandbox_network_is_internal(tool):
         return
@@ -482,12 +492,28 @@ def ensure_sandbox_network(tool):
         rc, container_ids = sc_util.run_native(tool, ["ps", "-aq", "--filter", "network=%s" % sc_data.SANDBOX_NETWORK])
 
         if container_ids:
-            sc_util.run_native(tool, ["rm", "-f"] + container_ids)
+            # recreating the network means removing every attached container; a live
+            # strata-coder container (a running server or sandboxed session) belongs
+            # to someone else's run and must not be torn down silently - name them
+            # and refuse, with the recovery command, instead
+            rc_names, name_lines = sc_util.run_native(
+                tool, ["inspect", "-f", "{{.Names}}"] + list(container_ids))
+            names = [n.strip() for n in (name_lines or []) if n.strip()] if rc_names == 0 else []
+            busy = [n for n in names if n in _SANDBOX_OWNED_CONTAINERS]
+
+            if busy:
+                sc_console.fail(
+                    "the sandbox network %s is not internal, but a running strata-coder "
+                    "container (%s) is attached to it; recreating the network would stop it."
+                    % (sc_data.SANDBOX_NETWORK, ", ".join(busy)),
+                    "Stop it first: scode -Stop, then run this script again.")
+
+            sc_util.run_native(tool, ["rm", "-f"] + list(container_ids))
 
         sc_util.run_native(tool, ["network", "rm", sc_data.SANDBOX_NETWORK])
 
     proc = subprocess.run([tool, "network", "create", "--internal", sc_data.SANDBOX_NETWORK],
-                          capture_output=True, text=True, errors="replace")
+                          capture_output=True, text=True, errors="replace", timeout=60)
 
     if proc.returncode and not sandbox_network_is_internal(tool):
         detail = (proc.stderr or proc.stdout or "").strip().splitlines()

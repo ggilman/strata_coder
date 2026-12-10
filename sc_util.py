@@ -285,6 +285,25 @@ def download_file(url, out_file, expected_sha256=None):
             except Exception:
                 pass
 
+    # Two runs downloading the same target at once (e.g. -MakeOffline beside scode)
+    # would share one .part file and interleave their writes into a torn result.
+    # The shared .part name stays - it is what lets an interrupted download resume
+    # on the next run - so the write is serialized with a per-target lock instead.
+    lock_path = out_file + ".part.lock"
+    try:
+        download_lock = sc_console.lock_file(lock_path)
+    except OSError:
+        sc_console.write_info("another download is already writing %s; waiting for it to finish"
+                              % os.path.basename(out_file))
+        download_lock = sc_console.lock_file_blocking(lock_path)
+
+    try:
+        _download_into_tmp(url, out_file, expected_norm, remote_size)
+    finally:
+        sc_console.unlock_file(download_lock)
+
+
+def _download_into_tmp(url, out_file, expected_norm, remote_size):
     tmp_file = out_file + ".part"
     if sc_console._is_symlink_or_reparse(tmp_file):
         _safe_remove(tmp_file)
